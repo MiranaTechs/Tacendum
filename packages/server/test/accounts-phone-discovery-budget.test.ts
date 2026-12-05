@@ -91,10 +91,10 @@ function uid(): string {
 /** Per-run NANP numbers (+1555…, inside the allowlist). First local
  * digit fixed '4' — this file's own block, disjoint from its sibling
  * suites by construction (see accounts-phone-discovery.test.ts: same-ms
- * starts under the shared-store parallel run collide the -era bases).
+ * starts under the shared-store parallel run collide the earlier bases).
  *
  * The base is a random draw, NOT the clock (the accounts-phone.test.ts
- * lesson): `RUN.slice(-5)` was only Date.now mod 1 000 beside the fixed
+ * lesson): `RUN.slice(-5)` was only Date.now() mod 1 000 beside the fixed
  * '75' — a one-second cycle — while the `phonehash#` claim rows this suite
  * mints persist in DynamoDB Local for as long as the container lives, so a
  * later run landing on the same clock digits met a PERSISTED claim at a

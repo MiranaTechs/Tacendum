@@ -73,14 +73,14 @@ function uid(): string {
 
 /** Per-run NANP numbers (+1555 + 7 digits — inside the allowlist so
  * the attach leg's destination brake never interferes). The FIRST local
- * digit is this FILE's fixed '3': the -era `(slice(-6) + seq)` pattern
+ * digit is this FILE's fixed '3': the earlier `(slice(-6) + seq)` pattern
  * hands two suite files started in the same millisecond nearly identical
  * bases, and a cross-file collision means one file's attach draws the other
  * file's claim-conflict 403 under a green-alone run — the per-file digit
  * makes the three suites' number blocks disjoint by construction.
  *
  * The base is a random draw, NOT the clock (the accounts-phone.test.ts
- * lesson): `RUN.slice(-5)` was only Date.now mod 1 000 beside the fixed
+ * lesson): `RUN.slice(-5)` was only Date.now() mod 1 000 beside the fixed
  * '74' — a one-second cycle — while the `phonehash#` claim rows this suite
  * mints persist in DynamoDB Local for as long as the container lives, so a
  * later run landing on the same clock digits met a PERSISTED claim at a

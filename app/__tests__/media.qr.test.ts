@@ -7,6 +7,7 @@
  * that separation holding.
  */
 
+import { MAX_ATTACHMENT_BYTES } from '@tacendum/shared';
 import {
   AVATAR_PHOTO,
   MESSAGE_PHOTO,
@@ -29,9 +30,18 @@ const picker = jest.requireMock('react-native-image-picker') as {
   launchCamera: jest.Mock;
 };
 
+jest.mock('tacendum-attach', () => ({
+  releasePickedPhoto: jest.fn(async () => undefined),
+}));
+const { releasePickedPhoto } = jest.requireMock('tacendum-attach') as {
+  releasePickedPhoto: jest.Mock;
+};
+
 const URI = 'file:///tmp/picked/IMG_0042.HEIC';
+const PHOTO_URI = 'file:///tmp/28A291E9-D910-4E51-A400-138E9D51A22C.jpg';
 
 beforeEach(() => {
+  releasePickedPhoto.mockClear();
   picker.launchImageLibrary.mockReset();
   picker.launchCamera.mockReset();
 });
@@ -211,5 +221,106 @@ describe('the sending path is undisturbed', () => {
       ],
     });
     await expect(pickImageFile('library')).resolves.toMatchObject({ uri: URI });
+  });
+});
+
+describe('photo send and avatar temp files', () => {
+  test.each([
+    ['library', MESSAGE_PHOTO],
+    ['camera', AVATAR_PHOTO],
+  ] as const)('releases the %s photo before returning its bytes', async (source, options) => {
+    const launch = source === 'library' ? picker.launchImageLibrary : picker.launchCamera;
+    launch.mockResolvedValue({
+      assets: [{ uri: PHOTO_URI, width: 12, height: 8, base64: 'aW1hZ2U=' }],
+    });
+    let finish!: () => void;
+    releasePickedPhoto.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const result = pickImage(source, options);
+    let settled = false;
+    void result.then(() => { settled = true; }, () => { settled = true; });
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(releasePickedPhoto).toHaveBeenCalledWith(PHOTO_URI);
+      expect(settled).toBe(false);
+    } finally {
+      finish();
+    }
+    await expect(result).resolves.toEqual({
+      base64: 'aW1hZ2U=', width: 12, height: 8,
+    });
+  });
+
+  test('a release failure is reported without losing the photo bytes', async () => {
+    picker.launchImageLibrary.mockResolvedValue({
+      assets: [{ uri: PHOTO_URI, width: 12, height: 8, base64: 'aW1hZ2U=' }],
+    });
+    releasePickedPhoto.mockRejectedValueOnce(Object.assign(new Error('native detail'), { code: 'release_failed' }));
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await expect(pickImage('library', MESSAGE_PHOTO)).resolves.toEqual({
+        base64: 'aW1hZ2U=', width: 12, height: 8,
+      });
+      expect(releasePickedPhoto).toHaveBeenCalledWith(PHOTO_URI);
+      expect(warn).toHaveBeenCalledWith('[attachments] picker copy release was not confirmed');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('the next pick cannot start while release is still running', async () => {
+    picker.launchImageLibrary.mockResolvedValue({
+      assets: [{ uri: PHOTO_URI, width: 12, height: 8, base64: 'aW1hZ2U=' }],
+    });
+    let finish!: () => void;
+    releasePickedPhoto.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const result = pickImage('library', MESSAGE_PHOTO);
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await expect(pickImage('library', MESSAGE_PHOTO)).rejects.toBeInstanceOf(PickCancelled);
+      expect(picker.launchImageLibrary).toHaveBeenCalledTimes(1);
+    } finally {
+      finish();
+      await result;
+    }
+    await expect(pickImage('library', MESSAGE_PHOTO)).resolves.toMatchObject({ base64: 'aW1hZ2U=' });
+  });
+
+  test.each(['unreadable', 'oversize'] as const)('also releases an %s photo', async failure => {
+    picker.launchImageLibrary.mockResolvedValue({
+      assets: [{
+        uri: PHOTO_URI, width: 12, height: 8,
+        base64: failure === 'oversize' ? 'a'.repeat(MAX_ATTACHMENT_BYTES) : undefined,
+      }],
+    });
+    await expect(pickImage('library', MESSAGE_PHOTO)).rejects.toThrow(
+      failure === 'oversize' ? /too large/ : /unreadable/,
+    );
+    expect(releasePickedPhoto).toHaveBeenCalledWith(PHOTO_URI);
+  });
+
+  test.each(['content://example.com/photo', 'ph://photo'])('never passes %s to file cleanup', async uri => {
+    picker.launchImageLibrary.mockResolvedValue({
+      assets: [{ uri, width: 12, height: 8, base64: 'aW1hZ2U=' }],
+    });
+    await pickImage('library', MESSAGE_PHOTO);
+    expect(releasePickedPhoto).not.toHaveBeenCalled();
+  });
+
+  test('keeps the QR file until its consumer can read it', async () => {
+    picker.launchImageLibrary.mockResolvedValue({
+      assets: [{ uri: PHOTO_URI, width: 12, height: 8 }],
+    });
+    await expect(pickImageFile('library')).resolves.toMatchObject({ uri: PHOTO_URI });
+    expect(releasePickedPhoto).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    [{ width: 0, height: 12 }, /unreadable/],
+    [{ width: 10_000, height: 10_000 }, PickTooLarge],
+    [{ width: 12, height: 8, fileSize: QR_MAX_BYTES + 1 }, PickTooLarge],
+  ] as const)('releases a QR file that fails validation with %j', async (asset, error) => {
+    picker.launchImageLibrary.mockResolvedValue({ assets: [{ uri: PHOTO_URI, ...asset }] });
+    await expect(pickImageFile('library')).rejects.toThrow(error);
+    expect(releasePickedPhoto).toHaveBeenCalledWith(PHOTO_URI);
   });
 });

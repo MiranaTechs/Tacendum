@@ -89,7 +89,7 @@ function uid(): string {
  * unique per run so a Scan match is THIS run's leak.
  *
  * The base is a random draw, NOT the clock: the earlier `RUN.slice(-6)`
- * base was only Date.now mod 10 000 (a 10-second cycle) beside the fixed
+ * base was only Date.now() mod 10 000 (a 10-second cycle) beside the fixed
  * '71' discriminator, and the claim rows this suite mints persist in
  * DynamoDB Local for as long as the container lives — so a later run
  * landing on the same 4 clock digits met a PERSISTED `phonehash#` row at its
@@ -247,7 +247,7 @@ function gated(name: string, fn: () => Promise<void>): void {
   });
 }
 
-describe('phone attach against real DynamoDB (ACP1 item 4)', () => {
+describe('phone attach against real DynamoDB', () => {
   gated('attach requires a verified code: no code ever requested, and a wrong code, are both the collapsed refusal', async () => {
     const deps = freshDeps();
     const acct = await mkAcct(deps);

@@ -47,8 +47,8 @@ import { USERNAME_UI_ENABLED } from '../../usernameUi';
  * of the lookups the server ANSWERED (a transport failure was never seen
  * there; a remembered found answer and a locally refused shape send
  * nothing) and refuses the sixth of a minute and the twenty-first of a day
- * here, with the reason. Per device and per process, not per visit (the
- * gate pass, 2026-10-08): Open a room unmounts on every found room, every
+ * here, with the reason. Per device and per process, not per visit:
+ * Open a room unmounts on every found room, every
  * Link-an-email door and every Back, so a per-visit count never saw the
  * day's real usage and the day's brake could only trip inside one visit.
  * Keyed like the state read's memory — the account request generation and

@@ -430,6 +430,10 @@ export const DISAPPEAR = {
   // conversation, and a notice still arrives from a side that discloses.
   limit:
     'This removes messages from both devices. It can’t stop someone photographing the screen — Tacendum tells you when a screenshot is taken instead.',
+  /** Shown instead of `shared` and `limit` in a conversation that sends
+   * nothing new (an account recorded as an AI agent): there the timer is this
+   * device's own setting and nothing reaches the other side. */
+  thisDeviceOnly: 'The timer changes on this device only.',
   failed: 'Tacendum couldn’t change that. Try again.',
 } as const;
 

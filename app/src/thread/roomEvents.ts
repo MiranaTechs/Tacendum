@@ -3,13 +3,11 @@
 // four facts about who wrote it — no state, no theme, no render.
 //
 // The screen still re-exports it under its own name, because
-// ChatThread.agentbadge.test.tsx imports it from there and this split is
-// held to zero test edits.
+// ChatThread.agentbadge.test.tsx imports it from there.
 //
 // Import direction is one-way: nothing here comes from `../screens/`.
 import { disappearLabel } from '../blocking';
 import { type Envelope } from '../envelope';
-import { AGENT_COPY } from '../machine';
 
 /**
  * The sentence for one room event row.
@@ -29,15 +27,8 @@ export function roomEventSentence(args: {
   ownerId: string | null;
   selfId: string | null;
   nameFor: (id: string) => string;
-  /** Whether an id is a recorded machine — grp.roster sentences name
-   * an agent WITH its attribution ("Claude — your AI agent"), because the
-   * agent's join is the group-visible Art. 50 roster event. Derived from the
-   * machine record like every badge; the sentence's SUBJECT still comes from
-   * the authenticated author and its OBJECT from `m`, unchanged. */
-  isAgentId?: (id: string) => boolean;
 }): string | null {
   const { envelope, out, ownerId, selfId, nameFor } = args;
-  const isAgent = args.isAgentId ?? (() => false);
   const writer = out ? selfId : (args.authorId ?? null);
   const subject = out ? 'You' : writer ? nameFor(writer) : 'Someone';
   const ownerName = ownerId
@@ -49,21 +40,12 @@ export function roomEventSentence(args: {
     return `${subject} started this room.`;
   }
   if (envelope.tcm === 'grp.roster') {
-    const object =
-      envelope.m === selfId
-        ? 'you'
-        : isAgent(envelope.m)
-          ? AGENT_COPY.attributed(nameFor(envelope.m))
-          : nameFor(envelope.m);
+    const object = envelope.m === selfId ? 'you' : nameFor(envelope.m);
     if (writer !== null && writer === envelope.m) {
       // The sovereign self lane: nobody can write it but them.
-      // An agent's own join/leave carries the attribution mid-sentence:
-      // "Claude — your AI agent — joined."
-      const self =
-        !out && isAgent(writer) ? `${AGENT_COPY.attributed(subject)} —` : subject;
       return envelope.s === 'out'
-        ? `${self} left.`
-        : `${self} joined.`;
+        ? `${subject} left.`
+        : `${subject} joined.`;
     }
     if (writer !== null && ownerId !== null && writer === ownerId) {
       return envelope.s === 'in'
@@ -76,25 +58,16 @@ export function roomEventSentence(args: {
       : `${subject} tried to remove ${object}. Only ${ownerName} can change who’s in this room.`;
   }
   if (envelope.tcm === 'grp.consent') {
-    // The member-consent announcement. The SUBJECT is
-    // the authenticated writer (a member narrating their OWN stance — there
-    // is no subject on the wire to forge); the OBJECT is the one agent the
-    // payload names, a room co-member. The agent wears its attribution only
-    // where the machine record names it (the agent's own owner); a second
-    // human, whose record does not, sees the plain name — honest, because it
-    // is not their agent. The refusal is the load-bearing line ("Bob isn't
-    // sharing with Claude"): a member the agent cannot hear is a fact every
-    // author deserves before typing.
-    const agent = isAgent(envelope.a)
-      ? AGENT_COPY.attributed(nameFor(envelope.a))
-      : nameFor(envelope.a);
+    // A member's sharing change with an AI agent, as builds up to 34 stored
+    // it. This build sends none and stores no new one, so the rows that
+    // remain are history: said in the past tense, because the stance they
+    // announced may have changed since. The SUBJECT is the authenticated
+    // writer; the OBJECT is the one account the payload names, by its plain
+    // name.
+    const agent = nameFor(envelope.a);
     return envelope.s === 'share'
-      ? out
-        ? `You’re sharing with ${agent}.`
-        : `${subject} is sharing with ${agent}.`
-      : out
-        ? `You’re not sharing with ${agent}.`
-        : `${subject} isn’t sharing with ${agent}.`;
+      ? `${subject} shared with ${agent}.`
+      : `${subject} stopped sharing with ${agent}.`;
   }
   if (envelope.tcm === 'grp.hist') {
     // Rule 3 of the history-share decision, rendered. The authors could not

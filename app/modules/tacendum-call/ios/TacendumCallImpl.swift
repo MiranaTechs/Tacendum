@@ -16,13 +16,10 @@ import WebRTC
  * promise rather than a silent no-op, because a call that fails quietly is
  * indistinguishable to the user from a call that is still connecting.
  *
- * **Rejection messages carry no cid and no interpolated error text.** A cid is
- * never logged and never a metric dimension (addendum 8), and it was reaching
- * the log indirectly — the message carried it and the JS side logs the whole
- * error. Interpolating a libwebrtc error is worse still: those strings can
- * contain an SDP or a candidate address, which is the peer's IP. The error
- * CODE is what a caller acts on; the underlying NSError travels as the third
- * argument, where the platform decides what to surface.
+ * JavaScript logs rejection messages, so the messages omit call IDs and
+ * underlying error text, which can contain SDP or a candidate address.
+ * Callers act on the error code. The underlying NSError travels separately
+ * as the third argument, where the platform decides what to surface.
  */
 @objc(TacendumCallImpl)
 public final class TacendumCallImpl: NSObject {
@@ -58,13 +55,8 @@ public final class TacendumCallImpl: NSObject {
   /// Pressure observers are registered once per process and only while calling.
   private var monitoringPressure = false
 
-  // / The tokens `startMonitoringPressure` gets back from /
-  // `addObserver(forName:object:queue:using:)` — one per signal, held so /
-  // `stopMonitoringPressure` can hand each one back. Block-based observers /
-  // are removed by TOKEN; `removeObserver(self)` reaches only selector /
-  // registrations, so the old stop leaked all three every call and each /
-  // thermal/power/battery change then fired N `thermalStateChanged` events,
-  // / in and out of calls.
+  /// One registration token per pressure signal. `stopMonitoringPressure`
+  /// removes each block-based observer by its token, not by `self`.
   fileprivate var pressureObservers: [NSObjectProtocol] = []
 
   /// The audio-route observer behind `refreshProximity`, held for the life
@@ -155,56 +147,518 @@ public final class TacendumCallImpl: NSObject {
 
   // MARK: - missed calls
 
-  /// Every missed-call request id starts with this; the peer's id follows,
-  /// then a nonce. Clearing by peer is a prefix match over what is delivered.
+  /// Shared by both formats. Older requests put the peer in the identifier.
   private static let missedCallPrefix = "missed-call."
 
-  /**
-   * Post the local "Missed call" notice.
-   *
-   * A missed call on a locked phone used to leave nothing at all: CallKit
-   * ends the ring `.unanswered`, but `includesCallsInRecents` is off (§9.4)
-   * and the app posted no notification, so the only way to learn of the
-   * call was to open the Calls tab. The JS side calls this from the same
-   * path that writes the missed row — the row is the fact; this is its
-   * notice.
-   *
-   * `displayName` is what JS knows; empty when it knows nothing (a locked
-   * workspace refuses the read), in which case the name mirror the ring
-   * itself paints from is consulted, and failing that the body says only
-   * that someone called. The payload carries NOTHING else — no id, no
-   * offer, no thread — because a delivered notification is readable by
-   * anything that can read the lock screen. `threadIdentifier` is the peer
-   * id so the notice groups with that person's message notifications.
-   * Never rejects: a refused post (notifications not authorised) costs the
-   * notice, never the row or the call.
-   */
-  @objc public func postMissedCall(peerId: String, displayName: String) {
-    let known = displayName.isEmpty
-      ? (CallKitCenter.shared.mirroredName(for: peerId) ?? "")
-      : displayName
-    let content = UNMutableNotificationContent()
-    content.title = "Missed call"
-    content.body = known.isEmpty ? "Tap to see who called." : known
-    content.sound = .default
-    content.threadIdentifier = peerId
-    let request = UNNotificationRequest(
-      identifier: Self.missedCallPrefix + peerId + "." + UUID().uuidString,
-      content: content,
-      trigger: nil
-    )
-    UNUserNotificationCenter.current().add(request) { _ in }
+  /// Only a name already approved by the caller can be shown. Check the
+  /// persisted grant again at submission, and serialize with notice removal.
+  /// A post that ran out of time is withdrawn if it was added after all, so
+  /// a rejected post leaves nothing behind for a later sweep to miss.
+  @objc public func postMissedCallNotification(
+    peerId: String, displayName: String,
+    resolve: @escaping () -> Void, reject: @escaping (String, String) -> Void
+  ) {
+    let receivedAt = Date().timeIntervalSince1970
+    guard let owner = CallKitCenter.shared.currentAccountLease() else { resolve(); return }
+    let prepared = displayName.isEmpty ? nil : Self.missedCallPreviewPermission()
+    enqueueNotice(resolve: resolve, reject: reject) { settlement, finish in
+      guard receivedAt > self.noticeSweepCompletedAt else {
+        finish(nil)
+        return
+      }
+      let mayShowPrivate: Bool
+      if prepared != nil, let index = self.readNoticeIndex(now: receivedAt) {
+        mayShowPrivate = receivedAt > (index.privateSweptAt ?? 0)
+      } else {
+        mayShowPrivate = false
+      }
+      DispatchQueue.main.async {
+        // Account changes run on main as well, so the ownership check and
+        // submission cannot straddle a change of owner.
+        guard settlement.isOpen, CallKitCenter.shared.isCurrentAccountLease(owner) else {
+          finish(nil)
+          return
+        }
+        let showName = mayShowPrivate && prepared == Self.missedCallPreviewPermission()
+        let content = UNMutableNotificationContent()
+        content.title = Self.genericMissedCallTitle
+        content.body = showName ? displayName : Self.genericMissedCallBody
+        content.sound = .default
+        if showName { content.threadIdentifier = peerId }
+        content.userInfo = [Self.noticePeerKey: peerId, Self.noticePrivateKey: showName]
+        let request = UNNotificationRequest(
+          identifier: Self.missedCallPrefix + UUID().uuidString, content: content, trigger: nil
+        )
+        let center = UNUserNotificationCenter.current()
+        center.add(request) { _ in
+          DispatchQueue.main.async {
+            if !settlement.isOpen || !CallKitCenter.shared.isCurrentAccountLease(owner) ||
+                (showName && prepared != Self.missedCallPreviewPermission()) {
+              center.removePendingNotificationRequests(withIdentifiers: [request.identifier])
+              center.removeDeliveredNotifications(withIdentifiers: [request.identifier])
+            }
+            finish(nil)
+          }
+        }
+      }
+    }
   }
 
-  /// Clear the missed-call notices for `peerId` — every one of them when it
-  /// is empty. The Calls tab clears all on open; a thread clears its peer.
-  @objc public func clearMissedCall(peerId: String) {
-    let prefix = peerId.isEmpty ? Self.missedCallPrefix : Self.missedCallPrefix + peerId + "."
-    let center = UNUserNotificationCenter.current()
-    center.getDeliveredNotifications { delivered in
-      let ids = delivered.map { $0.request.identifier }.filter { $0.hasPrefix(prefix) }
-      if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+  /// The Calls tab clears all missed calls, and a thread clears only its peer.
+  @objc public func clearMissedCall(
+    peerId: String, resolve: @escaping () -> Void, reject: @escaping (String, String) -> Void
+  ) {
+    removeNotices(.missedCalls(peerId), resolve: resolve, reject: reject)
+  }
+
+  /// Permission to name a caller: on a missed-call notice, and on the first
+  /// label of an incoming call (`CallKitCenter.mirroredName(for:)`).
+  struct MissedCallPreviewPermission: Equatable {
+    let lease: String
+    let level: String
+    let selfId: String
+  }
+
+  static func missedCallPreviewPermission() -> MissedCallPreviewPermission? {
+    guard let root = noticeStateRoot(),
+          let selfId = try? String(contentsOf: root.appendingPathComponent("self-user-id"), encoding: .utf8),
+          !selfId.isEmpty,
+          let level = try? String(contentsOf: root.appendingPathComponent("preview-level"), encoding: .utf8),
+          level == "sender" || level == "full",
+          let lease = CallKitCenter.livePreviewLease(in: root) else { return nil }
+    return MissedCallPreviewPermission(lease: lease, level: level, selfId: selfId)
+  }
+
+  // MARK: - notice cleanup
+
+  private static let genericMessageTitle = "Tacendum"
+  private static let genericMessageBody = "New message"
+  private static let genericMissedCallTitle = "Missed call"
+  private static let genericMissedCallBody = "Tap to see who called."
+  private static let noticePrivateKey = "tacendum-notice-private"
+  private static let noticeConversationKey = "tacendum-notice-conversation"
+  private static let noticeMessageKey = "tacendum-notice-message"
+  private static let noticePeerKey = "tacendum-notice-peer"
+  private static let noticeLifetime: Double = 7 * 24 * 3600
+  private static let maxNoticeEntries = 5_000
+
+  private struct NoticeEntry: Codable {
+    var senderId: String? = nil
+    var wireMessageId: String? = nil
+    let conversationId: String
+    let messageId: String?
+    var removed: Bool
+    var recordedAt: Double
+  }
+
+  // Read by the extension at handoff. Only this queue writes it. No names,
+  // ciphertext, or rendered words are kept here.
+  private struct NoticeIndex: Codable {
+    var privateSweptAt: Double? = nil
+    var entries: [NoticeEntry] = []
+  }
+
+  private enum NoticeScope {
+    case message(String, String)
+    case conversation(String)
+    case wire(String, String)
+    case privateContent
+    case all
+    case missedCalls(String)
+  }
+
+  /// Why a notice job did not finish its work. The promise rejects with it.
+  private struct NoticeFailure {
+    let code: String
+    let message: String
+  }
+
+  /// One job's promise. The first finish wins: the job's own, or the time limit's.
+  private final class NoticeSettlement {
+    private let lock = NSLock()
+    private var settled = false
+
+    var isOpen: Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return !settled
     }
+
+    func claim() -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      guard !settled else { return false }
+      settled = true
+      return true
+    }
+  }
+
+  private typealias NoticeFinish = (NoticeFailure?) -> Void
+  private typealias NoticeJob = (@escaping () -> Void) -> Void
+  private let noticeQueue = DispatchQueue(label: "tacendum.notices")
+  private var noticeJobs: [NoticeJob] = []
+  private var noticeSweepCompletedAt: Double = 0
+
+  /// How long one job may wait on the notification center before its promise
+  /// rejects and the next job starts.
+  private static let noticeJobLimit: DispatchTimeInterval = .seconds(5)
+
+  /// Serialize through the notification center's asynchronous replies, not
+  /// just through the calls that request them. Every promise settles once:
+  /// it resolves when the job's work is done, and rejects when the work
+  /// failed or the center did not answer within the limit.
+  private func enqueueNotice(
+    resolve: @escaping () -> Void, reject: @escaping (String, String) -> Void,
+    _ work: @escaping (NoticeSettlement, @escaping NoticeFinish) -> Void
+  ) {
+    let job: NoticeJob = { advance in
+      let settlement = NoticeSettlement()
+      let finish: NoticeFinish = { failure in
+        guard settlement.claim() else { return }
+        if let failure { reject(failure.code, failure.message) } else { resolve() }
+        advance()
+      }
+      self.noticeQueue.asyncAfter(deadline: .now() + Self.noticeJobLimit) {
+        finish(NoticeFailure(code: "timeout", message: "the notification center did not answer in time"))
+      }
+      work(settlement, finish)
+    }
+    noticeQueue.async {
+      self.noticeJobs.append(job)
+      if self.noticeJobs.count == 1 { self.runNoticeJob() }
+    }
+  }
+
+  private func runNoticeJob() {
+    guard let job = noticeJobs.first else { return }
+    job {
+      self.noticeQueue.async {
+        self.noticeJobs.removeFirst()
+        self.runNoticeJob()
+      }
+    }
+  }
+
+  private static func noticeContainer() -> URL? {
+    FileManager.default.containerURL(
+      forSecurityApplicationGroupIdentifier: "group.com.miranatechnologies.tacendum"
+    )
+  }
+
+  private static func noticeStateRoot() -> URL? {
+    noticeContainer()?.appendingPathComponent("tacendum-shared", isDirectory: true)
+  }
+
+  private static let noticeIndexName = "message-notice-index"
+
+  private func readNoticeIndex(now: Double) -> NoticeIndex? {
+    guard let root = Self.noticeStateRoot() else { return nil }
+    do {
+      let data = try Data(contentsOf: root.appendingPathComponent(Self.noticeIndexName))
+      var index = try JSONDecoder().decode(NoticeIndex.self, from: data)
+      index.entries.removeAll { $0.recordedAt < now - Self.noticeLifetime }
+      return index
+    } catch CocoaError.fileReadNoSuchFile {
+      return NoticeIndex()
+    } catch {
+      return nil
+    }
+  }
+
+  /// False when the index could not be written: its fences are then not in place.
+  @discardableResult
+  private func writeNoticeIndex(_ index: NoticeIndex) -> Bool {
+    guard let root = Self.noticeStateRoot() else { return false }
+    var bounded = index
+    bounded.entries = Array(index.entries.sorted { $0.recordedAt > $1.recordedAt }
+      .prefix(Self.maxNoticeEntries))
+    do {
+      try FileManager.default.createDirectory(
+        at: root, withIntermediateDirectories: true,
+        attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+      )
+      let data = try JSONEncoder().encode(bounded)
+      var file = root.appendingPathComponent(Self.noticeIndexName)
+      try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+      var values = URLResourceValues()
+      values.isExcludedFromBackup = true
+      try file.setResourceValues(values)
+      return true
+    } catch {
+      // Exact matches from the notification itself still work without the
+      // index; the caller reports that the fences were not written.
+      return false
+    }
+  }
+
+  /// False when the cutoff could not be written.
+  private static func writeNoticeSweep(at now: Double) -> Bool {
+    // The cutoff holds no account coordinates and outlives the protocol wipe
+    // so an extension that was already running can still read it.
+    guard let root = noticeContainer() else { return false }
+    let data = Data(String(now).utf8)
+    var file = root.appendingPathComponent("message-notice-sweep")
+    do {
+      try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    } catch {
+      return false
+    }
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? file.setResourceValues(values)
+    return true
+  }
+
+  private static let indexUnreadable = NoticeFailure(
+    code: "index_unreadable", message: "the notice index could not be read"
+  )
+  private static let indexUnwritten = NoticeFailure(
+    code: "index_unwritten", message: "the notice index could not be written"
+  )
+
+  private static func noticeKeyIsBounded(_ key: String) -> Bool {
+    !key.isEmpty && key.utf8.count <= 128
+  }
+
+  @objc public func linkMessageNotice(
+    senderId: String, wireMessageId: String, conversationId: String, messageId: String,
+    resolve: @escaping () -> Void, reject: @escaping (String, String) -> Void
+  ) {
+    let receivedAt = Date().timeIntervalSince1970
+    enqueueNotice(resolve: resolve, reject: reject) { _, finish in
+      // Keys out of bounds name nothing, and a link from before a full sweep
+      // is not made at all: neither is a failure.
+      guard Self.noticeKeyIsBounded(senderId), Self.noticeKeyIsBounded(wireMessageId),
+            Self.noticeKeyIsBounded(conversationId), Self.noticeKeyIsBounded(messageId),
+            receivedAt > self.noticeSweepCompletedAt else {
+        finish(nil)
+        return
+      }
+      guard var index = self.readNoticeIndex(now: receivedAt) else {
+        finish(Self.indexUnreadable)
+        return
+      }
+      let priorWire = index.entries.first { entry in
+        entry.senderId == senderId && entry.wireMessageId == wireMessageId
+      }
+      // An ambiguous wire pair is not a safe removal key.
+      if let priorWire,
+         priorWire.conversationId != conversationId || priorWire.messageId != messageId {
+        finish(nil)
+        return
+      }
+      let removed = index.entries.contains { entry in
+        entry.removed && ((entry.conversationId == conversationId && entry.messageId == messageId) ||
+          (entry.conversationId == conversationId && entry.messageId == nil && receivedAt <= entry.recordedAt))
+      }
+      index.entries.removeAll { entry in
+        entry.senderId == senderId && entry.wireMessageId == wireMessageId
+      }
+      index.entries.append(NoticeEntry(
+        senderId: senderId, wireMessageId: wireMessageId, conversationId: conversationId,
+        messageId: messageId, removed: removed, recordedAt: receivedAt
+      ))
+      let failure = self.writeNoticeIndex(index) ? nil : Self.indexUnwritten
+      if removed {
+        self.removeOwnedNotices(.wire(senderId, wireMessageId), index: index) { finish(failure) }
+      } else {
+        finish(failure)
+      }
+    }
+  }
+
+  @objc public func removeMessageNotice(
+    conversationId: String, messageId: String,
+    resolve: @escaping () -> Void, reject: @escaping (String, String) -> Void
+  ) {
+    guard Self.noticeKeyIsBounded(conversationId), Self.noticeKeyIsBounded(messageId) else {
+      resolve()
+      return
+    }
+    removeNotices(.message(conversationId, messageId), resolve: resolve, reject: reject)
+  }
+
+  @objc public func removeConversationNotices(
+    conversationId: String, resolve: @escaping () -> Void, reject: @escaping (String, String) -> Void
+  ) {
+    guard Self.noticeKeyIsBounded(conversationId) else { resolve(); return }
+    removeNotices(.conversation(conversationId), resolve: resolve, reject: reject)
+  }
+
+  @objc public func removePrivateNotices(
+    resolve: @escaping () -> Void, reject: @escaping (String, String) -> Void
+  ) {
+    removeNotices(.privateContent, resolve: resolve, reject: reject)
+  }
+
+  @objc public func removeAllMessageAndMissedCallNotices(
+    resolve: @escaping () -> Void, reject: @escaping (String, String) -> Void
+  ) {
+    removeNotices(.all, resolve: resolve, reject: reject)
+  }
+
+  /// Removes what is in scope, then reports whether the fences that keep a
+  /// late delivery from returning were written. The removal itself is not
+  /// skipped when they could not be.
+  private func removeNotices(
+    _ scope: NoticeScope, resolve: @escaping () -> Void, reject: @escaping (String, String) -> Void
+  ) {
+    enqueueNotice(resolve: resolve, reject: reject) { _, finish in
+      let now = Date().timeIntervalSince1970
+      let stored = self.readNoticeIndex(now: now)
+      var index = stored ?? NoticeIndex()
+      var reconcile = false
+      var sweptAll = false
+      var failure: NoticeFailure?
+      let unread = stored == nil ? Self.indexUnreadable : nil
+      switch scope {
+      case .all:
+        let swept = Self.writeNoticeSweep(at: now)
+        index = NoticeIndex()
+        let written = self.writeNoticeIndex(index)
+        failure = swept && written ? nil : Self.indexUnwritten
+        sweptAll = true
+        reconcile = true
+      case .privateContent:
+        index.privateSweptAt = now
+        if stored != nil, !self.writeNoticeIndex(index) { failure = Self.indexUnwritten }
+        failure = failure ?? unread
+        reconcile = true
+      case let .message(conversationId, messageId):
+        Self.recordNoticeRemoval(conversationId, messageId: messageId, now: now, index: &index)
+        if stored != nil, !self.writeNoticeIndex(index) { failure = Self.indexUnwritten }
+        failure = failure ?? unread
+        reconcile = true
+      case let .conversation(conversationId):
+        Self.recordNoticeRemoval(conversationId, messageId: nil, now: now, index: &index)
+        if stored != nil, !self.writeNoticeIndex(index) { failure = Self.indexUnwritten }
+        failure = failure ?? unread
+        reconcile = true
+      case .wire, .missedCalls:
+        break
+      }
+
+      let snapshot = index
+      let shouldReconcile = reconcile
+      let clearsAll = sweptAll
+      let outcome = failure
+      let done = {
+        if clearsAll { self.noticeSweepCompletedAt = Date().timeIntervalSince1970 }
+        finish(outcome)
+      }
+      self.removeOwnedNotices(scope, index: snapshot) {
+        // The center has no removal acknowledgement. Take another snapshot
+        // for notifications already handed to the OS at a removal boundary.
+        if shouldReconcile {
+          self.noticeQueue.asyncAfter(deadline: .now() + .milliseconds(200)) {
+            self.removeOwnedNotices(scope, index: snapshot, finish: done)
+          }
+        } else {
+          done()
+        }
+      }
+    }
+  }
+
+  private static func recordNoticeRemoval(
+    _ conversationId: String, messageId: String?, now: Double, index: inout NoticeIndex
+  ) {
+    for i in index.entries.indices
+      where index.entries[i].conversationId == conversationId &&
+        (messageId == nil || index.entries[i].messageId == messageId) {
+      index.entries[i].removed = true
+      index.entries[i].recordedAt = now
+    }
+    index.entries.removeAll {
+      $0.conversationId == conversationId && $0.messageId == messageId && $0.senderId == nil
+    }
+    index.entries.append(NoticeEntry(
+      conversationId: conversationId, messageId: messageId, removed: true, recordedAt: now
+    ))
+  }
+
+  private func removeOwnedNotices(
+    _ scope: NoticeScope, index: NoticeIndex, finish: @escaping () -> Void
+  ) {
+    let center = UNUserNotificationCenter.current()
+    center.getPendingNotificationRequests { pending in
+      self.noticeQueue.async {
+        let ids = pending.filter { Self.noticeMatches($0, scope: scope, index: index) }
+          .map(\.identifier)
+        if !ids.isEmpty { center.removePendingNotificationRequests(withIdentifiers: ids) }
+        center.getDeliveredNotifications { delivered in
+          self.noticeQueue.async {
+            let ids = delivered.map(\.request)
+              .filter { Self.noticeMatches($0, scope: scope, index: index) }.map(\.identifier)
+            if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+            finish()
+          }
+        }
+      }
+    }
+  }
+
+  private static func noticeMatches(
+    _ request: UNNotificationRequest, scope: NoticeScope, index: NoticeIndex
+  ) -> Bool {
+    let content = request.content
+    let info = content.userInfo
+    if request.identifier.hasPrefix(missedCallPrefix) {
+      switch scope {
+      case .all: return true
+      case .privateContent:
+        return isPrivateNotice(content, title: genericMissedCallTitle, body: genericMissedCallBody)
+      case let .conversation(peer), let .missedCalls(peer):
+        if peer.isEmpty { return true }
+        if let ownedPeer = info[noticePeerKey] as? String { return ownedPeer == peer }
+        let tail = request.identifier.dropFirst(missedCallPrefix.count).split(separator: ".")
+        return tail.count == 2 && tail[0] == peer && UUID(uuidString: String(tail[1])) != nil
+      case .wire, .message: return false
+      }
+    }
+
+    // The APNs message shape also identifies generic and legacy requests.
+    guard let t = info["t"] as? [String: Any],
+          let senderId = t["from"] as? String, !senderId.isEmpty,
+          let wireMessageId = t["msgId"] as? String, !wireMessageId.isEmpty,
+          t["ts"] is NSNumber, t["msgType"] is String, t["payload"] is String else { return false }
+    switch scope {
+    case .all: return true
+    case .privateContent:
+      return isPrivateNotice(content, title: genericMessageTitle, body: genericMessageBody)
+    case let .wire(sender, wire): return senderId == sender && wireMessageId == wire
+    case .missedCalls: return false
+    case .conversation, .message:
+      let linked = index.entries.first { entry in
+        entry.senderId == senderId && entry.wireMessageId == wireMessageId
+      }
+      let coordinates: (conversation: String, message: String)
+      if let linked, let messageId = linked.messageId {
+        coordinates = (linked.conversationId, messageId)
+      } else if let conversationId = info[noticeConversationKey] as? String,
+                let messageId = info[noticeMessageKey] as? String {
+        coordinates = (conversationId, messageId)
+      } else {
+        return false
+      }
+      switch scope {
+      case let .conversation(conversationId):
+        return coordinates.conversation == conversationId
+      case let .message(conversationId, messageId):
+        return coordinates.conversation == conversationId && coordinates.message == messageId
+      default: return false
+      }
+    }
+  }
+
+  private static func isPrivateNotice(
+    _ content: UNNotificationContent, title: String, body: String
+  ) -> Bool {
+    if (content.userInfo[noticePrivateKey] as? Bool) == true { return true }
+    // Do not let a stale or missing marker spare visible private text.
+    if !content.subtitle.isEmpty || !content.attachments.isEmpty { return true }
+    if content.title.isEmpty, content.body.isEmpty { return false }
+    return content.title != title || content.body != body
   }
 
   /// This binary's bundle identifier.

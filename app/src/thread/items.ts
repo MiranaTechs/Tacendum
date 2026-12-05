@@ -1,10 +1,9 @@
-// Pure conversation-list construction: message grouping, synthetic call and
-// approval rows, round headers, unread boundaries, and stable list keys.
+// Pure conversation-list construction: message grouping, synthetic call
+// rows, unread boundaries, and stable list keys.
 // Database and envelope imports are type-only. Runtime dependencies flow
-// toward rounds, time and constants, never toward screens.
-import { type ApprovalRow, type CallLogRow, type MessageRow, type MessageStatus } from '../db';
+// toward time and constants, never toward screens.
+import { type CallLogRow, type MessageRow, type MessageStatus } from '../db';
 import { type Envelope } from '../envelope';
-import { roundRanges, rowKey, type RoundRange } from '../rounds';
 import { clockLabel, sameDay } from '../time';
 import { GROUP_WINDOW_MS } from './constants';
 
@@ -17,22 +16,10 @@ export interface ThreadItem {
    * signalling never becomes a message row; these are derived at render
    * time from call_log). */
   call?: CallLogRow;
-  /** Present when this item is an APPROVAL, rendered as the card — the same
-   * synthetic-row scheme as calls, derived at render time from the
-   * `approvals` table. An approval never becomes a message row, because its
-   * body would hold a command line at rest. */
-  approval?: ApprovalRow;
   /** The unread divider: how many messages arrived since the
    * thread was last open. Set on exactly one item, placed above the first
    * of them; `row` is then a placeholder carrying that row's ts. */
   divider?: number;
-  /** Present when this item is a ROUND HEADER: the
-   * synthetic full-width line over the first answer of a round, produced by
-   * the round pass exactly as `divider` is. `row` is then a placeholder
-   * carrying the first member's ts, and it is NEVER written to the
-   * database — a round is a client-side reading of messages that stand on
-   * their own, joined on a reply reference this phone resolved itself. */
-  round?: RoundRange;
   /** The row's body, parsed ONCE per data change and carried here so the
    * grouping pass, the quote resolver and the mounted row all read the
    * same answer without repeated parsing. Null for plain text and for the
@@ -52,22 +39,9 @@ export interface ThreadItem {
 export function threadKey(item: ThreadItem): string {
   return item.divider != null
     ? 'unread-divider'
-    : // A round header's own namespace: its anchor key is
-      // built from a peer-chosen msgId, so without one it could collide with
-      // the very row it stands over. The placeholder's msgId carries the
-      // namespace AND the first member, because the anchor key alone is NOT
-      // unique per item: `close()` drops the open round on any outbound,
-      // system or non-agent row and the next qualifying row re-opens under
-      // the SAME anchor, so one turn answered, interrupted and answered
-      // again yields two headers — and two identical keyExtractor values is
-      // a VirtualizedList reusing one cell for two different items.
-      item.round
-      ? item.row.msgId
-      : item.approval
-        ? `approval:${item.approval.q}`
-        : item.call
-          ? `call:${item.call.cid}`
-          : `${item.row.msgId}:${item.row.direction}`;
+    : item.call
+      ? `call:${item.call.cid}`
+      : `${item.row.msgId}:${item.row.direction}`;
 }
 
 /** The placeholder behind a call item. Empty body: every envelope parse on it
@@ -84,48 +58,10 @@ export function callPlaceholderRow(c: CallLogRow): MessageRow {
   };
 }
 
-/** The placeholder behind an approval card — callPlaceholderRow's scheme:
- * empty body, so message-only code paths fall through harmlessly. */
-export function approvalPlaceholderRow(a: ApprovalRow): MessageRow {
-  return {
-    msgId: `approval:${a.q}`,
-    peerId: a.peerId,
-    direction: 'in',
-    body: '',
-    ts: a.ts,
-    status: 'received' as MessageStatus,
-    deletedAt: null,
-  };
-}
-
-/** The placeholder behind a round header — `callPlaceholderRow`'s scheme
- * again: empty body, so every envelope parse on it yields null and every
- * message-only path falls through harmlessly. Its ts is the first member's,
- * so a day label above it stays truthful. Never written to the database. */
-export function roundPlaceholderRow(
-  first: MessageRow,
-  anchorKey: string,
-): MessageRow {
-  return {
-    // Namespaced by the anchor AND identified by the FIRST MEMBER, which is
-    // stable data rather than an index (a requery shifts indices, and this
-    // string is the list key). Two rounds can share one anchor; no two can
-    // share a first member.
-    msgId: `round:${anchorKey}:${rowKey(first.msgId, first.direction)}`,
-    peerId: first.peerId,
-    direction: 'in',
-    body: '',
-    ts: first.ts,
-    status: 'received' as MessageStatus,
-    deletedAt: null,
-  };
-}
-
 /**
  * Whether a row's AUTHENTICATED sender is an agent — the AI badge's one
- * question, stated ONCE here because two
- * surfaces now ask it: the bubble's badge and spoken attribution, and the
- * round pass's membership test. A round is not a third source of that signal.
+ * question, stated ONCE here so the bubble's badge and its spoken
+ * attribution can never answer it differently.
  *
  * Two sources and ONLY these two:
  *
@@ -141,9 +77,8 @@ export function roundPlaceholderRow(
  *    the wire can establish without a server record.
  *
  * Never the words, never a shared name, never a render-time body parse — a
- * body that merely LOOKS marked cannot badge a row that arrived unmarked, and
- * cannot join a round either. Inbound only: my own sends are a person typing
- * on this phone.
+ * body that merely LOOKS marked cannot badge a row that arrived unmarked.
+ * Inbound only: my own sends are a person typing on this phone.
  */
 export function aiSenderOf(
   row: MessageRow,
@@ -210,20 +145,11 @@ export interface UnreadWindow {
 export function buildItems(
   rows: MessageRow[],
   callAt: (CallLogRow | undefined)[],
-  approvalAt: (ApprovalRow | undefined)[],
   /** `rows[i]`'s parsed body — the caller's once-per-row parse. */
   envelopes: (Envelope | null)[],
   /** The open's unread window, or null while unknown — no divider is drawn
    * against a guess. */
   unreadWindow: UnreadWindow | null,
-  /** What the round pass needs and cannot derive here:
-   * who is an agent, and which stored row a reply reference resolves to. */
-  round: {
-    aiSender: (row: MessageRow) => boolean;
-    /** The anchor's list key, or null when the row carries no reply ref or
-     * the ref does not resolve against rows this phone holds. */
-    anchorKey: (row: MessageRow, envelope: Envelope | null) => string | null;
-  },
 ): ThreadItem[] {
     // Screenshot notices render as full-width system rows that ignore every
     // grouping flag — so they must be transparent to direction runs, like the
@@ -233,10 +159,6 @@ export function buildItems(
     // otherwise a neighbour loses the timestamp this one never shows.
     const system = rows.map((r, i) => {
       if (callAt[i]) return true;
-      // An approval card is full-width and prints no clock, so it must be
-      // grouping-transparent — the same defect class the vault line above
-      // records: missing from this list, the symptom shows on the NEIGHBOUR.
-      if (approvalAt[i]) return true;
       if (r.deletedAt) return true;
       // An outsider row renders full-width and tagged,
       // so it is grouping-transparent for the same reason the notices are.
@@ -281,42 +203,17 @@ export function buildItems(
     // that arrived after the previous open AND BEFORE THIS ONE, counting
     // every such row — a message that lands while the thread is up is being
     // read, not waiting to be read. Events
-    // (the system rows above), calls and approval cards are not messages a
-    // person has yet to read, so they neither count nor carry the line.
+    // (the system rows above) and calls are not messages a person has yet to
+    // read, so they neither count nor carry the line.
     const unread = rows.map(
       (r, i) =>
         unreadWindow !== null &&
         !system[i] &&
         !callAt[i] &&
-        !approvalAt[i] &&
         isUnreadRow(r, unreadWindow),
     );
     const firstUnread = unread.indexOf(true);
     const unreadCount = unread.filter(Boolean).length;
-    // THE ROUND PASS. Computed over ROWS, before any item
-    // is pushed, so the ranges index the same list the grouping flags were
-    // computed from. Calls and approval cards join `system` here for the
-    // reason they join it above: they are events, they break a run, and they
-    // are never the human turn a round answers.
-    const rounds = roundRanges(
-      rows.map((r, i) => ({
-        msgId: r.msgId,
-        direction: r.direction,
-        system: system[i] || !!callAt[i] || !!approvalAt[i],
-        aiSender: round.aiSender(r),
-        // The AUTHENTICATED author, beside `aiSender` and from the same kind
-        // of source — the row's column, never the body. The header counts
-        // DISTINCT values of it, so one agent answering twice is one agent
-        // and a 1:1 (every authorId null, one peer) grows no header at all.
-        authorId: r.authorId ?? null,
-        arrivedAt: r.arrivedAt ?? null,
-      })),
-      (_item, i) => round.anchorKey(rows[i]!, envelopes[i] ?? null),
-    );
-    /** Row index → the round that STARTS there, so the header can be emitted
-     * in one pass beside the divider. */
-    const roundAt = new Map<number, RoundRange>();
-    for (const r of rounds) roundAt.set(r.first, r);
     const items: ThreadItem[] = [];
     rows.forEach((row, i) => {
       const prev = rows[i - 1];
@@ -330,11 +227,6 @@ export function buildItems(
         !!prev &&
         !system[i] &&
         !system[i - 1] &&
-        // A round header stands between them: the run
-        // ends here, so the first answer of a round keeps its own author
-        // label and its own corner instead of being tucked under a bubble
-        // the header has already separated it from.
-        !roundAt.has(i) &&
         prev.direction === row.direction &&
         // In a room, direction alone lies: two inbound neighbours can be two
         // different PEOPLE, and grouping them would hide the second author's
@@ -348,9 +240,6 @@ export function buildItems(
         !!next &&
         !system[i] &&
         !system[i + 1] &&
-        // The same break, seen from the row above it — so THIS row is last in
-        // its group and keeps the clock label the header never prints.
-        !roundAt.has(i + 1) &&
         next.direction === row.direction &&
         (next.authorId ?? null) === (row.authorId ?? null) &&
         after >= 0 &&
@@ -358,8 +247,6 @@ export function buildItems(
         sameDay(next.ts, row.ts);
       const lastInGroup = !groupedAfter;
       const newDay = !prev || !sameDay(prev.ts, row.ts);
-      // Whichever full-width line lands here FIRST takes the day label with
-      // it, so the eye reads the date, then the line, then the message.
       let dayTaken = false;
       if (i === firstUnread) {
         // The divider takes the day label with it, so the eye reads the
@@ -377,28 +264,9 @@ export function buildItems(
         });
         dayTaken = true;
       }
-      const roundHere = roundAt.get(i);
-      if (roundHere) {
-        // THE DIVIDER WINS THE SLOT: when both land on the
-        // same row the divider is emitted first, then the header, then the
-        // row. A round must never hide the row the divider points at — which
-        // is also why the BRIEFS are visible by default and only the details
-        // are collapsed.
-        items.push({
-          row: roundPlaceholderRow(row, roundHere.anchorKey),
-          envelope: null,
-          round: roundHere,
-          firstInGroup: true,
-          lastInGroup: true,
-          newDay: dayTaken ? false : newDay,
-          showClock: false,
-        });
-        dayTaken = true;
-      }
       items.push({
         row,
         call: callAt[i],
-        approval: approvalAt[i],
         envelope: envelopes[i] ?? null,
         firstInGroup: !groupedBefore,
         lastInGroup,

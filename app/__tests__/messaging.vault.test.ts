@@ -81,6 +81,7 @@ jest.mock('../src/db', () => ({
   markChatOpened: jest.fn(async () => undefined),
   setLocalName: jest.fn(async () => undefined),
   replaceSiblingMachinePeers: jest.fn(async () => undefined),
+  getGroup: jest.fn(async () => null),
   // vault
   getVaultItem: jest.fn(async () => null),
   listVaultSlots: jest.fn(async () => []),

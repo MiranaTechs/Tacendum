@@ -1,0 +1,2 @@
+model = "fixture-model"
+notify = ["@@NODE@@", "@@ENTRY@@", "codex-notify-dispatch", "--plan-v1", "eyJ2IjoxLCJhY2NvdW50IjoiZml4dHVyZS1vbmUiLCJwcmV2aW91cyI6W3siYXJndiI6WyIvdXNyL2xvY2FsL2Jpbi9ub3RpZmllciIsIi0tZnJvbS1jb2RleCJdLCJlbnYiOnsiTk9USUZJRVJfQ0hBTk5FTCI6ImZpeHR1cmUifX1dLCJ0YWNlbmR1bUVudiI6eyJGSVhUVVJFX0ZMQUciOiIxIn19"] # tacendum: E2EE notify-on-finish (tacendum setup codex)

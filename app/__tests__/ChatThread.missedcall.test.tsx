@@ -73,7 +73,7 @@ beforeEach(async () => {
       appStateListeners.push(fn);
       return { remove: jest.fn() };
     }) as unknown as typeof AppState.addEventListener);
-  clear = jest.spyOn(missedCallBridge, 'clear').mockResolvedValue(undefined);
+  clear = jest.spyOn(missedCallBridge, 'clear').mockResolvedValue(true);
   await db.close();
   sqlite.reset();
   db.setWorkspace('real');

@@ -179,8 +179,8 @@ export function resetMessageSoundForDuress(): void {
 let focused: string | null = null;
 
 /**
- * The conversation the person is reading, registered by ChatThreadScreen on
- * mount and cleared on unmount — a 1:1's peer id or a room's group id, the
+ * The conversation the person is reading, registered by ChatThreadScreen
+ * while visible — a 1:1's peer id or a room's group id, the
  * same key `applyContent` calls `convId`. Route state lives in App.tsx and
  * is deliberately not consumed here (visibleSurface.ts's consumer cap): the
  * thread screen is the one component that can honestly say it is open.
@@ -201,22 +201,19 @@ export function focusedConversation(): string | null {
 
 // --- the call probe ----------------------------------------------------------
 
-let inCallProbe: () => boolean = () => false;
+const noCall = () => false;
+let inCallProbe = noCall;
 
 /**
- * Inject "is a call up" from the call module, which may not be imported here
- * (messaging.ts imports this file, and messaging stays free of call symbols
- * by doctrine — the CallService is its subscriber, never its import).
- * Unwired, the answer is "no" and the native gate alone decides: on iOS
- * that is `CXCallObserver`, which sees every CallKit-reported call
- * (Tacendum's, ringing or answered, and cellular); on Android it is the
- * audio mode, which sees only an ANSWERED Telecom call. The call module's
- * one wiring line (`setInCallProbe(() => <1:1 or group call not idle>)`
- * inside `startCalling`) closes the Android pre-answer gap and is the call
- * lane's to land; nothing here assumes it has.
+ * Read the live call state without importing the call module into messaging.
+ * The JavaScript probe covers ringing, when Android's native audio-mode
+ * check has not yet seen an active call.
  */
-export function setInCallProbe(probe: () => boolean): void {
+export function setInCallProbe(probe: () => boolean): () => void {
   inCallProbe = probe;
+  return () => {
+    if (inCallProbe === probe) inCallProbe = noCall;
+  };
 }
 
 // --- the transport clock -----------------------------------------------------
@@ -331,7 +328,7 @@ export function resetMessageSoundForTests(): void {
   duressChoice = true;
   loading = null;
   focused = null;
-  inCallProbe = () => false;
+  inCallProbe = noCall;
   transportOpenedAt = 0;
   lastChimeAt = 0;
 }

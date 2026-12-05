@@ -69,11 +69,10 @@ jest.mock('../src/api', () => ({
   uploadBlob: jest.fn().mockRejectedValue(new Error('network in test')),
   downloadBlob: jest.fn().mockRejectedValue(new Error('network in test')),
   apiWsTicket: jest.fn().mockRejectedValue(new Error('network in test')),
-  // The consent edge routes: a uniform 204 → void. The ONLY things a
-  // setRoomConsent test needs to observe are that they were CALLED (the edge
-  // is written) and with what — never a return value, because the route
-  // deliberately answers the same for everything.
-  apiConsentWrite: jest.fn().mockResolvedValue(undefined),
+  // The sharing withdrawal route: a uniform 204 → void. The ONLY thing a
+  // stop-sharing test needs to observe is that it was CALLED, and with what —
+  // never a return value, because the route deliberately answers the same
+  // for everything.
   apiConsentDelete: jest.fn().mockResolvedValue(undefined),
 }));
 
@@ -167,6 +166,16 @@ function bindRealEngine(): void {
 
 const q = (sql: string, ...args: unknown[]): Row[] =>
   engine.prepare(sql).all(...args);
+/** A machine this device recorded (the `machine_peers` row an earlier
+ * build wrote when the server confirmed it), seeded straight into the store:
+ * this build writes that table only when a Disconnect is confirmed. */
+const recordMachine = (id: string, at: number): void => {
+  q(
+    'INSERT INTO machine_peers (peerId, learnedAt) VALUES (?, ?) ON CONFLICT(peerId) DO NOTHING',
+    id,
+    at,
+  );
+};
 
 // --- ids --------------------------------------------------------------------
 
@@ -556,6 +565,64 @@ describe('recipients — the folded membership and nobody else', () => {
     expect(
       slots.find(s => s.memberId === BEN && s.writerId === BEN)!.state,
     ).toBe('out');
+  });
+});
+
+describe('the invitation to a brand-new member and the room’s agent labels', () => {
+  /** An earlier build classed DAN as an agent on this phone's own slot. */
+  async function roomWithClassedAgent(): Promise<string> {
+    await db.upsertChat(BEN, 'Ben');
+    await db.upsertChat(DAN, 'Agent');
+    const { groupId } = await createMyRoom([BEN, DAN]);
+    q(
+      `UPDATE group_members SET class = 'integration'
+       WHERE groupId = ? AND memberId = ? AND writerId = ?`,
+      groupId,
+      DAN,
+      ME,
+    );
+    return groupId;
+  }
+
+  test('the newcomer’s invitation carries the agent labels the room already holds', async () => {
+    const groupId = await roomWithClassedAgent();
+    await db.upsertChat(CARA, 'Cara');
+    await ownerRosterWrite(groupId, CARA, 'in');
+    await waitForSent(3);
+    const invite = composedFor().get(CARA)!;
+    expect(invite.tcm).toBe('grp.new');
+    expect(invite.ic).toEqual([DAN]);
+    // The standing members get the roster write, unclassed.
+    expect(composedFor().get(BEN)).toMatchObject({ tcm: 'grp.roster', m: CARA });
+    expect('c' in composedFor().get(BEN)!).toBe(false);
+  });
+
+  test('a roster write that claims the new member is an agent never classes them in the invitation', async () => {
+    const groupId = await roomWithClassedAgent();
+    await db.upsertChat(CARA, 'Cara');
+    const seq = await db.reserveGroupSeq(groupId, 'writer');
+    await messaging.fanOutMembership(
+      groupId,
+      { tcm: 'grp.roster', g: groupId, m: CARA, s: 'in', n: seq, c: 'integration' },
+      {
+        apply: async () => {
+          const store = await db.loadGroupStore(groupId);
+          const applied = applyRosterWrite(
+            store,
+            ME,
+            { writerId: ME, memberId: CARA, seq, state: 'in' },
+            ownerOnlyPolicy,
+          );
+          await store.persist();
+          return applied.outcome === 'applied';
+        },
+      },
+    );
+    await waitForSent(3);
+    const invite = composedFor().get(CARA)!;
+    expect(invite.tcm).toBe('grp.new');
+    // DAN's existing label is carried; CARA is not classed by the invitation.
+    expect(invite.ic).toEqual([DAN]);
   });
 });
 
@@ -1188,15 +1255,217 @@ describe('history sharing — the seams that are not about the happy path', () =
     );
     expect(crypto.encryptText.mock.calls).toEqual([]);
   });
+
+  test.each([
+    ['a machine this phone recorded', 'machine'],
+    ['a member whose own message here carried the AI marker', 'marker'],
+  ] as const)(
+    'the room’s history is never shared with an AI agent (%s): refused before anything is composed',
+    async (_label, kind) => {
+      await db.upsertChat(BEN, 'Ben');
+      await db.upsertChat(DAN, 'Agent');
+      const { groupId } = await createMyRoom([BEN, DAN]);
+      // Recorded after the room was made: a room is never made with an
+      // account already recorded as an AI agent.
+      if (kind === 'machine') recordMachine(DAN, 900);
+      await seedTalk(groupId, 2);
+      if (kind === 'marker') {
+        await db.insertMessage({
+          msgId: `${DAN}.${pad('AIM')}`,
+          peerId: groupId,
+          direction: 'in',
+          body: 'from the agent',
+          ts: 900,
+          status: 'received',
+          authorId: DAN,
+          ai: 1,
+        });
+      }
+      crypto.encryptText.mockClear();
+      ws.calls.send.mockClear();
+
+      await expect(messaging.shareHistory(groupId, DAN, 50)).rejects.toThrow(
+        'history is not shared with an AI agent',
+      );
+      expect(crypto.encryptText.mock.calls).toEqual([]);
+      expect(sentFrames()).toEqual([]);
+      expect(q(`SELECT msgId FROM outbox`)).toEqual([]);
+    },
+  );
 });
 
-describe('setRoomConsent — the member-consent decision', () => {
+describe('history goes only to someone this phone can tell is not an AI agent', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  /** Real words in the room, so there is something to relay. */
+  async function seedTalk(groupId: string, n: number): Promise<void> {
+    for (let i = 0; i < n; i++) {
+      await db.insertMessage({
+        msgId: `${BEN}.H${String(i).padStart(25, '0')}`,
+        peerId: groupId,
+        direction: 'in',
+        body: `what Ben said ${i}`,
+        ts: 1_000 + i,
+        status: 'received',
+        authorId: BEN,
+      });
+    }
+  }
+  /** What was sealed for one member: its room envelopes, parsed. */
+  const sealedFor = (peer: string): Row[] =>
+    (crypto.encryptText.mock.calls as Array<[string, string, string]>)
+      .filter(([, to]) => to === peer)
+      .map(([, , plaintext]) => {
+        try {
+          return JSON.parse(plaintext) as Row;
+        } catch {
+          return {};
+        }
+      })
+      .filter(e => typeof e.tcm === 'string' && String(e.tcm).startsWith('grp.'));
+  const transcriptLegsFor = (peer: string): Row[] =>
+    sealedFor(peer).filter(e => e.tcm === 'grp.hist' && e.e !== undefined);
+  /** A room DAN is in, his slot carrying the agent class an earlier build
+   * wrote, or nothing. */
+  async function roomWithDan(classed: boolean): Promise<string> {
+    await db.upsertChat(BEN, 'Ben');
+    await db.upsertChat(DAN, 'Dan');
+    const { groupId } = await createMyRoom([BEN, DAN]);
+    if (classed) {
+      q(
+        `UPDATE group_members SET class = 'integration'
+         WHERE groupId = ? AND memberId = ? AND writerId = ?`,
+        groupId,
+        DAN,
+        ME,
+      );
+    }
+    await seedTalk(groupId, 3);
+    crypto.encryptText.mockClear();
+    ws.calls.send.mockClear();
+    return groupId;
+  }
+
+  test.each([
+    ['this device’s machine record', () => recordMachine(DAN, 900)],
+    [
+      'a linked device’s machine list',
+      () =>
+        q(
+          `INSERT INTO sibling_machine_peers (agentId, deviceUserId, updatedAt) VALUES (?, ?, 1)`,
+          DAN,
+          pad('MYPAD'),
+        ),
+    ],
+    [
+      'a live sharing grant',
+      () =>
+        q(`INSERT INTO agent_consent (peerId, state, decidedAt) VALUES (?, 'consented', 1)`, DAN),
+    ],
+  ])(
+    'someone picked as a person and recorded as an AI agent before the share (%s) gets nothing, and nothing is announced',
+    async (_label, record) => {
+      const groupId = await roomWithDan(false);
+      record();
+      await expect(messaging.shareHistory(groupId, DAN, 50)).rejects.toThrow(
+        'history is not shared with an AI agent',
+      );
+      expect(crypto.encryptText.mock.calls).toEqual([]);
+      expect(q(`SELECT msgId FROM outbox`)).toEqual([]);
+    },
+  );
+
+  test.each([
+    ['the roster’s class', true],
+    ['the AI marker on its messages here', false],
+  ] as const)(
+    'an agent known only from %s gets no entry when the room cannot be read a second time',
+    async (_label, classed) => {
+      const groupId = await roomWithDan(classed);
+      if (!classed) {
+        await db.insertMessage({
+          msgId: `${DAN}.${pad('AIM')}`,
+          peerId: groupId,
+          direction: 'in',
+          body: 'from the agent',
+          ts: 900,
+          status: 'received',
+          authorId: DAN,
+          ai: 1,
+        });
+      }
+      const realGetGroup = db.getGroup;
+      let reads = 0;
+      jest.spyOn(db, 'getGroup').mockImplementation(async id => {
+        reads += 1;
+        if (reads > 1) throw new Error('database is busy');
+        return realGetGroup(id);
+      });
+
+      await expect(messaging.shareHistory(groupId, DAN, 50)).rejects.toThrow();
+      expect(transcriptLegsFor(DAN)).toEqual([]);
+      expect(crypto.encryptText.mock.calls).toEqual([]);
+      expect(q(`SELECT msgId FROM outbox`)).toEqual([]);
+    },
+  );
+
+  test.each([
+    ['the agent records', 'listRecognisedAgents'],
+    ['the machine records', 'listMachinePeers'],
+    ['the AI marker', 'listRoomAgentAuthorIds'],
+  ] as const)('a person gets nothing when %s cannot be read', async (_label, read) => {
+    const groupId = await roomWithDan(false);
+    jest.spyOn(db, read).mockRejectedValue(new Error('database is busy'));
+    await expect(messaging.shareHistory(groupId, DAN, 50)).rejects.toThrow();
+    expect(crypto.encryptText.mock.calls).toEqual([]);
+    expect(q(`SELECT msgId FROM outbox`)).toEqual([]);
+  });
+
+  test('someone recorded as an AI agent while the announcement goes out gets no entry', async () => {
+    const groupId = await roomWithDan(false);
+    const real = messaging.fanOutMembership.bind(messaging);
+    jest
+      .spyOn(messaging, 'fanOutMembership')
+      .mockImplementationOnce(async (...args) => {
+        const result = await real(...args);
+        // A linked device's machine list lands while the announcement goes.
+        q(
+          `INSERT INTO sibling_machine_peers (agentId, deviceUserId, updatedAt) VALUES (?, ?, 1)`,
+          DAN,
+          pad('MYPAD'),
+        );
+        return result;
+      });
+
+    await expect(messaging.shareHistory(groupId, DAN, 50)).rejects.toThrow(
+      'history is not shared with an AI agent',
+    );
+    // The room was told, as it is for every share; no words went to DAN.
+    expect(sealedFor(BEN).filter(e => e.tcm === 'grp.hist')).toHaveLength(1);
+    expect(transcriptLegsFor(DAN)).toEqual([]);
+  });
+
+  test('the person the share is for still gets every entry', async () => {
+    const groupId = await roomWithDan(false);
+    const result = await messaging.shareHistory(groupId, DAN, 50);
+    expect(result).toEqual({ shared: 3, announced: true });
+    expect(transcriptLegsFor(DAN).map(e => (e.e as Row).b)).toEqual([
+      'what Ben said 0',
+      'what Ben said 1',
+      'what Ben said 2',
+    ]);
+    // Entries go to the newcomer alone; Ben hears only the announcement.
+    expect(transcriptLegsFor(BEN)).toEqual([]);
+  });
+});
+
+describe('stopping sharing with an agent, as the people in a shared room hear it', () => {
   const api = jest.requireMock('../src/api') as {
-    apiConsentWrite: jest.Mock;
     apiConsentDelete: jest.Mock;
   };
   beforeEach(() => {
-    api.apiConsentWrite.mockClear().mockResolvedValue(undefined);
     api.apiConsentDelete.mockClear().mockResolvedValue(undefined);
   });
 
@@ -1206,140 +1475,64 @@ describe('setRoomConsent — the member-consent decision', () => {
        WHERE peerId = ? AND body LIKE '%grp.consent%'`,
       groupId,
     );
+  /** This user's recorded decision about one agent; no row is 'undecided'. */
+  const consentState = (agentId: string): string =>
+    String(
+      q(`SELECT state FROM agent_consent WHERE peerId = ?`, agentId)[0]?.state ??
+        'undecided',
+    );
 
-  test('share writes the global edge FIRST, records the local decision, and announces it to the room', async () => {
+  test('it deletes the edge, records the refusal, and announces a hold in the room', async () => {
     const { groupId } = await createMyRoom([DAN]);
-    const res = await messaging.setRoomConsent(groupId, DAN, true);
-    // 1. THE EDGE — the only delivery-gating act. Written, not deleted.
-    expect(api.apiConsentWrite).toHaveBeenCalledWith('token-1', DAN);
-    expect(api.apiConsentDelete).not.toHaveBeenCalled();
-    // 2. THIS CLIENT'S OWN RECORD (the 204 is uniform, so the local row
-    //    is the only place the app knows it tried).
-    expect(await db.getAgentConsent(DAN)).toBe('consented');
-    // 3. THE GROUP-VISIBLE ANNOUNCEMENT — one out-row carrying the stance,
-    //    sealed into the room; the relay never parsed it.
-    const rows = consentRows(groupId);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.direction).toBe('out');
-    expect(JSON.parse(String(rows[0]!.body))).toMatchObject({
-      tcm: 'grp.consent',
-      g: groupId,
-      a: DAN,
-      s: 'share',
-    });
-    expect(res).toEqual({ atCap: false, announced: true });
-  });
-
-  test('hold deletes the edge and records the refusal — "refusing writes nothing" on the server', async () => {
-    const { groupId } = await createMyRoom([DAN]);
-    await messaging.setRoomConsent(groupId, DAN, false);
+    await messaging.stopSharingWithAgent(DAN);
     expect(api.apiConsentDelete).toHaveBeenCalledWith('token-1', DAN);
-    expect(api.apiConsentWrite).not.toHaveBeenCalled();
-    expect(await db.getAgentConsent(DAN)).toBe('refused');
-    // The load-bearing announcement: "isn't sharing" rides as `hold`.
+    expect(consentState(DAN)).toBe('refused');
     expect(JSON.parse(String(consentRows(groupId)[0]!.body))).toMatchObject({
       s: 'hold',
       a: DAN,
     });
   });
 
-  test('the edge is written FIRST: a refused POST leaves NOTHING local or group-visible claiming the stance', async () => {
+  test('a duress session touches NO edge route and NO wire, throws nothing, and records the choice in the decoy', async () => {
     const { groupId } = await createMyRoom([DAN]);
-    api.apiConsentWrite.mockRejectedValueOnce(new Error('refused'));
-    await expect(messaging.setRoomConsent(groupId, DAN, true)).rejects.toBeTruthy();
-    // The decision did not take: no local record, no announcement row.
-    expect(await db.getAgentConsent(DAN)).toBe('undecided');
-    expect(consentRows(groupId)).toHaveLength(0);
-  });
-
-  test('m2: the CONSENT_MAX_EDGES-th successful share does NOT flag the cap — the server stores while edges < the ceiling, so it took', async () => {
-    const { groupId } = await createMyRoom([DAN]);
-    // 15 other agents already locally consented; DAN makes 16 (= the ceiling) —
-    // the last the server still stores. A local count of EXACTLY the ceiling
-    // implies nothing was dropped, so there is no cap note. (With `>=` reverted
-    // in, this expects `true` and goes red — the off-by-one this test exists to catch.)
-    for (let i = 0; i < 15; i++) {
-      await db.setAgentConsent(pad('CONS' + String(i).padStart(3, '0')), 'consented', 1000 + i);
-    }
-    const res = await messaging.setRoomConsent(groupId, DAN, true); // the 16th
-    expect(await db.countConsentedAgents()).toBe(16);
-    expect(res.atCap).toBe(false);
-    // The edge was still written and announced regardless of the cap note.
-    expect(api.apiConsentWrite).toHaveBeenCalledWith('token-1', DAN);
-    expect(consentRows(groupId)).toHaveLength(1);
-  });
-
-  test('m2: only a count ABOVE the ceiling flags the cap — 17 is the first that implies a prior full slate and a possibly-dropped write', async () => {
-    const { groupId } = await createMyRoom([DAN]);
-    // 16 other agents already locally consented; DAN would be the 17th — the
-    // first the server may have silently dropped over the cap.
-    for (let i = 0; i < 16; i++) {
-      await db.setAgentConsent(pad('CONS' + String(i).padStart(3, '0')), 'consented', 1000 + i);
-    }
-    const res = await messaging.setRoomConsent(groupId, DAN, true); // the 17th
-    expect(await db.countConsentedAgents()).toBe(17);
-    expect(res.atCap).toBe(true);
-    // Still written and announced — the cap note is advisory, never an error,
-    // and never reads the server (there is no read route).
-    expect(api.apiConsentWrite).toHaveBeenCalledWith('token-1', DAN);
-    expect(consentRows(groupId)).toHaveLength(1);
-  });
-
-  test('below the ceiling, share does not flag the cap; and a hold never does', async () => {
-    const { groupId } = await createMyRoom([DAN]);
-    await db.setAgentConsent(pad('CONS000'), 'consented', 1000);
-    expect((await messaging.setRoomConsent(groupId, DAN, true)).atCap).toBe(false);
-    expect((await messaging.setRoomConsent(groupId, DAN, false)).atCap).toBe(false);
-  });
-
-  test('m4: a duress session touches NO edge route and NO wire, throws nothing, and presents as success', async () => {
-    const { groupId } = await createMyRoom([DAN]);
-    // The token is still 'token-1' from start() in real mode — the coordinator's
-    // point: the duress seam must NOT lean on `this.token` being null. Flip only
-    // the session mode, exactly as a coerced unlock does.
+    // The token is still 'token-1' from start() in real mode: the duress
+    // seam must NOT lean on `this.token` being null. Flip only the session
+    // mode, exactly as a coerced unlock does.
     session.setMode('duress');
     ws.calls.send.mockClear();
 
-    const res = await messaging.setRoomConsent(groupId, DAN, true);
+    let settled = false;
+    const decision = messaging.stopSharingWithAgent(DAN).then(() => {
+      settled = true;
+    });
     await flush();
+    expect(settled).toBe(true);
+    await decision;
     await new Promise<void>(resolve => setTimeout(() => resolve(), 200));
     await flush();
 
-    // No server edge (the delivery-gating act) — neither write nor delete.
-    expect(api.apiConsentWrite).not.toHaveBeenCalled();
     expect(api.apiConsentDelete).not.toHaveBeenCalled();
-    // No announcement: no wire frame, no outbox leg, no consent row in the room.
     expect(sentFrames()).toEqual([]);
     expect(q(`SELECT msgId FROM outbox`)).toEqual([]);
     expect(consentRows(groupId)).toEqual([]);
-    // Presents as success (the caller reads `announced` — a throw or `false`
-    // would surface an error/decoy-tell), and the decoy row reflects the choice
-    // like every other decoy action. Reverting the branch calls apiConsentWrite
-    // (token is truthy here), so this whole test goes red.
-    expect(res).toEqual({ atCap: false, announced: true });
-    expect(await db.getAgentConsent(DAN)).toBe('consented');
+    expect(consentState(DAN)).toBe('refused');
   });
 
-  test('m1: relay-blindness — the plaintext carries the stance, but the WIRE the relay sees is only ciphertext', async () => {
-    const { groupId } = await createMyRoom([DAN]);
+  test('relay-blindness: the plaintext carries the stance, but the WIRE the relay sees is only ciphertext', async () => {
+    await db.upsertChat(BEN, 'Ben');
+    const { groupId } = await createMyRoom([BEN, DAN]);
     crypto.encryptText.mockClear();
     // A distinctive opaque ciphertext with none of the plaintext markers, so a
     // leak would be unmistakable. What the relay routes is THIS, per leg.
     crypto.encryptText.mockResolvedValue({ msgType: 'ciphertext', payload: 'U0VBTEVE' });
     ws.calls.send.mockClear();
 
-    await messaging.setRoomConsent(groupId, DAN, true);
+    await messaging.stopSharingWithAgent(DAN);
     await waitForSent(1);
 
-    // The CONTENT exists and is handed to the ratchet as plaintext — that is
-    // precisely what gets SEALED (the third arg to encryptText).
-    const sealed = composedFor().get(DAN);
-    expect(sealed).toMatchObject({ tcm: 'grp.consent', a: DAN });
+    const sealed = composedFor().get(BEN);
+    expect(sealed).toMatchObject({ tcm: 'grp.consent', g: groupId, a: DAN, s: 'hold' });
 
-    // What the RELAY sees is every send frame's payload: opaque ciphertext,
-    // never the plaintext — it routes N opaque legs and learns nothing of
-    // who shares with whom. (Seal the wrong thing — plaintext on the wire — and
-    // these assertions go red.)
     const wire = ws.calls.send.mock.calls
       .map(c => c[0] as { type: string; payload?: unknown })
       .filter(f => f.type === 'send')
@@ -1353,23 +1546,20 @@ describe('setRoomConsent — the member-consent decision', () => {
     }
   });
 
-  test('hold DELETES FIRST, records refusal second, then starts the human announcement fan-out', async () => {
+  test('it DELETES FIRST, records the refusal second, then starts the announcement to the people', async () => {
     await db.upsertChat(BEN, 'Ben');
     const { groupId } = await createMyRoom([BEN, DAN]);
     await db.setAgentConsent(DAN, 'consented', 1000);
     const order: string[] = [];
-    let atDelete: {
-      local: db.AgentConsentState;
-      rows: number;
-      encryptions: number;
-    } | null = null;
-    const localAtAnnouncement: db.AgentConsentState[] = [];
+    let atDelete: { local: string; rows: number; encryptions: number } | null =
+      null;
+    const localAtAnnouncement: string[] = [];
     api.apiConsentDelete.mockImplementation(async () => {
       order.push('delete');
-      // At the privacy boundary, nothing local or group-visible has claimed
+      // At the privacy boundary, nothing local or room-visible has claimed
       // the new stance yet. A rejected DELETE therefore leaves no half-change.
       atDelete = {
-        local: await db.getAgentConsent(DAN),
+        local: consentState(DAN),
         rows: consentRows(groupId).length,
         encryptions: crypto.encryptText.mock.calls.length,
       };
@@ -1379,81 +1569,59 @@ describe('setRoomConsent — the member-consent decision', () => {
         const envelope = JSON.parse(plaintext) as { tcm?: string };
         if (envelope.tcm === 'grp.consent') {
           order.push(`announce:${peer}`);
-          // The local record is the second step, before courtesy fan-out.
-          localAtAnnouncement.push(await db.getAgentConsent(DAN));
-          // Keep the old subject-leg waiter from making the RED run spend its
-          // full three-second timeout; the new design never reaches this leg.
+          localAtAnnouncement.push(consentState(DAN));
           if (peer === DAN) throw new Error('subject must not be composed');
         }
         return { msgType: 'ciphertext', payload: 'AAAA' };
       },
     );
 
-    await messaging.setRoomConsent(groupId, DAN, false);
+    await messaging.stopSharingWithAgent(DAN);
+    await flush();
 
     expect(api.apiConsentDelete).toHaveBeenCalledWith('token-1', DAN);
     expect(atDelete).toEqual({ local: 'consented', rows: 0, encryptions: 0 });
     expect(order).toEqual(['delete', `announce:${BEN}`]);
     expect(localAtAnnouncement).toEqual(['refused']);
-    expect(await db.getAgentConsent(DAN)).toBe('refused');
+    expect(consentState(DAN)).toBe('refused');
     expect(consentRows(groupId)).toHaveLength(1);
   });
 
-  test('edge honesty: a failed edge DELETE propagates and the local record must NOT claim refused — the decision did not take', async () => {
+  test('a failed edge DELETE propagates and the local record does NOT claim refused', async () => {
     const { groupId } = await createMyRoom([DAN]);
-    // The standing decision this hold tries to revoke.
     await db.setAgentConsent(DAN, 'consented', 1000);
     api.apiConsentDelete.mockRejectedValueOnce(new Error('server said no'));
 
-    await expect(
-      messaging.setRoomConsent(groupId, DAN, false),
-    ).rejects.toBeTruthy();
+    await expect(messaging.stopSharingWithAgent(DAN)).rejects.toBeTruthy();
 
-    // The edge still stands server-side, so this client keeps saying so: a
-    // surface reading 'refused' here would tell the user they revoked when
-    // they did not — the exact lie the failure matrix's case (a) forbids.
-    expect(await db.getAgentConsent(DAN)).toBe('consented');
-    // Revoke-first means there was no local write and no courtesy
-    // announcement either: nothing changed, and nobody was told otherwise.
+    // The edge still stands server-side, so this client keeps saying so.
+    expect(consentState(DAN)).toBe('consented');
+    // Nothing local was written and nobody was told.
     expect(consentRows(groupId)).toHaveLength(0);
     expect(q(`SELECT msgId FROM outbox`)).toHaveLength(0);
     expect(crypto.encryptText).not.toHaveBeenCalled();
   });
 
-  test('share direction pinned: the edge is WRITTEN before the announcement fans — write-then-announce lets the announcement leg ride the new edge', async () => {
-    const { groupId } = await createMyRoom([DAN]);
-    let announceRowsAtWrite = -1;
-    api.apiConsentWrite.mockImplementation(async () => {
-      announceRowsAtWrite = consentRows(groupId).length;
-    });
-
-    await messaging.setRoomConsent(groupId, DAN, true);
-
-    // Nothing had been announced when the edge was written…
-    expect(announceRowsAtWrite).toBe(0);
-    // …and the announcement followed it.
-    expect(consentRows(groupId)).toHaveLength(1);
-  });
-
-  test('a hold announcement mints legs for every human and NONE for any recognized agent', async () => {
+  test('the hold mints legs for every person and NONE for any agent of the room', async () => {
     await db.upsertChat(BEN, 'Ben');
     await db.upsertChat(CARA, 'Cara');
     await db.upsertChat(EVE, 'Eve');
-    await db.recordMachinePeer(DAN, 900);
-    await db.recordMachinePeer(EVE, 901);
     const { groupId } = await createMyRoom([BEN, CARA, DAN, EVE]);
+    // Recorded after the room was made: a room is never made with an
+    // account already recorded as an AI agent.
+    recordMachine(DAN, 900);
+    recordMachine(EVE, 901);
     crypto.encryptText.mockImplementation(async (_self: string, peer: string) => {
-      // Neither the subject nor a different room agent belongs to the human
-      // courtesy audience.
+      // Neither the subject nor a different room agent belongs to the
+      // announcement's audience.
       if (peer === DAN || peer === EVE) {
         throw new Error('agents must not get a hold leg');
       }
       return { msgType: 'ciphertext', payload: 'AAAA' };
     });
 
-    const res = await messaging.setRoomConsent(groupId, DAN, false);
+    await messaging.stopSharingWithAgent(DAN);
 
-    expect(res).toEqual({ atCap: false, announced: true });
     expect(crypto.encryptText.mock.calls.map(c => c[1]).sort()).toEqual(
       [BEN, CARA].sort(),
     );
@@ -1469,57 +1637,35 @@ describe('setRoomConsent — the member-consent decision', () => {
     });
   });
 
-  test('share is unchanged: POST first, then an announcement leg to every member INCLUDING every agent', async () => {
-    await db.upsertChat(BEN, 'Ben');
-    await db.upsertChat(EVE, 'Eve');
-    await db.recordMachinePeer(DAN, 900);
-    await db.recordMachinePeer(EVE, 901);
-    const { groupId } = await createMyRoom([BEN, DAN, EVE]);
-    let rowsAtWrite = -1;
-    api.apiConsentWrite.mockImplementation(async () => {
-      rowsAtWrite = consentRows(groupId).length;
-    });
-
-    await messaging.setRoomConsent(groupId, DAN, true);
-
-    expect(rowsAtWrite).toBe(0);
-    expect(q(`SELECT peerId FROM outbox ORDER BY peerId`).map(l => l.peerId)).toEqual(
-      [BEN, DAN, EVE].sort(),
-    );
-    expect([...composedFor().keys()].sort()).toEqual([BEN, DAN, EVE].sort());
-  });
-
-  test('DELETE success plus a swallowed announcement failure keeps the refused record and reports room-not-told', async () => {
+  test('a failed announcement keeps the refused record: the withdrawal stands', async () => {
     const { groupId } = await createMyRoom([DAN]);
     await db.setAgentConsent(DAN, 'consented', 1000);
     const fanout = jest
       .spyOn(messaging, 'fanOutMembership')
       .mockRejectedValueOnce(new Error('read-only room'));
 
-    const res = await messaging.setRoomConsent(groupId, DAN, false);
+    await messaging.stopSharingWithAgent(DAN);
 
     expect(api.apiConsentDelete).toHaveBeenCalledWith('token-1', DAN);
-    expect(await db.getAgentConsent(DAN)).toBe('refused');
-    expect(res).toEqual({ atCap: false, announced: false });
+    expect(consentState(DAN)).toBe('refused');
     expect(consentRows(groupId)).toHaveLength(0);
     fanout.mockRestore();
   });
 
-  test('the subject-agent exclusion does not weaken the room’s existing preflight block gate', async () => {
+  test('a room made read-only by a block still swallows the announcement', async () => {
     const { groupId } = await createMyRoom([DAN]);
     await messaging.blockPeer(DAN);
 
-    const res = await messaging.setRoomConsent(groupId, DAN, false);
+    await messaging.stopSharingWithAgent(DAN);
 
-    // Revocation still takes first, but the read-only room swallows the
-    // courtesy announcement. Excluding the subject from delivery must not
-    // turn a blocked room into a writable one for this envelope alone.
+    // The withdrawal still takes, but the read-only room sends nothing:
+    // leaving the subject out of delivery must not turn a blocked room into
+    // a writable one for this envelope alone.
     expect(api.apiConsentDelete).toHaveBeenCalledWith('token-1', DAN);
-    expect(res.announced).toBe(false);
     expect(consentRows(groupId)).toHaveLength(0);
   });
 
-  test('a DELETE stalled across relock cannot record, reserve, or fan out in the newly unlocked workspace', async () => {
+  test('a DELETE stalled across a relock cannot record, reserve, or fan out in the newly unlocked workspace', async () => {
     await db.upsertChat(BEN, 'Ben');
     const { groupId } = await createMyRoom([BEN, DAN]);
     await db.setAgentConsent(DAN, 'consented', 1000);
@@ -1531,7 +1677,7 @@ describe('setRoomConsent — the member-consent decision', () => {
         }),
     );
 
-    const hold = messaging.setRoomConsent(groupId, DAN, false);
+    const hold = messaging.stopSharingWithAgent(DAN);
     await flush();
     expect(api.apiConsentDelete.mock.calls).toEqual([['token-1', DAN]]);
     expect(releaseDelete).toBeDefined();
@@ -1546,41 +1692,54 @@ describe('setRoomConsent — the member-consent decision', () => {
     ws.calls.send.mockClear();
 
     releaseDelete!();
-    expect(await hold).toEqual({ atCap: false, announced: false });
+    await hold;
 
-    // The already-started privacy request is allowed to finish with token-1;
-    // everything after it is generation-owned and stops at the lock boundary.
+    // The already-started request is allowed to finish with token-1;
+    // everything after it stops at the lock boundary.
     expect(api.apiConsentDelete).toHaveBeenCalledTimes(1);
     expect(api.apiConsentDelete.mock.calls).toEqual([['token-1', DAN]]);
-    expect(await db.getAgentConsent(DAN)).toBe('consented');
+    expect(consentState(DAN)).toBe('consented');
     expect(consentRows(groupId)).toEqual([]);
     expect(q(`SELECT msgId FROM outbox`)).toEqual([]);
     expect(crypto.encryptText).not.toHaveBeenCalled();
     expect(sentFrames()).toEqual([]);
   });
+});
 
-  test.each([
-    ['share', true, 'consented'],
-    ['hold', false, 'refused'],
-  ] as const)('duress %s keeps the same local-only timing and observable shape', async (_label, share, state) => {
-    const { groupId } = await createMyRoom([DAN]);
-    session.setMode('duress');
-    ws.calls.send.mockClear();
+test.each(['real', 'duress'] as const)('Room messages use the saved timer in %s mode', async mode => {
+  await db.upsertChat(BEN, 'Ben');
+  const { groupId } = await createMyRoom([BEN]);
+  await setMyTimer(groupId, 60);
+  expect(await db.listGroupSettingsSlots(groupId)).toEqual([
+    expect.objectContaining({ disappearSec: 60 }),
+  ]);
+  q('DELETE FROM outbox');
+  ws.calls.send.mockClear();
+  crypto.encryptText.mockClear();
+  session.setMode(mode);
 
-    let settled = false;
-    const decision = messaging.setRoomConsent(groupId, DAN, share).then(result => {
-      settled = true;
-      return result;
-    });
-    await flush();
+  const { localMsgId } = await messaging.fanOut(groupId, 'hello everyone');
 
-    expect(settled).toBe(true);
-    expect(await decision).toEqual({ atCap: false, announced: true });
-    expect(await db.getAgentConsent(DAN)).toBe(state);
-    expect(api.apiConsentWrite).not.toHaveBeenCalled();
-    expect(api.apiConsentDelete).not.toHaveBeenCalled();
+  const [row] = q('SELECT ts, expiresAt FROM messages WHERE msgId = ?', localMsgId);
+  expect(row?.expiresAt).toBe(Number(row?.ts) + 60_000);
+  if (mode === 'duress') {
+    expect(crypto.encryptText).not.toHaveBeenCalled();
+    expect(q('SELECT msgId FROM outbox')).toEqual([]);
     expect(sentFrames()).toEqual([]);
-    expect(q(`SELECT msgId FROM outbox`)).toEqual([]);
-    expect(consentRows(groupId)).toEqual([]);
-  });
+  }
+});
+
+test.each(['real', 'duress'] as const)('an unreadable Room timer fails the send without writing a row in %s mode', async mode => {
+  await db.upsertChat(BEN, 'Ben');
+  const { groupId } = await createMyRoom([BEN]);
+  session.setMode(mode);
+  const read = jest.spyOn(db, 'listGroupSettingsSlots').mockRejectedValueOnce(new Error('timer unavailable'));
+  const before = q('SELECT msgId FROM messages WHERE peerId = ?', groupId);
+  try {
+    await expect(messaging.fanOut(groupId, 'hello everyone')).rejects.toThrow('timer unavailable');
+    expect(q('SELECT msgId FROM messages WHERE peerId = ?', groupId)).toEqual(before);
+    expect(q('SELECT msgId FROM outbox')).toEqual([]);
+  } finally {
+    read.mockRestore();
+  }
 });

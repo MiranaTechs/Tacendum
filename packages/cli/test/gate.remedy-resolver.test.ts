@@ -38,8 +38,8 @@ import { afterAll, describe, expect, it } from 'vitest';
  *     therefore present". `recordedMarker` reads the same file and answers
  *     null (the name is not a backend name), so on a file-preferred
  *     installation registration finds NO credential and mints a replacement
- *     account. The refusal promised a sign-in that keeps the owner binding,
- *     and the operator who followed it lost the binding.
+ *     account. The refusal promised a sign-in to the same account, and the
+ *     operator who followed it lost the account.
  *   - a marker that was LOST beside a perfectly good keychain item reads as
  *     "absent". `readCredential` probes the preferred backend in exactly that
  *     state, finds the item and signs in safely. The refusal said "Do NOT
@@ -47,11 +47,10 @@ import { afterAll, describe, expect, it } from 'vitest';
  *
  * AND PRESENCE IS NOT CONTINUITY. Even a credential that resolves is only the
  * SAME account's credential if it is the same key: `cmdRegister` authenticates
- * whatever key it holds, and declines to inherit the class and the binding
- * when the server answers with a different userId (`previous?.userId ===
- * minted.userId`). A profile hand-copied beside somebody else's valid
- * identity.json therefore gets a promise of a same-account sign-in and an
- * overwrite as an ordinary, unbound account.
+ * whatever key it holds and records whatever account the server answers for.
+ * A profile hand-copied beside somebody else's valid identity.json therefore
+ * gets a promise of a same-account sign-in and an overwrite as that other
+ * account.
  *
  * Each test below runs the operator's path end to end: read the refusal, then
  * follow it, then require the refusal to have described what actually landed
@@ -61,9 +60,6 @@ import { afterAll, describe, expect, it } from 'vitest';
 const home = mkdtempSync(join(tmpdir(), 'tacendum-remedyres-'));
 const shimDir = mkdtempSync(join(tmpdir(), 'tacendum-remedyres-bin-'));
 const fakeKeychain = mkdtempSync(join(tmpdir(), 'tacendum-remedyres-kc-'));
-
-/** 26 characters of Crockford base32 — the alphabet the server mints in. */
-const OWNER = '01WNERRESZVER0000000000000';
 
 /** What an older build could have left on disk: a token with a line break in
  * it, which Node refuses as a header value. The account around it is intact. */
@@ -102,7 +98,7 @@ chmodSync(join(shimDir, 'secret-tool'), 0o755);
  * makes "a different key is a different account" the mechanism under test
  * rather than a fixture decision.
  */
-const accounts = new Map<string, { userId: string; integration: boolean }>();
+const accounts = new Map<string, { userId: string }>();
 let minted = 0;
 
 const server = createServer((req, res) => {
@@ -121,32 +117,20 @@ const server = createServer((req, res) => {
       });
     }
     if (req.method === 'POST' && req.url === '/v1/auth') {
-      const parsed = JSON.parse(body || '{}') as { identityKey?: string; accountClass?: string };
+      const parsed = JSON.parse(body || '{}') as { identityKey?: string };
       const key = parsed.identityKey ?? '';
       let row = accounts.get(key);
       if (row === undefined) {
         minted += 1;
-        row = {
-          userId: `01RESZVER${String(minted).padStart(2, '0')}ZZZZZZZZZZZZZZZ`,
-          integration: parsed.accountClass === 'integration',
-        };
+        row = { userId: `01RESZVER${String(minted).padStart(2, '0')}ZZZZZZZZZZZZZZZ` };
         accounts.set(key, row);
       }
       return json(200, {
         userId: row.userId,
         authToken: `tok-resolver-${Math.random().toString(36).slice(2, 10)}`,
-        ...(row.integration ? { accountClass: 'integration' as const } : {}),
       });
     }
     if (req.method === 'PUT' && req.url === '/v1/keys') return json(200, {});
-    if (req.method === 'POST' && req.url === '/v1/integrations/bind') {
-      const parsed = JSON.parse(body || '{}') as { owner?: string };
-      if (parsed.owner !== OWNER) {
-        return json(400, { error: { code: 'bad_request', detail: 'unexpected owner' } });
-      }
-      res.writeHead(204);
-      return res.end();
-    }
     json(404, { error: { code: 'not_found', detail: 'no route' } });
   });
 });
@@ -201,21 +185,16 @@ interface Stored {
   userId?: string;
   authToken?: string;
   accountClass?: string;
-  ownerUserId?: string;
 }
 const stored = (name: string): Stored =>
   JSON.parse(readFileSync(profileFile(name), 'utf8')) as Stored;
 
-/** A bound integration whose token an older build downgraded. Returns its
- * userId — the account the operator is trying not to lose. */
-async function boundIntegrationWithBadToken(name: string): Promise<string> {
-  const reg = await runCli(['register', name, '--integration']);
+/** An account whose token an older build downgraded. Returns its userId —
+ * the account the operator is trying not to lose. */
+async function accountWithBadToken(name: string): Promise<string> {
+  const reg = await runCli(['register', name]);
   expect(reg.code, `register stderr was:\n${reg.stderr}`).toBe(0);
-  const pair = await runCli(['pair', name, OWNER]);
-  expect(pair.code, `pair stderr was:\n${pair.stderr}`).toBe(0);
   const before = stored(name);
-  expect(before.ownerUserId, 'the premise is missing — nothing was bound').toBe(OWNER);
-  expect(before.accountClass, 'the premise is missing — not an integration').toBe('integration');
   writeFileSync(profileFile(name), JSON.stringify({ ...before, authToken: LEGACY_TOKEN }), {
     mode: 0o600,
   });
@@ -225,7 +204,7 @@ async function boundIntegrationWithBadToken(name: string): Promise<string> {
 describe('the remedy is decided by the resolver registration actually uses', () => {
   it('a marker naming an unknown backend is NOT proof of a key — register mints a new account', async () => {
     const name = 'resunknownmarker';
-    const was = await boundIntegrationWithBadToken(name);
+    const was = await accountWithBadToken(name);
 
     // A copied installation: the account directory travelled, the credential
     // did not, and the marker names a backend written by some other build.
@@ -249,8 +228,6 @@ describe('the remedy is decided by the resolver registration actually uses', () 
     // GROUND TRUTH FIRST: this is what the machine did, and the message had to
     // have described it.
     expect(after.userId, 'the premise changed: no new account was minted').not.toBe(was);
-    expect(after.accountClass, 'the premise changed: the class survived').toBeUndefined();
-    expect(after.ownerUserId, 'the premise changed: the binding survived').toBeUndefined();
 
     // THE ASSERTION.
     expect(
@@ -267,7 +244,7 @@ describe('the remedy is decided by the resolver registration actually uses', () 
 
   it('a LOST marker beside a usable keychain item is NOT absence — register signs in', async () => {
     const name = 'reskeychainonly';
-    const was = await boundIntegrationWithBadToken(name);
+    const was = await accountWithBadToken(name);
 
     // Move the credential into the (shimmed) keychain and drop the file, which
     // is the supported migration. Then LOSE the marker — keychain.ts's own doc
@@ -296,8 +273,6 @@ describe('the remedy is decided by the resolver registration actually uses', () 
 
     // GROUND TRUTH: nothing was lost, and nothing needed restoring.
     expect(after.userId, 'a new account was minted for a client that still had its key').toBe(was);
-    expect(after.accountClass).toBe('integration');
-    expect(after.ownerUserId).toBe(OWNER);
     expect(after.authToken).not.toBe(LEGACY_TOKEN);
 
     // THE ASSERTION: the refusal must not have told the operator to stop.
@@ -317,7 +292,7 @@ describe('the remedy is decided by the resolver registration actually uses', () 
   it('presence is not continuity: a DIFFERENT key beside the profile is not a sign-in', async () => {
     const name = 'rescontinuity';
     const other = 'resotherkey';
-    const was = await boundIntegrationWithBadToken(name);
+    const was = await accountWithBadToken(name);
 
     // A second, ordinary account with its own keypair — somebody else's key,
     // or this operator's own from a different account, restored into the wrong
@@ -339,13 +314,11 @@ describe('the remedy is decided by the resolver registration actually uses', () 
     expect(again.code, `register stderr was:\n${again.stderr}`).toBe(0);
     const after = stored(name);
 
-    // GROUND TRUTH: the key authenticated as the OTHER account, `cmdRegister`
-    // declined to inherit anything, and the bound account is now unreachable
-    // from this machine — exactly the damage the "restore the key first"
+    // GROUND TRUTH: the key authenticated as the OTHER account, this profile
+    // now records that account, and the one it named is unreachable from
+    // this machine — exactly the damage the "restore the key first"
     // remedy exists to prevent, arrived at from the other side.
     expect(after.userId, 'the premise changed: the profile kept its own userId').toBe(otherId);
-    expect(after.accountClass, 'the premise changed: the class was inherited').toBeUndefined();
-    expect(after.ownerUserId, 'the premise changed: the binding was inherited').toBeUndefined();
 
     // THE ASSERTION. The refusal cannot know which of the two happens — that
     // is settled at the server — so it may not assert either one. What it must
@@ -374,13 +347,13 @@ describe('the remedy is decided by the resolver registration actually uses', () 
  * `doctor` reads its own credential (the identity check) and used to print an
  * unconditional "with the identity key on disk this signs in rather than
  * creating anything" from a completely separate place — so on a machine with a
- * bound profile and no identity, its own two checks contradicted each other
+ * profile and no identity, its own two checks contradicted each other
  * and the session remedy told the operator to do the destructive thing.
  */
 describe('doctor prints the same forecast the refusal does', () => {
   it('does not tell an account with no credential to register', async () => {
     const name = 'resdoctor';
-    await boundIntegrationWithBadToken(name);
+    await accountWithBadToken(name);
     unlinkSync(identityFile(name));
 
     const doc = await runCli(['doctor', name, '--json']);
@@ -423,7 +396,7 @@ describe('doctor prints the same forecast the refusal does', () => {
    */
   it('does not promise a sign-in on a credential the LOADER refuses — the forecast applies the identity line’s own predicate', async () => {
     const name = 'resdoctorjunk';
-    const was = await boundIntegrationWithBadToken(name);
+    const was = await accountWithBadToken(name);
 
     // Present, non-null, and it will not load: the right shape with bytes
     // libsignal will not deserialize — `gate.doctor-identity-conformance`'s
@@ -455,7 +428,6 @@ describe('doctor prints the same forecast the refusal does', () => {
     );
     const after = stored(name);
     expect(after.userId, 'the account was replaced by a run that was supposed to refuse').toBe(was);
-    expect(after.ownerUserId, 'the binding did not survive the refused registration').toBe(OWNER);
 
     // THE ASSERTION: the forecast may not have sent the operator there.
     expect(
@@ -522,13 +494,13 @@ describe('the unusable-credential remedy names the copy commands actually read',
     const name = 'reskeychainjunk';
     const keychainEnv = { TACENDUM_CREDENTIAL_STORE: 'linux-libsecret' };
 
-    // The same starting state as the case above — a bound integration whose
-    // stored token an older build downgraded — because that is the branch on
+    // The same starting state as the case above — an account whose stored
+    // token an older build downgraded — because that is the branch on
     // which doctor's SESSION line renders `forecast.advice`, and the advice is
     // what is under test. The credential and the token are independent faults;
     // the forecast answers the credential one first (`forecastFrom`'s order),
     // so what prints here is the `credential-unusable` advice.
-    await boundIntegrationWithBadToken(name);
+    await accountWithBadToken(name);
     // The operator's backup — the bytes "restore identity.json" would put back.
     // Taken before the corruption; the token downgrade does not touch this file.
     const backup = readFileSync(identityFile(name), 'utf8');
@@ -553,10 +525,11 @@ describe('the unusable-credential remedy names the copy commands actually read',
     // NO BACKEND RECORDED YET — the shipping state, and the state the whole
     // sequence needs: `migrateCredential` answers 'already' for any recorded
     // marker it is not forced past, so an account that has met a keychain is
-    // past this door. The register and pair steps above wrote a `file` marker
-    // only because this harness pins every step to the file store; a box that
+    // past this door. Any `file` marker the steps above left is there only
+    // because this harness pins every step to the file store; a box that
     // simply had no keychain when the account was created has none at all.
-    unlinkSync(markerFile(name));
+    rmSync(markerFile(name), { force: true });
+    expect(existsSync(markerFile(name))).toBe(false);
 
     // The product migrates it, unprompted, on the next command that names the
     // account — no flag, no parse, no validation. `requireAccount` (main.ts)

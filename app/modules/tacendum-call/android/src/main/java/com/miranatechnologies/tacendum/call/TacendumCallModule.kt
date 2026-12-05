@@ -1,17 +1,25 @@
 package com.miranatechnologies.tacendum.call
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.WindowManager
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.facebook.react.bridge.BaseActivityEventListener
+import com.facebook.react.bridge.LifecycleEventListener
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.common.LifecycleState
 import com.facebook.react.modules.core.PermissionAwareActivity
 import com.facebook.react.modules.core.PermissionListener
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONArray
 import org.json.JSONObject
 import org.webrtc.IceCandidate
@@ -38,7 +46,7 @@ import org.webrtc.audio.JavaAudioDeviceModule
  * address, which is the peer's IP. The error CODE is what a caller acts on.
  */
 class TacendumCallModule(private val reactContext: ReactApplicationContext) :
-    NativeTacendumCallSpec(reactContext), CallEventSink, TelecomCenter.EventSink {
+    NativeTacendumCallSpec(reactContext), CallEventSink, TelecomCenter.EventSink, LifecycleEventListener {
 
   private var factory: PeerConnectionFactory? = null
   private var configuration: PeerConnection.RTCConfiguration? = null
@@ -62,7 +70,19 @@ class TacendumCallModule(private val reactContext: ReactApplicationContext) :
    */
   private val negotiation = Executors.newSingleThreadExecutor { Thread(it, "tacendum-call") }
 
+  private val main = Handler(Looper.getMainLooper())
+  @Volatile private var invalidated = false
+  private val permissionQueue = PermissionQueue<PermissionRequest>()
+
+  private val answerListener = object : BaseActivityEventListener() {
+    override fun onNewIntent(intent: Intent) {
+      receiveAnswerIntent(intent)
+    }
+  }
+
   init {
+    reactContext.addActivityEventListener(answerListener)
+    reactContext.addLifecycleEventListener(this)
     TelecomCenter.events = this
     // The register verdict is CHECKED, not
     // discarded — recorded into TelecomGuard, which every Telecom report path
@@ -96,6 +116,10 @@ class TacendumCallModule(private val reactContext: ReactApplicationContext) :
   }
 
   override fun invalidate() {
+    invalidated = true
+    reactContext.removeActivityEventListener(answerListener)
+    reactContext.removeLifecycleEventListener(this)
+    main.post { cancelPermissionRequests() }
     // A Metro reload or a catalyst teardown: the JS half is going away, so go
     // back to buffering rather than emitting into a destroyed runtime, and let
     // go of the monitors. The CALLS are deliberately left alone — Telecom
@@ -186,6 +210,7 @@ class TacendumCallModule(private val reactContext: ReactApplicationContext) :
       AccountCallOwnership.change(reactContext.applicationContext, userId) {
         TelecomCenter.clearForAccountChange()
         clearMediaForAccountChange()
+        main.post { pumpPermissionRequests() }
       }
       promise.resolve(null)
     } catch (failure: Throwable) {
@@ -472,27 +497,35 @@ class TacendumCallModule(private val reactContext: ReactApplicationContext) :
       promise: Promise,
   ) {
     val lease = AccountCallOwnership.currentLease(reactContext.applicationContext)
-    if (lease == null) {
+    if (lease == null || !hasPermission(Manifest.permission.RECORD_AUDIO)) {
       promise.reject("answer_failed", "could not create an answer")
       return
     }
+    val connection = TelecomCenter.connectionFor(cid)
+    fun canAnswer(): Boolean =
+        hasPermission(Manifest.permission.RECORD_AUDIO) && AccountCallOwnership.isCurrent(lease) &&
+            TelecomCenter.connectionFor(cid) === connection
     beginNegotiation(cid)
     negotiation.execute {
       try {
-        if (!AccountCallOwnership.isCurrent(lease)) throw CallError.Closed()
+        if (!canAnswer()) throw CallError.Closed()
         // The offer may already have a peer connection if a restart arrived;
         // reuse it so the ICE credentials continue rather than reset.
         val pc = call(cid) ?: makeCall(cid, lease)
         pc.createAnswer(remoteOfferSdp, withVideo) answerResult@{ sdp, error ->
           endNegotiation(cid)
-          if (!AccountCallOwnership.isCurrent(lease)) {
+          if (!canAnswer()) {
             discardStaleCall(cid, pc)
             promise.reject("answer_failed", "could not create an answer")
             return@answerResult
           }
           CallAudioGate.refreshProximity()
-          if (sdp != null) promise.resolve(sdp)
-          else promise.reject("answer_failed", "could not create an answer")
+          if (sdp != null) {
+            TelecomCenter.answerFromApp(cid, lease, connection)
+            promise.resolve(sdp)
+          } else {
+            promise.reject("answer_failed", "could not create an answer")
+          }
         }
       } catch (failure: Throwable) {
         endNegotiation(cid)
@@ -689,22 +722,30 @@ class TacendumCallModule(private val reactContext: ReactApplicationContext) :
   /** An in-app answer for a call reported under `cid` (a session's sid) —
    * see `TelecomCenter.answerFromApp`. Never rejects. */
   override fun answerReportedCall(cid: String, promise: Promise) {
-    TelecomCenter.answerFromApp(cid)
+    val lease = AccountCallOwnership.currentLease(reactContext.applicationContext)
+    if (lease != null && hasPermission(Manifest.permission.RECORD_AUDIO)) {
+      TelecomCenter.answerFromApp(cid, lease, TelecomCenter.connectionFor(cid))
+    }
     promise.resolve(null)
   }
 
   // MARK: - missed calls
 
-  override fun postMissedCall(peerId: String, displayName: String, promise: Promise) {
+  override fun postMissedCallNotification(peerId: String, displayName: String, promise: Promise) {
     // Never rejects: a refused post costs the notice, never the row or the
     // call — the same rule `setBadgeCount` keeps.
     MissedCallNotification.post(reactContext.applicationContext, peerId, displayName)
     promise.resolve(null)
   }
 
+  /** Resolves after the clear ran; rejects when it could not be confirmed, so
+   * the caller can ask again rather than leave a missed-call notice up. */
   override fun clearMissedCall(peerId: String, promise: Promise) {
-    MissedCallNotification.clear(reactContext.applicationContext, peerId)
-    promise.resolve(null)
+    val cleared =
+        runCatching { MissedCallNotification.clear(reactContext.applicationContext, peerId) }
+            .getOrDefault(false)
+    if (cleared) promise.resolve(null)
+    else promise.reject("clear_failed", "the missed-call notices could not be confirmed removed")
   }
 
   // MARK: - push surface
@@ -753,10 +794,9 @@ class TacendumCallModule(private val reactContext: ReactApplicationContext) :
       promise.resolve("granted")
       return
     }
-    requestRuntimePermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) {
-      // Refusal is an answer, not an error.
+    requestRuntimePermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), null) { completed ->
       promise.resolve(
-          if (hasPermission(Manifest.permission.POST_NOTIFICATIONS)) "granted" else "denied"
+          if (completed && hasPermission(Manifest.permission.POST_NOTIFICATIONS)) "granted" else "denied"
       )
     }
   }
@@ -819,9 +859,12 @@ class TacendumCallModule(private val reactContext: ReactApplicationContext) :
     val wanted = ArrayList<String>()
     wanted.add(Manifest.permission.RECORD_AUDIO)
     if (video) wanted.add(Manifest.permission.CAMERA)
-    markAsked(ASKED_MIC)
-    if (video) markAsked(ASKED_CAMERA)
-    requestRuntimePermissions(wanted.toTypedArray()) {
+    val lease = AccountCallOwnership.currentLease(reactContext.applicationContext)
+    requestRuntimePermissions(wanted.toTypedArray(), lease) { completed ->
+      if (!completed) {
+        promise.reject("permission_cancelled", "the permission request did not complete")
+        return@requestRuntimePermissions
+      }
       val result = JSONObject()
       result.put("camera", permissionState(Manifest.permission.CAMERA, ASKED_CAMERA))
       result.put("mic", permissionState(Manifest.permission.RECORD_AUDIO, ASKED_MIC))
@@ -857,25 +900,108 @@ class TacendumCallModule(private val reactContext: ReactApplicationContext) :
     prefs().edit().putBoolean(key, true).apply()
   }
 
-  /**
-   * Ask, and call back when the system has answered.
-   *
-   * With no activity to ask through — the process was woken by a call, and no
-   * UI exists yet — the callback runs immediately and the caller reads the
-   * unchanged state. That is the honest answer: nothing was granted, and
-   * pretending an unanswerable request succeeded would be worse.
-   */
-  private fun requestRuntimePermissions(permissions: Array<String>, done: () -> Unit) {
-    val activity = reactContext.currentActivity as? PermissionAwareActivity
-    if (activity == null) {
-      done()
+  private class PermissionRequest(
+      val code: Int,
+      val wanted: Array<String>,
+      val lease: AccountCallLease?,
+      val done: (Boolean) -> Unit,
+  ) {
+    lateinit var timeout: Runnable
+    var activity: Activity? = null
+  }
+
+  private fun requestRuntimePermissions(
+      wanted: Array<String>,
+      lease: AccountCallLease?,
+      done: (Boolean) -> Unit,
+  ) {
+    main.post {
+      val code = nextPermissionCode.getAndIncrement()
+      if (invalidated || code > LAST_PERMISSION_REQUEST) {
+        done(false)
+        return@post
+      }
+      val request = PermissionRequest(code, wanted, lease, done)
+      request.timeout = Runnable { settlePermission(request, false) }
+      permissionQueue.add(request)
+      main.postDelayed(request.timeout, PERMISSION_WAIT_MS)
+      pumpPermissionRequests()
+    }
+  }
+
+  private fun pumpPermissionRequests() {
+    val request = permissionQueue.first() ?: return
+    if (invalidated || request.lease?.let { !AccountCallOwnership.isCurrent(it) } == true) {
+      settlePermission(request, false)
       return
     }
-    val listener = PermissionListener { _, _, _ ->
-      done()
+    if (permissionQueue.busy() || reactContext.lifecycleState != LifecycleState.RESUMED) return
+    val host = reactContext.currentActivity ?: return
+    if (host !is PermissionAwareActivity || host.isFinishing || host.isDestroyed) return
+    val missing = request.wanted.filterNot(::hasPermission).toTypedArray()
+    if (missing.isEmpty()) {
+      settlePermission(request, true)
+      return
+    }
+    request.activity = host
+    permissionQueue.begin(request)
+    val listener = PermissionListener { requestCode, permissions, grantResults ->
+      if (requestCode != request.code) return@PermissionListener false
+      // ReactActivityDelegate dispatches this on resume. An old result
+      // never settles a newer request, even when both asked for the mic.
+      main.post {
+        if (!permissionQueue.answered(request)) return@post
+        val actual = grantResults.size == missing.size && permissions.size == missing.size &&
+            missing.all { permissions.contains(it) }
+        if (actual && permissionQueue.contains(request) && !invalidated &&
+            reactContext.currentActivity === request.activity && request.lease?.let { !AccountCallOwnership.isCurrent(it) } != true) {
+          if (permissions.contains(Manifest.permission.RECORD_AUDIO)) markAsked(ASKED_MIC)
+          if (permissions.contains(Manifest.permission.CAMERA)) markAsked(ASKED_CAMERA)
+          settlePermission(request, true)
+        } else if (!settlePermission(request, false)) {
+          pumpPermissionRequests()
+        }
+      }
       true
     }
-    activity.requestPermissions(permissions, PERMISSION_REQUEST_CODE, listener)
+    if (runCatching { host.requestPermissions(missing, request.code, listener) }.isFailure) {
+      settlePermission(request, false)
+    }
+  }
+
+  /** Settles `request` however it ended; a request whose dialog was showing gives up the slot. */
+  private fun settlePermission(request: PermissionRequest, completed: Boolean): Boolean {
+    if (!permissionQueue.settle(request)) return false
+    main.removeCallbacks(request.timeout)
+    request.done(completed)
+    pumpPermissionRequests()
+    return true
+  }
+
+  private fun cancelPermissionRequests() {
+    for (request in permissionQueue.drain()) {
+      main.removeCallbacks(request.timeout)
+      request.done(false)
+    }
+  }
+
+  private fun receiveAnswerIntent(intent: Intent?) {
+    if (invalidated) return
+    val token = CallNotifications.takeAnswer(intent) ?: return
+    TelecomCenter.connectionForAction(token)?.let {
+      TelecomCenter.onAnswered(it, bringHostForward = false)
+    }
+  }
+
+  override fun onHostResume() {
+    receiveAnswerIntent(reactContext.currentActivity?.intent)
+    pumpPermissionRequests()
+  }
+
+  override fun onHostPause() = Unit
+
+  override fun onHostDestroy() {
+    cancelPermissionRequests()
   }
 
   // MARK: - dev only
@@ -1023,6 +1149,9 @@ class TacendumCallModule(private val reactContext: ReactApplicationContext) :
     private const val PREFS = "tacendum-call-permissions"
     private const val ASKED_CAMERA = "asked-camera"
     private const val ASKED_MIC = "asked-mic"
-    private const val PERMISSION_REQUEST_CODE = 4311
+    private const val FIRST_PERMISSION_REQUEST = 0x5000
+    private const val LAST_PERMISSION_REQUEST = 0x5FFF
+    private val nextPermissionCode = AtomicInteger(FIRST_PERMISSION_REQUEST)
+    private const val PERMISSION_WAIT_MS = 60_000L
   }
 }

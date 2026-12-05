@@ -45,10 +45,12 @@ jest.mock('../src/ws', () => {
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import App from '../App';
-import { resetCallingForTests } from '../src/call';
-import { CALL_REFUSAL } from '../src/callRefusalCopy';
+import { callController, endCallOnQuiesce, resetCallingForTests } from '../src/call';
+import * as api from '../src/api';
+import { CALL_REFUSAL, CALL_REFUSAL_FOR } from '../src/callRefusalCopy';
 import * as db from '../src/db';
 import { messaging } from '../src/messaging';
+import * as msgid from '../src/msgid';
 import { session } from '../src/session';
 
 interface FakeDb {
@@ -102,6 +104,9 @@ const CALL_ROW = {
  * a stub over it.
  */
 let identityChangedPeers: string[] = [];
+/** Machines this device recorded, as `machine_peers` holds them; read by
+ * `messaging.start()` into the accounts it treats as AI agents. */
+let recordedMachines: string[] = [];
 
 /** A real workspace holding a finished account, one chat and one call. */
 function seedRealWorkspaceWithACall(): void {
@@ -122,6 +127,9 @@ function seedRealWorkspaceWithACall(): void {
         };
       }
       if (s.includes('FROM call_log')) return { rows: [CALL_ROW] };
+      if (s.includes('FROM machine_peers')) {
+        return { rows: recordedMachines.map(peerId => ({ peerId })) };
+      }
       // Narrow, not `includes('FROM chats')`: the chats table also answers
       // `SELECT peerId FROM chats WHERE identityChangedAt IS NOT NULL`, and a
       // broad match handed messaging.start() this row as a changed identity —
@@ -237,12 +245,14 @@ beforeEach(async () => {
   crypto.hasIdentity.mockResolvedValue(true);
   crypto.identityPublicKey.mockResolvedValue('BQ0IDENTITYKEYBASE64');
   identityChangedPeers = [];
+  recordedMachines = [];
   sqlite.reset();
   seedRealWorkspaceWithACall();
   fetchMock.mockClear();
   globalThis.fetch = fetchMock as unknown as typeof fetch;
   native.requestPermissions.mockClear();
   native.createOffer.mockClear();
+  native.reportOutgoingCall.mockClear();
 });
 
 afterEach(async () => {
@@ -271,6 +281,16 @@ test('a denied microphone reaches the screen instead of dying in the handler', a
   expect(noticeText(tree)).toBe(CALL_REFUSAL.micDenied);
   // And the call genuinely did not happen: no offer, so no camera, no
   // microphone and no CallKit call behind the sentence.
+  expect(native.createOffer).not.toHaveBeenCalled();
+});
+
+test('a cancelled permission prompt reaches the redial refusal', async () => {
+  native.requestPermissions.mockRejectedValueOnce(Object.assign(new Error(), { code: 'permission_cancelled' }));
+  const tree = await renderApp();
+  await pressRedial(tree);
+
+  expect(native.requestPermissions).toHaveBeenCalledTimes(1);
+  expect(noticeText(tree)).toBe(CALL_REFUSAL.unavailable);
   expect(native.createOffer).not.toHaveBeenCalled();
 });
 
@@ -315,6 +335,52 @@ test('a call that is allowed to happen says nothing at all', async () => {
   expect(native.createOffer).toHaveBeenCalled();
 });
 
+test.each(['permission', 'credentials'] as const)(
+  'redial never opens a call after quiescing during %s',
+  async (stage) => {
+    let grant!: (result: { mic: string; camera: string }) => void;
+    let supply!: (result: Awaited<ReturnType<typeof api.apiTurnCredentials>>) => void;
+    const permission = new Promise<{ mic: string; camera: string }>(resolve => { grant = resolve; });
+    const credentials = new Promise<Awaited<ReturnType<typeof api.apiTurnCredentials>>>(
+      resolve => { supply = resolve; },
+    );
+    if (stage === 'permission') native.requestPermissions.mockReturnValueOnce(permission);
+    const fetchCredentials = jest.spyOn(api, 'apiTurnCredentials').mockReturnValue(credentials);
+    const tree = await renderApp();
+    await pressRedial(tree);
+    expect(native.requestPermissions).toHaveBeenCalledTimes(1);
+    expect(fetchCredentials).toHaveBeenCalledTimes(stage === 'credentials' ? 1 : 0);
+    expect(native.createOffer).not.toHaveBeenCalled();
+
+    await ReactTestRenderer.act(async () => {
+      await endCallOnQuiesce();
+      grant({ mic: 'granted', camera: 'granted' });
+      supply({ iceServers: [], ttlSeconds: 600 });
+    });
+
+    expect(native.createOffer).not.toHaveBeenCalled();
+    expect(native.reportOutgoingCall).not.toHaveBeenCalled();
+    expect(noticeText(tree)).toBeNull();
+    expect(fetchCredentials).toHaveBeenCalledTimes(stage === 'credentials' ? 1 : 0);
+  },
+);
+
+test.each(['relay', 'call id'] as const)('redial shows the unavailable refusal when %s setup fails', async stage => {
+  if (stage === 'relay') {
+    crypto.__keychain.set('tacendum.alwaysRelay', '1');
+    jest.spyOn(api, 'apiTurnCredentials').mockRejectedValue(new Error('relay unavailable'));
+  }
+  const tree = await renderApp();
+  if (stage === 'call id') {
+    jest.spyOn(msgid, 'nextMsgId').mockRejectedValueOnce(new Error('entropy unavailable'));
+  }
+  await pressRedial(tree);
+
+  expect(noticeText(tree)).toBe(CALL_REFUSAL.unavailable);
+  expect(native.createOffer).not.toHaveBeenCalled();
+  expect(native.reportOutgoingCall).not.toHaveBeenCalled();
+});
+
 test("a thread opened from a Calls row says Back to Calls, and goes there", async () => {
   // The other half of the Calls origin: App.tsx hands the thread its route's
   // `from`, so the chevron's spoken name matches where backDestination pops.
@@ -348,4 +414,29 @@ test("a thread opened from a Calls row says Back to Calls, and goes there", asyn
   });
   await ReactTestRenderer.act(async () => {});
   expect(currentRoute()).toBe('calls');
+});
+
+test('an account recorded as an AI agent cannot be called by any way in: refused before the camera, the microphone or the system call screen', async () => {
+  // Every way into a one-to-one call (the thread's buttons, the Calls tab,
+  // anything the system starts) goes through the controller's placeCall,
+  // so it is asked directly, against the real gate.
+  recordedMachines = [PEER_ID];
+  await renderApp();
+  expect(messaging.recognisedAgentSource(PEER_ID)).toBe('machine');
+
+  const err = await callController()
+    .placeCall(PEER_ID, '01J000000000000000000AGENT', true)
+    .then(
+      () => null,
+      (e: unknown) => e,
+    );
+  expect((err as { name?: string } | null)?.name).toBe('CallRefusedError');
+  expect((err as { reason?: string }).reason).toBe('ai_agent');
+  expect(native.createOffer).not.toHaveBeenCalled();
+  expect(native.reportOutgoingCall).not.toHaveBeenCalled();
+  expect(callController().state.name).toBe('idle');
+  // What a refusal says is the read-only conversation's own sentence.
+  expect(CALL_REFUSAL_FOR.ai_agent).toBe(
+    'Tacendum no longer works with AI agents, so this conversation is read-only.',
+  );
 });

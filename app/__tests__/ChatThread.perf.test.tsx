@@ -68,7 +68,7 @@ const VOICE_IN = {
   ts: T0 + 180_000,
   status: 'received',
 };
-/** A round answer: brief + detail in one message (§3.1). Its
+/** An older agent's answer: its words and a full answer in one message. Its
  * detail is read through envelope.ts's own `detailText`, whose internal parse
  * is not this seam — so the row still costs the screen exactly ONE parse. */
 const DETAIL_IN = {
@@ -178,45 +178,29 @@ test('a requery that changes nothing parses nothing', async () => {
 });
 
 /**
- * ROUNDS (§3.9 step 5). `sameRowProps` gained `expanded`
- * and `onToggleDetail`, and a comparator that grows fields is a comparator
- * that can grow a REPAINT. Opening one row's full answer is a state change on
- * the screen, not a data change: it must not re-parse the OTHER rows.
- *
- * WHAT THIS SPY CAN AND CANNOT SEE. `fixtureParses` counts
- * `envelope.parseEnvelope` through the module binding, which catches every
- * parse the SCREEN performs directly. It does NOT catch the parse inside
- * `envelope.detailText`, because that is an intra-module call in envelope.ts
- * and never goes through the binding a spy replaces. So the count below is
- * the screen's own seam, and the `detailText` counter after it measures the
- * rest — a REAL per-render cost this case used to certify away rather than
- * measure. Both numbers are asserted, so neither claim can drift.
+ * A full answer is drawn under its words at mount. WHAT THE SPIES CAN AND
+ * CANNOT SEE: `fixtureParses` counts `envelope.parseEnvelope` through the
+ * module binding, which catches every parse the SCREEN performs directly. It
+ * does NOT catch the parse inside `envelope.detailText`, an intra-module call
+ * in envelope.ts that never goes through the binding a spy replaces. So the
+ * parse count is the screen's own seam, and the `detailText` counter
+ * measures the rest. Both are asserted, so neither claim can drift.
  */
-test('opening a full answer re-parses no OTHER row, and costs exactly one detail read', async () => {
+test('a row carrying a full answer costs one parse like any other, and a requery reads no detail again', async () => {
+  const changeListeners: Array<() => void> = [];
+  jest.spyOn(messaging, 'subscribe').mockImplementation(cb => {
+    changeListeners.push(cb);
+    return () => {};
+  });
   const parse = jest.spyOn(envelope, 'parseEnvelope');
   const detail = jest.spyOn(envelope, 'detailText');
   const tree = await renderThread();
-  const before = fixtureParses(parse);
-  expect(before).toBe(ROWS.length);
-  // The residue, stated rather than assumed: every mounted non-structured
-  // bubble reads its detail out of its body AGAIN, because `detailText` takes
-  // a body and not the `item.envelope` this screen already parsed. Four of
-  // the five fixture rows are non-structured. Lifting it needs a
-  // `detailOf(envelope)` reader in envelope.ts — the wire's file, not this
-  // screen's — and
-  // this number is what would change when that lands.
+  expect(fixtureParses(parse)).toBe(ROWS.length);
+  // Every mounted non-structured bubble reads its detail out of its body,
+  // because `detailText` takes a body and not the `item.envelope` this screen
+  // already parsed. Four of the five fixture rows are non-structured.
   const detailsAtMount = detail.mock.calls.length;
   expect(detailsAtMount).toBe(4);
-
-  const toggle = tree.root.findAll(
-    n => typeof n.type === 'string' && n.props.testID === 'detail-01DETAILIN',
-  );
-  expect(toggle).toHaveLength(1);
-  await ReactTestRenderer.act(async () => {
-    tree.root
-      .findAll(n => n.props.testID === 'detail-01DETAILIN' && n.props.onPress)[0]!
-      .props.onPress();
-  });
   expect(
     tree.root.findAll(
       n =>
@@ -224,14 +208,19 @@ test('opening a full answer re-parses no OTHER row, and costs exactly one detail
         n.props.testID === 'detail-body-01DETAILIN',
     ),
   ).toHaveLength(1);
+  expect(tree.root.findAll(n => n.props.testID === 'detail-01DETAILIN')).toHaveLength(0);
 
-  // The screen's own seam holds: not one fixture body was parsed again for a
-  // state change, so the new comparator fields did not turn a repaint into a
-  // data change.
-  expect(fixtureParses(parse)).toBe(before);
-  // And the cost that IS there: exactly one more detail read — the toggled
-  // row re-rendering — and none for the four rows that did not move.
-  expect(detail.mock.calls.length).toBe(detailsAtMount + 1);
+  // The store signals and the thread requeries the same rows as fresh
+  // objects: no row repaints, so no detail is read again.
+  await ReactTestRenderer.act(async () => {
+    for (const cb of changeListeners) cb();
+  });
+  await ReactTestRenderer.act(async () => {
+    await new Promise<void>(resolve => setTimeout(() => resolve(), 120)); // past REFRESH_DEBOUNCE_MS
+  });
+  await ReactTestRenderer.act(async () => {});
+  expect(fixtureParses(parse)).toBe(ROWS.length);
+  expect(detail.mock.calls.length).toBe(detailsAtMount);
 
   await ReactTestRenderer.act(() => {
     tree.unmount();

@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /**
@@ -32,7 +33,7 @@ enum PreviewPolicy {
   private static let levelFile = "preview-level"
 
   /**
-   * The marker is a LEASE — `{"v":1,"deadline":<ms>}` — not a flag.
+   * The marker is a lease, `{"v":2,"deadline":<ms>}`, not a flag.
    *
    * A flag can only be revoked by a write, and the one moment revocation
    * matters most is the moment writes may not be possible: a duress entry
@@ -49,9 +50,13 @@ enum PreviewPolicy {
   private static func leaseDeadline(_ text: String) -> Double? {
     guard let data = text.data(using: .utf8),
           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-          (obj["v"] as? Int) == 1,
-          let deadline = (obj["deadline"] as? NSNumber)?.doubleValue
+          let version = obj["v"] as? NSNumber,
+          CFGetTypeID(version) != CFBooleanGetTypeID(),
+          version.doubleValue == 2,
+          let number = obj["deadline"] as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID()
     else { return nil }
+    let deadline = number.doubleValue
     let now = Date().timeIntervalSince1970 * 1000
     let plausible = 8.0 * 24 * 3600 * 1000
     guard now < deadline, deadline < now + plausible else { return nil }
@@ -71,21 +76,21 @@ enum PreviewPolicy {
   /// Anything that does not parse as a live lease — a truncated write, a '0'
   /// left by the disarm fallback, an expired or implausible deadline — reads
   /// as disarmed.
-  static func armed() -> Bool {
-    guard let text = read(armedFile) else { return false }
-    return leaseDeadline(text) != nil
+  static func liveLease() -> String? {
+    guard let text = read(armedFile), leaseDeadline(text) != nil else { return nil }
+    return text
   }
 
   /**
    * THE WRITE GATE: armed, and provably revocable.
    *
-   * Before a preview may be rendered, the extension rewrites the lease in
-   * place — same deadline, fresh witness — and reads its own write back. A
+   * Before a preview may be rendered, the extension writes a separate
+   * witness and reads its own write back. A
    * container where that fails is a container where the app's disarm would
    * ALSO fail, which is precisely the state in which a stale marker must not
    * be honoured: it can never be taken away, so it must not be usable. The
-   * deadline is preserved verbatim; the extension proves the file is
-   * writable, and never extends the permission.
+   * lease is left untouched. The extension proves that shared state is
+   * writable without extending the permission.
    */
   static func armedAndWritable() -> Bool {
     guard let dir = SharedContainer.sharedStateRoot() else { return false }
@@ -117,7 +122,7 @@ enum PreviewPolicy {
     // read → delete → gate interleaving now lands: the delete wins.
     guard let again = try? String(
       contentsOf: dir.appendingPathComponent(armedFile), encoding: .utf8),
-      leaseDeadline(again) != nil
+          again == text, leaseDeadline(again) != nil
     else { return false }
     return true
   }

@@ -226,7 +226,7 @@ test('an ANNOUNCEMENT row with a failed leg says so too — the event-row branch
   const text = renderedText(tree);
   expect(text).toContain('Not delivered to 1 of 2');
   // The event sentence itself still renders — the notice adds, never replaces.
-  expect(text).toContain('You’re not sharing');
+  expect(text).toContain('You stopped sharing');
 });
 
 test('an all-delivered announcement row shows nothing extra — the event-row notice is null while nothing has failed', async () => {

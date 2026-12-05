@@ -27,7 +27,7 @@ export const LINKING_COPY = {
    * link-ceremony suite; do not reword casually. */
   historyStance: 'This device shows messages from today forward.',
   /** New-device side, refused because this install is lived-in (client half). */
-  notPristine: `This ${DEVICE_NOUN} already has a life of its own — rooms, machines, or consent decisions. Only a fresh install can be linked, so nothing it holds can leak into another account's devices.`,
+  notPristine: `This ${DEVICE_NOUN} already has a life of its own — rooms or other history. Only a fresh install can be linked, so nothing it holds can leak into another account's devices.`,
   /** Roster screen: the amicable removal. */
   unlinkConfirm: (name: string) =>
     `Unlink ${name}? It keeps what it already received and continues as its own account. Your other devices stop sending to it.`,
@@ -137,12 +137,12 @@ export const LINKING_COPY = {
    * cannot know the other device's kind. */
   joinExistingAccount:
     'Already using Tacendum with a verified email on another device? This device can join that account instead of verifying an email here — if it is a different kind of device, and the link is started from the other device. See how below.',
-  /** The notice on a LIVED-IN device (pristineForLink false — rooms,
-   * machines or consent decisions of its own; never a group row, which the
+  /** The notice on a LIVED-IN device (pristineForLink false — rooms or
+   * other history of its own; never a group row, which the
    * screens rule out before choosing this): the door is closed, said
    * plainly, with the one thing that is still true. */
   joinExistingAccountLivedIn:
-    'Already using Tacendum with a verified email on another device? This device already has a life of its own — rooms, machines or consent decisions — so it can no longer join that account; only a fresh install can be linked. It stays its own account, and an email that is linked to the other account cannot be verified here as well.',
+    'Already using Tacendum with a verified email on another device? This device already has a life of its own — rooms or other history — so it can no longer join that account; only a fresh install can be linked. It stays its own account, and an email that is linked to the other account cannot be verified here as well.',
   /** The ⓘ label. */
   joinExistingAccountInfoLabel: 'How linking this device works',
   /** The ⓘ lines, shared by both states; the screen appends `historyStance`
@@ -156,7 +156,7 @@ export const LINKING_COPY = {
    * account holds. */
   joinExistingAccountInfo: [
     'Linking is started from the device that already has the account: there, open Settings → Account → Linked devices → Link a device and scan this device’s QR code (Your profile → Show QR code). Both devices then show the same verification code — confirm it on the other device first, then here.',
-    'An account holds one device of each kind, so this device can join only if the device you already use is a different kind of device. Only a fresh install can join: a device with rooms, machines or consent decisions of its own stays its own account.',
+    'An account holds one device of each kind, so this device can join only if the device you already use is a different kind of device. Only a fresh install can join: a device with rooms or other history of its own stays its own account.',
     'A linked device shares the account: the email verified on the other device counts for this device too, though the address itself stays readable only there, and what is set on the account can be changed or removed from either device.',
     'Verifying the same email here instead does not work: an email can be linked to one account only, so the code is refused after it arrives. Verifying a different email here keeps this device a separate account.',
   ],

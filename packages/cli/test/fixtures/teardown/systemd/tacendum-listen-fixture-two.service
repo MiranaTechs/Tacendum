@@ -1,0 +1,13 @@
+[Unit]
+Description=Tacendum listen (fixture-two) — listen — end-to-end encrypted message intake
+
+[Service]
+ExecStart=@@HOME@@/node/bin/node @@ENTRY@@ listen fixture-two --plain
+Restart=always
+RestartSec=60
+StandardOutput=null
+StandardError=append:@@HOME@@/.tacendum/state/fixture-two/service.err.log
+Environment=TACENDUM_HOME=@@HOME@@/.tacendum
+
+[Install]
+WantedBy=default.target

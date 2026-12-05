@@ -16,15 +16,15 @@
           exported=false   nothing outside this app can launch it, so the only
                            way to a preview is through the module.
           configChanges    keeps the ordinary rotations from destroying and
-                           recreating the activity, which is the one lifecycle
-                           path where the delete-on-dismiss could race a
-                           reopen.
+                           recreating the activity: a stopped preview ends and
+                           its file is deleted, and a recreated one refuses to
+                           draw, so a rotation would otherwise close it.
 
-          The launch mode is deliberately left at `standard` and `noHistory`
-          is deliberately absent: both would break `startActivityForResult`
-          (a singleTask activity lands in another task, and a noHistory one
-          never returns a result), and the result is how the module learns the
-          presentation ended and releases its one-at-a-time guard.
+          The launch mode is left at `standard`, so the preview opens in the
+          app's own task above the screen that asked for it. The module waits
+          for no activity result: the activity ends its own preview when it
+          stops or is destroyed, which releases the one-at-a-time guard, and a
+          save goes through the host's document chooser.
 
           Screenshots and the recents thumbnail are handled by FLAG_SECURE,
           set in onCreate before the first frame — there is no manifest

@@ -10,25 +10,18 @@ import { afterAll, describe, expect, it } from 'vitest';
 /**
  * A REMEDY MUST BE TRUE OF THE MACHINE IT IS PRINTED ON.
  *
- * `gate.binding-survives-refusal.test.ts` pins the outcome the malformed-token
- * refusal PROMISES: register again, and the account comes back with its class
- * and its owner binding. That promise was stated UNCONDITIONALLY, and it holds
- * on exactly one of the two states an operator can be in when they read it.
- *
- * `cmdRegister` sets `returning` from ONE fact and nothing else —
- * `stores.identity.exists()`. With an identity, the re-register is a sign-in:
- * same `userId`, the server reports the stored class, and `previous` (whose
- * `userId` matches) donates the `ownerUserId`. WITHOUT one, the client
+ * The malformed-token refusal tells the operator what registering again will
+ * do, and it can be read in two states. `cmdRegister` sets `returning` from
+ * ONE fact — `stores.identity.exists()`. With an identity, the re-register is
+ * a sign-in: same `userId`, only the token replaced. WITHOUT one, the client
  * generates a FRESH keypair, the server sees an `idkey#` claim it has never
- * seen and MINTS A NEW ACCOUNT — new `userId`, ordinary class, no owner — and
- * `previous` is not even consulted (`returning ? tryLoadProfile(name) : null`).
- * The old account is still there, still bound, and nothing on this machine can
- * reach it any more.
+ * seen and MINTS A NEW ACCOUNT — new `userId` — and the old account is still
+ * there with nothing on this machine able to reach it.
  *
- * So an operator holding a bound integration whose identity is gone — a
- * partial restore, a cleaned directory, a synced home that dropped a 0600 file
- * — was told by our own refusal that the safe thing to do was the thing that
- * strands them. Following a remedy must not be how the damage happens.
+ * So an operator whose identity is gone — a partial restore, a cleaned
+ * directory, a synced home that dropped a 0600 file — must not be told that
+ * the safe thing to do is the thing that strands them. Following a remedy
+ * must not be how the damage happens.
  *
  * THE TEST IS THE OPERATOR'S PATH, twice, and it asserts the MESSAGE against
  * the OUTCOME rather than against a wording: run the remedy, read what
@@ -36,10 +29,6 @@ import { afterAll, describe, expect, it } from 'vitest';
  */
 
 const home = mkdtempSync(join(tmpdir(), 'tacendum-gate-remedy-'));
-
-/** 26 characters of Crockford base32 — the alphabet the server mints in, with
- * I, L, O and U absent, so `isUserId` accepts it at the command line. */
-const OWNER = '01WNER0REMEDY0GATE0000000Z';
 
 /** What an older build could have left on disk: a token with a line break in
  * it, which Node refuses as a header value. The account around it is intact. */
@@ -51,9 +40,8 @@ const LEGACY_TOKEN = 'LEGACYREMEDY\nTAIL';
  * therefore a NEW account — that is the whole mechanism under test, and a mock
  * that returned a fixed userId would hide it.
  */
-const accounts = new Map<string, { userId: string; integration: boolean }>();
+const accounts = new Map<string, { userId: string }>();
 let minted = 0;
-const bound = new Set<string>();
 
 const server = createServer((req, res) => {
   let body = '';
@@ -75,39 +63,23 @@ const server = createServer((req, res) => {
       return;
     }
     if (req.method === 'POST' && req.url === '/v1/auth') {
-      const parsed = JSON.parse(body || '{}') as { identityKey?: string; accountClass?: string };
+      const parsed = JSON.parse(body || '{}') as { identityKey?: string };
       const key = parsed.identityKey ?? '';
       let row = accounts.get(key);
       if (row === undefined) {
-        // Birth. The class is declared once, here, and never revisited.
         minted += 1;
-        row = {
-          // 26 characters of Crockford base32, as the real server mints.
-          userId: `01REMEDY${String(minted).padStart(2, '0')}ZZZZZZZZZZZZZZZZ`,
-          integration: parsed.accountClass === 'integration',
-        };
+        // 26 characters of Crockford base32, as the real server mints.
+        row = { userId: `01REMEDY${String(minted).padStart(2, '0')}ZZZZZZZZZZZZZZZZ` };
         accounts.set(key, row);
       }
       json(200, {
         userId: row.userId,
         authToken: `tok-remedy-${Math.random().toString(36).slice(2, 10)}`,
-        ...(row.integration ? { accountClass: 'integration' as const } : {}),
       });
       return;
     }
     if (req.method === 'PUT' && req.url === '/v1/keys') {
       json(200, {});
-      return;
-    }
-    if (req.method === 'POST' && req.url === '/v1/integrations/bind') {
-      const parsed = JSON.parse(body || '{}') as { owner?: string };
-      if (parsed.owner !== OWNER) {
-        json(400, { error: { code: 'bad_request', detail: 'unexpected owner' } });
-        return;
-      }
-      bound.add(OWNER);
-      res.writeHead(204);
-      res.end();
       return;
     }
     json(404, { error: { code: 'not_found', detail: `no route ${req.method} ${req.url}` } });
@@ -157,20 +129,15 @@ interface Stored {
   userId?: string;
   authToken?: string;
   accountClass?: string;
-  ownerUserId?: string;
 }
 const stored = (name: string): Stored => JSON.parse(readFileSync(profileFile(name), 'utf8')) as Stored;
 
-/** Register a bound integration and then downgrade its token to the one an
- * older build would have left. Returns the userId the server gave it. */
-async function boundIntegrationWithBadToken(name: string): Promise<string> {
-  const reg = await runCli(['register', name, '--integration']);
+/** Register an account and then downgrade its token to the one an older
+ * build would have left. Returns the userId the server gave it. */
+async function accountWithBadToken(name: string): Promise<string> {
+  const reg = await runCli(['register', name]);
   expect(reg.code, `register stderr was:\n${reg.stderr}`).toBe(0);
-  const pair = await runCli(['pair', name, OWNER]);
-  expect(pair.code, `pair stderr was:\n${pair.stderr}`).toBe(0);
   const before = stored(name);
-  expect(before.ownerUserId, 'the premise is missing — nothing was bound').toBe(OWNER);
-  expect(before.accountClass, 'the premise is missing — not an integration').toBe('integration');
   writeFileSync(profileFile(name), JSON.stringify({ ...before, authToken: LEGACY_TOKEN }, null, 2), {
     mode: 0o600,
   });
@@ -185,11 +152,10 @@ async function boundIntegrationWithBadToken(name: string): Promise<string> {
  * The first arm below used to require the refusal to say "signs in rather than
  * creating anything" — i.e. to PROMISE a same-account sign-in — whenever an
  * identity key was on disk. Presence is not continuity. `cmdRegister`
- * authenticates whatever key it holds and declines to inherit the class and
- * the binding when the server answers with a different userId
- * (`previous?.userId === minted.userId`), so a profile sitting beside somebody
- * else's perfectly valid identity.json gets a successful registration, a
- * different account, and a silent local unbinding. Which of the two happens is
+ * authenticates whatever key it holds and records whatever account the server
+ * answers for, so a profile sitting beside somebody else's perfectly valid
+ * identity.json gets a successful registration and a different account.
+ * Which of the two happens is
  * settled AT THE SERVER and cannot be known from this machine before
  * authenticating.
  *
@@ -202,7 +168,7 @@ async function boundIntegrationWithBadToken(name: string): Promise<string> {
 describe('the malformed-token remedy is true of BOTH states it can be read in', () => {
   it('WITH the identity on disk: it describes the sign-in it delivers, and the alternative', async () => {
     const name = 'remedykept';
-    const was = await boundIntegrationWithBadToken(name);
+    const was = await accountWithBadToken(name);
     expect(existsSync(identityFile(name)), 'the identity must be present for this arm').toBe(true);
 
     const refusal = await runCli(['sync', name]);
@@ -217,17 +183,15 @@ describe('the malformed-token remedy is true of BOTH states it can be read in', 
 
     // WHAT ACTUALLY HAPPENED, and only then what the message was allowed to say.
     expect(after.userId, 'a new account was minted for a client that still had its key').toBe(was);
-    expect(after.accountClass).toBe('integration');
-    expect(after.ownerUserId).toBe(OWNER);
     expect(after.authToken).not.toBe(LEGACY_TOKEN);
 
     // THE OUTCOME THAT LANDED HAS TO BE ONE THE MESSAGE DESCRIBED — the
-    // sign-in branch, named as such, with the binding it keeps.
+    // sign-in branch, named as such, and what it changes.
     expect(message, 'the refusal did not describe the sign-in it delivers').toMatch(
       /if they MATCH, this is a sign-in/i,
     );
-    expect(message, 'the refusal did not say the binding survives that branch').toMatch(
-      /owner binding|keeps its class/i,
+    expect(message, 'the refusal did not say what that branch changes').toMatch(
+      /only the token is replaced/i,
     );
     // …AND THE OTHER OUTCOME TOO, because this machine cannot tell them apart
     // in advance. An operator who reads only the first branch and finds the
@@ -240,9 +204,9 @@ describe('the malformed-token remedy is true of BOTH states it can be read in', 
     expect(message).toMatch(/tacendum whoami/i);
   }, 180_000);
 
-  it('WITHOUT it: the remedy mints a NEW unbound account, and the refusal must say so', async () => {
+  it('WITHOUT it: the remedy mints a NEW account, and the refusal must say so', async () => {
     const name = 'remedylost';
-    const was = await boundIntegrationWithBadToken(name);
+    const was = await accountWithBadToken(name);
 
     // The state the promise was never true of: the profile survived, the key
     // did not. A partial restore, a cleaned directory, a synced home that
@@ -265,8 +229,6 @@ describe('the malformed-token remedy is true of BOTH states it can be read in', 
     // the message has to match, and it is why the message may not promise a
     // sign-in here.
     expect(after.userId, 'the premise changed: a new account was NOT minted').not.toBe(was);
-    expect(after.accountClass, 'the premise changed: the class was inherited').toBeUndefined();
-    expect(after.ownerUserId, 'the premise changed: the binding was inherited').toBeUndefined();
 
     // THE ASSERTION. The refusal is read before any of the above happens, and
     // it is the only warning the operator gets.
@@ -276,13 +238,13 @@ describe('the malformed-token remedy is true of BOTH states it can be read in', 
     ).not.toMatch(/signs in rather than creating/i);
     expect(
       message,
-      'the refusal promised that the account keeps its class and owner binding, which it does not',
-    ).not.toMatch(/keeps its class and its owner binding/i);
+      'the refusal promised that only the token is replaced, which is not what happens',
+    ).not.toMatch(/only the token is replaced/i);
     expect(message, 'the refusal did not warn that a NEW account would be created').toMatch(
       /new account/i,
     );
-    expect(message, 'the refusal did not warn that the owner binding would be lost').toMatch(
-      /binding/i,
+    expect(message, 'the refusal did not warn that the old account becomes unreachable').toMatch(
+      /unreachable/i,
     );
     expect(
       message,

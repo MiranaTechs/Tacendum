@@ -149,6 +149,16 @@ function bindRealEngine(): void {
 
 const q = (sql: string, ...args: unknown[]): Row[] =>
   engine.prepare(sql).all(...args);
+/** A machine this device recorded (the `machine_peers` row an earlier
+ * build wrote when the server confirmed it), seeded straight into the store:
+ * this build writes that table only when a Disconnect is confirmed. */
+const recordMachine = (id: string, at: number): void => {
+  q(
+    'INSERT INTO machine_peers (peerId, learnedAt) VALUES (?, ?) ON CONFLICT(peerId) DO NOTHING',
+    id,
+    at,
+  );
+};
 
 // --- ids --------------------------------------------------------------------
 
@@ -325,41 +335,30 @@ describe('createRoom — the anchor, the roster, and the fan-out', () => {
     }
   });
 
-  test('createRoom classes a RECORDED machine: ic on every invite, class on the seed slot', async () => {
+  test('createRoom classes nobody: no ic on any invite, no class on any seed slot, not even for a member recorded as a machine afterwards', async () => {
     await db.upsertChat(BEN, 'Ben');
     await db.upsertChat(CARA, 'Claude · laptop');
-    // The machine record — the app's own knowledge of what CARA is. This is
-    // the OWNER-side half of the consent-bootstrap fix: the roster write
-    // carries the class, so an invitee's phone can offer the consent choice
-    // before the agent ever speaks.
-    await db.recordMachinePeer(CARA, Date.now());
 
     const { groupId, failed } = await createRoom(ME, 'Kitchen', [BEN, CARA]);
     await flush();
     await waitForSent(2);
     expect(failed).toEqual([]);
+    // Recorded as a machine only after the room was made: the one way such a
+    // room arises now, since a recorded machine cannot be invited. Nothing
+    // the room already sent or stored gains a class from it.
+    recordMachine(CARA, Date.now());
 
-    // Every invite leg names CARA in ic — the parallel list, never a reshaped
-    // ms entry (old parsers strip the key; reshaping would refuse the invite).
     const composed = invitesComposedFor();
     for (const member of [BEN, CARA]) {
-      expect(composed.get(member)!.ic).toEqual([CARA]);
+      expect('ic' in composed.get(member)!).toBe(false);
     }
-    // The creator's own seed slot is classed, and only CARA's.
     expect(
       q(
         `SELECT memberId, class FROM group_members
          WHERE groupId = ? ORDER BY memberId`,
         groupId,
       ),
-    ).toEqual(
-      [BEN, CARA, ME]
-        .sort()
-        .map(memberId => ({
-          memberId,
-          class: memberId === CARA ? 'integration' : null,
-        })),
-    );
+    ).toEqual([BEN, CARA, ME].sort().map(memberId => ({ memberId, class: null })));
   });
 
   test('a room of humans alone carries NO ic — absent is the safe default', async () => {
@@ -663,6 +662,18 @@ describe('GroupCreateScreen — the picks, the disabled button, the review group
     );
   }
 
+  test('accounts this phone holds a record of as AI agents are not offered', async () => {
+    await db.upsertChat(BEN, 'Ben');
+    await db.upsertChat(CARA, 'Recorded machine');
+    await db.upsertChat(DAN, 'Shared-with agent');
+    recordMachine(CARA, Date.now());
+    await db.setAgentConsent(DAN, 'consented', Date.now());
+    const tree = await mount();
+    expect(byId(tree, `room-pick-${BEN}`).length).toBeGreaterThan(0);
+    expect(byId(tree, `room-pick-${CARA}`).length).toBe(0);
+    expect(byId(tree, `room-pick-${DAN}`).length).toBe(0);
+  });
+
   test('picked people show as a chip strip under the counter, and a chip un-picks', async () => {
     await db.upsertChat(BEN, 'Ben');
     await db.upsertChat(CARA, 'Cara');
@@ -788,6 +799,169 @@ describe('GroupCreateScreen — the picks, the disabled button, the review group
     expect(byId(tree, 'room-blocked-note').length).toBeGreaterThan(0);
     expect(texts(tree)).toContain('blocked');
 
+    await ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
+  });
+});
+
+/**
+ * Who may join is decided when the room is made, from the records as they
+ * are then, not from the list the picker drew earlier: a linked device's
+ * machine list, a Disconnect or a room message can record someone as an AI
+ * agent in between, and a record that cannot be read decides nothing. A
+ * refused room is refused before an id is minted, a sequence number
+ * reserved or anything written or sent.
+ */
+describe('who may join is checked when the room is made', () => {
+  const { Text } = require('react-native') as typeof import('react-native');
+  // This file restores no spies on its own; these restore the ones below.
+  const spies: jest.SpyInstance[] = [];
+  const failRecognisedAgentsRead = (): void => {
+    spies.push(
+      jest.spyOn(db, 'listRecognisedAgents').mockRejectedValue(new Error('records unreadable')),
+    );
+  };
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+  });
+
+  function texts(tree: ReactTestRenderer.ReactTestRenderer): string {
+    return tree.root
+      .findAllByType(Text)
+      .map(n => {
+        const kids = n.props.children;
+        return Array.isArray(kids) ? kids.join('') : String(kids ?? '');
+      })
+      .join('\n');
+  }
+
+  const nothingMade = (): void => {
+    expect(q(`SELECT groupId FROM groups`)).toEqual([]);
+    expect(q(`SELECT groupId FROM group_members`)).toEqual([]);
+    expect(q(`SELECT groupId FROM group_counters`)).toEqual([]);
+    expect(q(`SELECT peerId FROM chats WHERE kind = 'group'`)).toEqual([]);
+    expect(q(`SELECT msgId FROM outbox`)).toEqual([]);
+    expect(sentFrames()).toEqual([]);
+  };
+
+  async function mount(): Promise<ReactTestRenderer.ReactTestRenderer> {
+    return render(
+      <GroupCreateScreen profile={PROFILE} onBack={jest.fn()} onOpenRoom={jest.fn()} />,
+    );
+  }
+
+  async function nameAndPick(
+    tree: ReactTestRenderer.ReactTestRenderer,
+    ids: readonly string[],
+  ): Promise<void> {
+    await ReactTestRenderer.act(async () => {
+      byId(tree, 'room-name-input')[0].props.onChangeText('Kitchen');
+    });
+    for (const id of ids) {
+      await ReactTestRenderer.act(async () => {
+        byId(tree, `room-pick-${id}`)[0].props.onPress();
+      });
+    }
+  }
+
+  async function pressCreate(tree: ReactTestRenderer.ReactTestRenderer): Promise<void> {
+    await ReactTestRenderer.act(async () => {
+      byId(tree, 'room-create')[0].props.onPress();
+      await flush();
+    });
+    await ReactTestRenderer.act(async () => {
+      await flush();
+    });
+  }
+
+  test('createRoom refuses someone recorded as a machine, naming them, and makes nothing', async () => {
+    await db.upsertChat(BEN, 'Ben');
+    await db.upsertChat(CARA, 'Claude · laptop');
+    recordMachine(CARA, Date.now());
+
+    await expect(createRoom(ME, 'Kitchen', [BEN, CARA])).rejects.toMatchObject({
+      name: 'RoomMemberRefusedError',
+      reason: 'ai_agent',
+      agentIds: [CARA],
+    });
+    nothingMade();
+  });
+
+  test('createRoom refuses when the records that decide it cannot be read, and makes nothing', async () => {
+    await db.upsertChat(BEN, 'Ben');
+    failRecognisedAgentsRead();
+
+    await expect(createRoom(ME, 'Kitchen', [BEN])).rejects.toMatchObject({
+      name: 'RoomMemberRefusedError',
+      reason: 'unchecked',
+    });
+    nothingMade();
+  });
+
+  test('picked, then recorded as a machine before Create: the screen says why, unpicks them and makes nothing; the person picked with them can still have the room', async () => {
+    await db.upsertChat(BEN, 'Ben');
+    await db.upsertChat(CARA, 'Claude · laptop');
+    const onOpenRoom = jest.fn();
+    const tree = await render(
+      <GroupCreateScreen profile={PROFILE} onBack={jest.fn()} onOpenRoom={onOpenRoom} />,
+    );
+    await nameAndPick(tree, [BEN, CARA]);
+    // A linked device's list, or this phone, records Cara now.
+    recordMachine(CARA, Date.now());
+    await pressCreate(tree);
+
+    expect(onOpenRoom).not.toHaveBeenCalled();
+    nothingMade();
+    expect(texts(tree)).toContain(
+      'Tacendum no longer works with AI agents, so Claude · laptop can’t join. The group wasn’t created.',
+    );
+    expect(byId(tree, `room-chip-${CARA}`)).toHaveLength(0);
+    expect(byId(tree, `room-chip-${BEN}`).length).toBeGreaterThan(0);
+
+    // The eligible person alone: the room is made, and only Ben is invited.
+    await pressCreate(tree);
+    expect(onOpenRoom).toHaveBeenCalledTimes(1);
+    const groupId = onOpenRoom.mock.calls[0][0] as string;
+    expect(
+      q(`SELECT memberId, class FROM group_members WHERE groupId = ? ORDER BY memberId`, groupId),
+    ).toEqual([BEN, ME].sort().map(memberId => ({ memberId, class: null })));
+    await ReactTestRenderer.act(async () => {
+      await waitForSent(1);
+    });
+    expect(sentFrames().map(f => f.to)).toEqual([BEN]);
+    await ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
+  });
+
+  test('records that cannot be read when Create is pressed: the screen says so and makes nothing', async () => {
+    await db.upsertChat(BEN, 'Ben');
+    const tree = await mount();
+    await nameAndPick(tree, [BEN]);
+    failRecognisedAgentsRead();
+    await pressCreate(tree);
+
+    nothingMade();
+    expect(texts(tree)).toContain(
+      'Tacendum couldn’t check who can join, so the group wasn’t created. Try again.',
+    );
+    await ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
+  });
+
+  test('records that cannot be read when the list is drawn: nobody is offered, and the screen says why', async () => {
+    await db.upsertChat(BEN, 'Ben');
+    await db.upsertChat(CARA, 'Claude · laptop');
+    recordMachine(CARA, Date.now());
+    failRecognisedAgentsRead();
+    const tree = await mount();
+
+    expect(byId(tree, `room-pick-${BEN}`)).toHaveLength(0);
+    expect(byId(tree, `room-pick-${CARA}`)).toHaveLength(0);
+    expect(texts(tree)).toContain('Tacendum couldn’t check who can join a group. Try again later.');
+    expect(texts(tree)).not.toContain('A group is made from people you already talk to.');
     await ReactTestRenderer.act(() => {
       tree.unmount();
     });

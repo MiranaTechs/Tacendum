@@ -31,7 +31,7 @@ describe('AI work metadata', () => {
       context: {
         availability: 'captured' as const,
         capturedAt: 1_724_999_999_000,
-        repository: 'natln/Tacendum',
+        repository: 'example/Tacendum',
         branch: 'feature/chat-review',
         resultSummary: 'The provider stopped at an approval boundary.',
       },

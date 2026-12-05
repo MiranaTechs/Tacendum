@@ -36,6 +36,79 @@
 @interface TacendumCall : NativeTacendumCallSpecBase <NativeTacendumCallSpec, RCTInvalidating>
 @end
 
+// Notification cleanup uses NativeModules. It has no call or media interface.
+// Each promise resolves when its work is done and rejects when it failed or
+// the notification center did not answer in time.
+@interface TacendumMessaging : NSObject <RCTBridgeModule>
+@end
+
+@implementation TacendumMessaging
+
+RCT_EXPORT_MODULE(TacendumMessaging)
+
++ (BOOL)requiresMainQueueSetup { return NO; }
+
+RCT_EXPORT_METHOD(removeMessageNotice:(NSString *)conversationId
+                  messageId:(NSString *)messageId
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject)
+{
+  [[TacendumCallImpl shared] removeMessageNoticeWithConversationId:conversationId
+                                                        messageId:messageId
+                                                          resolve:^{ resolve(nil); }
+                                                           reject:^(NSString *code, NSString *message) {
+                                                             reject(code, message, nil);
+                                                           }];
+}
+
+RCT_EXPORT_METHOD(removeConversationNotices:(NSString *)conversationId
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject)
+{
+  [[TacendumCallImpl shared] removeConversationNoticesWithConversationId:conversationId
+                                                                resolve:^{ resolve(nil); }
+                                                                 reject:^(NSString *code, NSString *message) {
+                                                                   reject(code, message, nil);
+                                                                 }];
+}
+
+RCT_EXPORT_METHOD(removePrivateNotices:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject)
+{
+  [[TacendumCallImpl shared] removePrivateNoticesWithResolve:^{ resolve(nil); }
+                                                       reject:^(NSString *code, NSString *message) {
+                                                         reject(code, message, nil);
+                                                       }];
+}
+
+RCT_EXPORT_METHOD(removeAllMessageAndMissedCallNotices:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject)
+{
+  [[TacendumCallImpl shared] removeAllMessageAndMissedCallNoticesWithResolve:^{ resolve(nil); }
+                                                                       reject:^(NSString *code, NSString *message) {
+                                                                         reject(code, message, nil);
+                                                                       }];
+}
+
+RCT_EXPORT_METHOD(linkMessageNotice:(NSString *)senderId
+                  wireMessageId:(NSString *)wireMessageId
+                  conversationId:(NSString *)conversationId
+                  messageId:(NSString *)messageId
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject)
+{
+  [[TacendumCallImpl shared] linkMessageNoticeWithSenderId:senderId
+                                           wireMessageId:wireMessageId
+                                          conversationId:conversationId
+                                               messageId:messageId
+                                                 resolve:^{ resolve(nil); }
+                                                  reject:^(NSString *code, NSString *message) {
+                                                    reject(code, message, nil);
+                                                  }];
+}
+
+@end
+
 @implementation TacendumCall
 
 RCT_EXPORT_MODULE()
@@ -322,21 +395,28 @@ RCT_EXPORT_MODULE()
 
 #pragma mark - missed calls
 
-- (void)postMissedCall:(NSString *)peerId
-           displayName:(NSString *)displayName
-               resolve:(RCTPromiseResolveBlock)resolve
-                reject:(RCTPromiseRejectBlock)reject
+- (void)postMissedCallNotification:(NSString *)peerId
+                       displayName:(NSString *)displayName
+                           resolve:(RCTPromiseResolveBlock)resolve
+                            reject:(RCTPromiseRejectBlock)reject
 {
-  [[TacendumCallImpl shared] postMissedCallWithPeerId:peerId displayName:displayName];
-  resolve(nil);
+  [[TacendumCallImpl shared] postMissedCallNotificationWithPeerId:peerId
+                                                      displayName:displayName
+                                                          resolve:^{ resolve(nil); }
+                                                           reject:^(NSString *code, NSString *message) {
+                                                             reject(code, message, nil);
+                                                           }];
 }
 
 - (void)clearMissedCall:(NSString *)peerId
                 resolve:(RCTPromiseResolveBlock)resolve
                  reject:(RCTPromiseRejectBlock)reject
 {
-  [[TacendumCallImpl shared] clearMissedCallWithPeerId:peerId];
-  resolve(nil);
+  [[TacendumCallImpl shared] clearMissedCallWithPeerId:peerId
+                                               resolve:^{ resolve(nil); }
+                                                reject:^(NSString *code, NSString *message) {
+                                                  reject(code, message, nil);
+                                                }];
 }
 
 #pragma mark - PushKit

@@ -27,6 +27,7 @@ import * as db from '../db';
 import * as lock from '../lock';
 import { DEVICE_NOUN } from '../deviceNoun';
 import { parseEnvelope, previewFor } from '../envelope';
+import { loadLeftovers, shouldShowNotice } from '../legacyAgents';
 import { messaging } from '../messaging';
 import { session } from '../session';
 import { isNamingSettled, namingNudgeDue, skipNaming } from '../naming';
@@ -87,9 +88,14 @@ interface Props {
    * `onOpenSettings={() => setRoute({ name: 'settings', from: 'chats' })}`,
    * and `from` is what brings the person back here afterwards. */
   onOpenSettings?: () => void;
-  /** The durable approvals/work inbox. Kept outside the chat rows so the
-   * door remains present when an approval is the first thing a peer sends. */
-  onOpenAttention?: () => void;
+  /** Settings' "Old AI connections", for the one-time notice. Without it
+   * the notice is not shown: it would offer a review it cannot open. */
+  onOpenLegacyAgents?: () => void;
+  /** The server refused to delete this account because it still has
+   * machines (the app found the deletion stored and asked again). The
+   * notice says so in place of the one-time one, whether or not this
+   * device lists a machine it can disconnect. */
+  deletionRefusedForMachines?: boolean;
 }
 
 const COPY = {
@@ -172,6 +178,8 @@ const COPY = {
   emptyCaption: 'This seat is yours',
   emptyRoom: 'A private space waiting for the people you invite',
   emptyTitle: 'Nobody else is here yet',
+  loadFailed: 'Your Rooms couldn’t load.',
+  loadRetry: 'Retry',
   stepOne: 'Send someone your ID.',
   /** The new-chat screen offers scanning before typing, so the first-run
    * instructions introduce those actions in the same order. */
@@ -185,14 +193,6 @@ const COPY = {
   // get two different sentences.
   copied:
     'Copied. Paste it into a text — or read it out loud, four letters at a time.',
-
-  attentionTitle: 'Needs attention',
-  attentionUnknown: 'Review agent requests',
-  attentionCount: (count: number) =>
-    count === 0
-      ? 'No requests waiting'
-      : `${count} ${count === 1 ? 'request' : 'requests'} waiting`,
-
 } as const;
 
 /** Where a filter earns its space: below this, scanning the list is faster. */
@@ -1352,6 +1352,116 @@ const LOCK_NUDGE_COPY = {
 
 const LOCK_NUDGE_KEY = 'lockNudge.dismissed';
 
+/**
+ * The one-time notice that an earlier version left AI-agent connections on
+ * this device, and the way to them. Shown while there is something worth
+ * acting on (legacyAgents.shouldShowNotice) and until it is answered once:
+ * Review and Not now both settle it, in this workspace's own records. Never
+ * in a duress session.
+ */
+const LEGACY_NOTICE_COPY = {
+  title: 'Tacendum no longer works with AI agents',
+  body: 'Disconnect what earlier versions set up.',
+  review: 'Review',
+  skip: 'Not now',
+  /** The same slot after the server refused to delete the account because
+   * it still has machines. It has no Not now: it stands while the refusal
+   * does. */
+  refusedTitle: 'Your account wasn’t deleted',
+  refusedBody: 'Disconnect your machines first, then delete it again.',
+  /** The refusal when this device lists no machine it could disconnect: the
+   * one the server counts is retired from its computer, or waits. */
+  refusedUnseen: `This account still has a machine connected that this ${DEVICE_NOUN} has no record of. Retire it from the computer it runs on — the steps are in Tacendum’s source code: Settings › About › Source code. If you can’t, deleting this account has to wait for a change on Tacendum’s side.`,
+} as const;
+
+async function legacyNoticeDue(): Promise<boolean> {
+  if (session.mode !== 'real') return false;
+  // An unreadable answer counts as answered: a notice that cannot settle
+  // must not show.
+  const dismissed = await db.loadLegacyNoticeDismissed().catch(() => 1);
+  if (dismissed !== null) return false;
+  return shouldShowNotice();
+}
+
+/**
+ * Which refusal notice the server's machine refusal gets, or null outside a
+ * real session. `review`: this device lists a machine it can disconnect (or
+ * cannot read its list, which Settings then says), so the notice leads
+ * there. `unseen`: it lists none, so the notice says where the machine is
+ * retired instead. Either way the refusal is shown.
+ */
+async function refusalNoticeKind(): Promise<'review' | 'unseen' | null> {
+  if (session.mode !== 'real') return null;
+  try {
+    const left = await loadLeftovers();
+    return left.machines.some(m => m.state === 'connected' || m.state === 'possible')
+      ? 'review'
+      : 'unseen';
+  } catch {
+    return 'review';
+  }
+}
+
+function LegacyNotice({
+  title = LEGACY_NOTICE_COPY.title,
+  body = LEGACY_NOTICE_COPY.body,
+  onReview,
+  onSkip,
+}: {
+  title?: string;
+  body?: string;
+  /** Absent, the notice offers no Review. */
+  onReview?: () => void;
+  /** Absent, the notice offers no Not now. */
+  onSkip?: () => void;
+}) {
+  const t = useTheme();
+  return (
+    <View
+      testID="legacy-ai-notice"
+      style={[
+        styles.nudge,
+        styles.nudgeList,
+        {
+          marginHorizontal: t.layout.gutter,
+          borderRadius: t.radius.drawer,
+          backgroundColor: t.color.paperSheet,
+          borderColor: t.color.lineSoft,
+          borderWidth: t.hairline,
+        },
+      ]}
+    >
+      <Text
+        accessibilityRole="header"
+        style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
+      >
+        {title}
+      </Text>
+      <Text
+        style={[t.type.compactBody, styles.nudgeBody, { color: t.color.inkBody }]}
+      >
+        {body}
+      </Text>
+      <View style={styles.nudgeActions}>
+        {onReview ? (
+          <TextAction
+            label={LEGACY_NOTICE_COPY.review}
+            onPress={onReview}
+            testID="legacy-ai-review"
+          />
+        ) : null}
+        {onSkip ? (
+          <TextAction
+            label={LEGACY_NOTICE_COPY.skip}
+            onPress={onSkip}
+            testID="legacy-ai-dismiss"
+          />
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
 async function lockNudgeDue(): Promise<boolean> {
   if ((await lock.status()).enabled) return false;
   return (await getSecret(LOCK_NUDGE_KEY)) !== '1';
@@ -1532,25 +1642,17 @@ export function ChatListScreen({
   onStartRoom,
   onOpenAppLock,
   onOpenSettings,
-  onOpenAttention,
+  onOpenLegacyAgents,
+  deletionRefusedForMachines = false,
 }: Props) {
   const t = useTheme();
-  const [chats, setChats] = useState<db.ChatRow[]>([]);
-  /**
-   * Wait for the first listChats read before showing the empty state.
-   * The router remounts this screen when returning from a conversation;
-   * an initially empty state array says nothing about stored chats and
-   * must not flash first-run instructions while SQLite is still reading.
-   * Leave the list area blank until the read finishes, as the thread does.
-   */
-  const [loaded, setLoaded] = useState(false);
-  /**
-   * Which rows are rooms, keyed by the room's ULID, carrying the anchor
-   * (owner + name). Read from the `groups` anchor per row because
-   * `listChats` does not select the columns — the anchor is the one
-   * place a room's constants live anyway.
-   */
-  const [rooms, setRooms] = useState<Map<string, db.GroupRow>>(new Map());
+  // Rows and their Room anchors are one snapshot. On failure keep the last
+  // good snapshot rather than treating a missing answer as an empty list.
+  const [{ chats, rooms, listState }, setList] = useState<{
+    chats: db.ChatRow[];
+    rooms: Map<string, db.GroupRow>;
+    listState: 'loading' | 'ready' | 'failed';
+  }>({ chats: [], rooms: new Map(), listState: 'loading' });
   const [unread, setUnread] = useState<Record<string, number>>({});
   /** What is sitting unsent in each conversation, in the
    * `unreadCounts` shape and read the same way: one whole-table statement
@@ -1578,12 +1680,6 @@ export function ChatListScreen({
   const [mentioned, setMentioned] = useState<Set<string>>(new Set());
   const [wsState, setWsState] = useState(messaging.wsState);
   const [query, setQuery] = useState('');
-  /** Payload-free count from the same durable aggregate as AttentionScreen.
-   * Null means the enhancement read failed; the door still works and makes
-   * no claim about how many requests exist. */
-  const [pendingApprovalCount, setPendingApprovalCount] = useState<
-    number | null
-  >(null);
   /**
    * Who this device blocks, read from the database rather than from messaging's
    * enforcement Set: the Set is empty in a duress session, where the decoy
@@ -1650,48 +1746,23 @@ export function ChatListScreen({
   const refresh = useCallback(() => {
     const seq = ++refreshSeq.current;
     const current = () => seq === refreshSeq.current;
-    void db.listChats().then(async rows => {
-      if (!current()) return;
-      setChats(rows);
-      // Set beside the rows it describes, and under the same sequence
-      // guard: the gate lifts when a read that is still the newest has
-      // actually answered, never on a snapshot that has been superseded.
-      setLoaded(true);
-      // The anchors identify the rooms among the rows. A row whose anchor
-      // read fails renders as a person — the quiet posture every other
-      // enhancement here takes — and its delete still re-checks the anchor.
-      //
-      // ONE READ, NOT ONE PER ROW. This was a getGroup per row
-      // beside the four reads below — N+4 on the screen a person looks at
-      // most, re-run inside every 80 ms notify window while a backlog
-      // drains. `useCoalescedSubscribe` caps the RATE; it never capped the
-      // cost. `listGroups` returns the same three columns `getGroup` reads,
-      // so nothing downstream can tell where the anchor came from.
-      const anchors = await db.listGroups().catch(() => []);
-      if (!current()) return;
-      // Filtered to the rows actually being drawn: the anchors table
-      // outlives a locally deleted room, so it can hold
-      // ids this list has no row for.
-      const drawn = new Set(rows.map(row => row.peerId));
-      setRooms(
-        new Map(
-          anchors
+    // Both reads are needed: without anchors a Room can look like a person.
+    void Promise.all([db.listChats(), db.listGroups()]).then(
+      ([rows, anchors]) => {
+        if (!current()) return;
+        const drawn = new Set(rows.map(row => row.peerId));
+        setList({
+          chats: rows,
+          rooms: new Map(anchors
             .filter(anchor => drawn.has(anchor.groupId))
-            .map(anchor => [anchor.groupId, anchor] as const),
-        ),
-      );
-    },
-    () => {
-      // A FAILED READ OPENS THE GATE TOO. `loaded` exists to stop the empty
-      // state flashing before the answer, not to withhold the screen
-      // forever — and this read can reject: a connection closed under a
-      // workspace switch or a relock is the ordinary case. Without this arm
-      // the gate never lifted, and what was left was the header, the + and
-      // nothing at all, with no way back but a remount. The empty state is
-      // the wrong answer here, but it is a screen that offers a way out of
-      // itself.
-      if (current()) setLoaded(true);
-    });
+            .map(anchor => [anchor.groupId, anchor] as const)),
+          listState: 'ready',
+        });
+      },
+      () => {
+        if (current()) setList(previous => ({ ...previous, listState: 'failed' }));
+      },
+    );
     void db.unreadCounts().then(
       counts => {
         if (current()) setUnread(counts);
@@ -1744,14 +1815,6 @@ export function ChatListScreen({
         // Same quiet posture as the unread marks: a list that cannot read the
         // table still shows every conversation, and enforcement does not live
         // here anyway.
-      },
-    );
-    void db.listPendingApprovalSummaries(Date.now()).then(
-      pending => {
-        if (current()) setPendingApprovalCount(pending.length);
-      },
-      () => {
-        if (current()) setPendingApprovalCount(null);
       },
     );
     setWsState(messaging.wsState);
@@ -2013,6 +2076,50 @@ export function ChatListScreen({
   // answer arrives to hide it.
   const [nudge, setNudge] = useState(false);
   const [lockNudge, setLockNudge] = useState(false);
+  /** The one-time notice about what earlier versions left (see
+   * LegacyNotice). Read once per mount; answering it settles it. */
+  const [legacyNotice, setLegacyNotice] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void legacyNoticeDue().then(
+      due => {
+        if (live) setLegacyNotice(due);
+      },
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+  /** The refusal variant of that notice: shown while the deletion refusal
+   * stands, whatever this device lists (see refusalNoticeKind). Read once
+   * per mount. */
+  const [refusedNotice, setRefusedNotice] = useState<'review' | 'unseen' | null>(null);
+  useEffect(() => {
+    if (!deletionRefusedForMachines) {
+      setRefusedNotice(null);
+      return;
+    }
+    let live = true;
+    void refusalNoticeKind().then(
+      kind => {
+        if (live) setRefusedNotice(kind);
+      },
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [deletionRefusedForMachines]);
+  const settleLegacyNotice = useCallback(() => {
+    setLegacyNotice(false);
+    void db.saveLegacyNoticeDismissed(Date.now()).catch(() => undefined);
+  }, []);
+  const reviewLegacyAgents = useCallback(() => {
+    // Opening the section IS the one showing, as for the other notices.
+    settleLegacyNotice();
+    onOpenLegacyAgents?.();
+  }, [onOpenLegacyAgents, settleLegacyNotice]);
   /** The store build the soft update card is owed for, or null. Read in the
    * same pass and committed in the same batch as the other two, so the
    * three answers land together and no card paints for a frame before a
@@ -2256,10 +2363,10 @@ export function ChatListScreen({
   );
   const rowCount = visible.length;
   useEffect(() => {
-    if (restored.current || !loaded || rowCount === 0) return;
+    if (restored.current || listState !== 'ready' || rowCount === 0) return;
     restored.current = true;
     if (lastOffset > 0) pendingRestore.current = true;
-  }, [loaded, rowCount]);
+  }, [listState, rowCount]);
   /**
    * WHERE THE RESTORE ACTUALLY FIRES. The effect above only ARMS it.
    *
@@ -2416,54 +2523,44 @@ export function ChatListScreen({
         </View>
       ) : null}
 
-      {onOpenAttention ? (
-        <View style={[styles.attentionClamp, { maxWidth: t.layout.contentMax }]}>
-          <Pressable
-            onPress={onOpenAttention}
-            accessibilityRole="button"
-            accessibilityLabel={pendingApprovalCount === 0
-              ? 'AI activity and setup'
-              : `${COPY.attentionTitle}. ${pendingApprovalCount === null
-                ? COPY.attentionUnknown
-                : COPY.attentionCount(pendingApprovalCount)}`}
-            accessibilityHint={pendingApprovalCount === 0 ? 'Opens agent activity and setup' : 'Opens requests waiting for your decision'}
-            testID="open-attention"
-            style={({ pressed }) => [
-              styles.attentionDoor,
-              pendingApprovalCount === 0 && styles.attentionQuiet,
-              {
-                backgroundColor: pressed
-                  ? t.color.pineWash
-                  : t.color.paperSheet,
-                borderColor: t.color.lineSoft,
-                borderLeftColor: pendingApprovalCount === 0 ? t.color.lineSoft : t.color.warningMark,
-              },
-            ]}
-          >
-            <View style={styles.attentionCopy}>
-              {pendingApprovalCount === 0 ? (
-                <Text style={[t.type.compactBody, { color: t.color.inkMuted }]}>AI activity and setup</Text>
-              ) : <>
-              <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
-                {COPY.attentionTitle}
-              </Text>
-              <Text style={[t.type.compactBody, { color: t.color.inkMuted }]}>
+      {refusedNotice !== null ? (
+        <View style={[styles.clamp, { maxWidth: t.layout.contentMax }]}>
+          <LegacyNotice
+            title={LEGACY_NOTICE_COPY.refusedTitle}
+            body={
+              refusedNotice === 'unseen'
+                ? LEGACY_NOTICE_COPY.refusedUnseen
+                : LEGACY_NOTICE_COPY.refusedBody
+            }
+            // Settings holds nothing to act on for a machine this device
+            // has no record of, so that notice leads nowhere.
+            {...(refusedNotice === 'review' && onOpenLegacyAgents
+              ? { onReview: onOpenLegacyAgents }
+              : {})}
+          />
+        </View>
+      ) : legacyNotice && onOpenLegacyAgents ? (
+        <View style={[styles.clamp, { maxWidth: t.layout.contentMax }]}>
+          <LegacyNotice
+            onReview={reviewLegacyAgents}
+            onSkip={settleLegacyNotice}
+          />
+        </View>
+      ) : null}
 
-                {pendingApprovalCount === null
-                  ? COPY.attentionUnknown
-                  : COPY.attentionCount(pendingApprovalCount)}
-              </Text>
-              </>}
-            </View>
-            <Text
-              allowFontScaling={false}
-              accessibilityElementsHidden
-              importantForAccessibility="no"
-              style={[t.type.iconGlyph, { color: t.color.inkMuted }]}
-            >
-              ›
-            </Text>
-          </Pressable>
+      {listState === 'failed' ? (
+        <View style={[styles.clamp, { maxWidth: t.layout.contentMax, paddingHorizontal: t.layout.gutter }]}>
+          <InlineError message={COPY.loadFailed} />
+          <View style={styles.loadAction}>
+            <TextAction
+              label={COPY.loadRetry}
+              testID="rooms-load-retry"
+              onPress={() => {
+                setList(previous => ({ ...previous, listState: 'loading' }));
+                refresh();
+              }}
+            />
+          </View>
         </View>
       ) : null}
 
@@ -2500,10 +2597,10 @@ export function ChatListScreen({
         // content size is clamped to nothing (see `onContentSizeChange`).
         onContentSizeChange={onContentSizeChange}
         ListEmptyComponent={
-          // NOTHING until the first read answers. A
+          // Only a successful read can tell us what is empty. A
           // filter that matched nothing is a different question and only
           // reachable once there are rows, so it sits inside the gate.
-          !loaded ? null : filtering && trimmedQuery !== '' ? (
+          listState !== 'ready' ? null : filtering && trimmedQuery !== '' ? (
             // The Quiet Room is reserved for genuinely having nobody; a filter
             // that matched nothing is not that.
             <Text
@@ -2642,28 +2739,10 @@ const styles = StyleSheet.create({
   confirmDelete: { marginLeft: 8 },
 
   noMatch: { marginTop: 24, textAlign: 'center' },
+  loadAction: { alignItems: 'flex-start' },
 
   /** Full width until contentMax caps it — CallsScreen's own expression. */
   clamp: { width: '100%', alignSelf: 'center' },
-  attentionClamp: {
-    width: '100%',
-    alignSelf: 'center',
-    paddingHorizontal: 16,
-    paddingBottom: 8,
-  },
-  attentionDoor: {
-    minHeight: 60,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderLeftWidth: 3,
-    borderRadius: 2,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  attentionQuiet: { minHeight: 44, borderLeftWidth: StyleSheet.hairlineWidth, paddingVertical: 4 },
-  attentionCopy: { flex: 1, gap: 2 },
 
   fab: {
     position: 'absolute',

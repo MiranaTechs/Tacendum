@@ -12,10 +12,8 @@ const { FileStores } = await import('../src/stores.js');
 const { generateAndStoreKeys, establishSession, encryptText } = await import('../src/messaging.js');
 const { attachInbound, watchQuiet } = await import('../src/inbound.js');
 const { MessageLog } = await import('../src/msglog.js');
-const { readRoutineNotifyPreference } = await import('../src/ai-notify-preference.js');
 const { saveProfile } = await import('../src/profile.js');
 type WsClient = import('../src/wsclient.js').WsClient;
-type InboundOptions = import('../src/inbound.js').InboundOptions;
 type Reporter = import('../src/output.js').Reporter;
 
 const ALICE = '01ALICEALICEALICEALICEALIC';
@@ -87,8 +85,6 @@ saveProfile({
   authToken: 'test-token',
   registrationId: bobUpload.registrationId,
   deviceId: 1,
-  accountClass: 'integration',
-  ownerUserId: ALICE,
 });
 
 const log = new MessageLog('inb-bob');
@@ -100,7 +96,6 @@ async function deliver(
   opts: {
     corrupt?: boolean;
     msgId?: string;
-    notifyPreferenceAck?: InboundOptions['notifyPreferenceAck'];
   } = {},
 ): Promise<string> {
   const { msgType, payload } = await encryptText(aliceStores, ALICE, BOB, body);
@@ -113,9 +108,6 @@ async function deliver(
     report: r,
     log,
     consume: true,
-    ...(opts.notifyPreferenceAck === undefined
-      ? {}
-      : { notifyPreferenceAck: opts.notifyPreferenceAck }),
   });
   ws.deliver({
     type: 'msg',
@@ -235,76 +227,27 @@ describe('the inbound policy writes the log', () => {
     expect(log.read().length).toBe(before);
   });
 
-  it('durably applies an owner notification preference before ack and returns an exact quiet ack', async () => {
+  it('a profile card carrying a notification preference is taken like any card: acknowledged, and nothing stored or sent for the preference', async () => {
+    // Builds up to 34 send this to an agent account; this client keeps no
+    // such setting and answers nothing.
     const ws = new FakeWs();
     const { r, lines } = fakeReporter();
-    const q = ulid();
-    let preferenceAtIncomingAck: unknown;
-    const preferenceAcks: { to: string; body: string; notify: false }[] = [];
-    ws.onAck = () => {
-      preferenceAtIncomingAck = readRoutineNotifyPreference('inb-bob');
-    };
-
+    const before = log.read().length;
     const msgId = await deliver(
       JSON.stringify({
         tcm: 'profile',
         n: 'Owner',
         a: '',
         v: 7,
-        notifyPref: { q, routine: 'quiet' },
+        notifyPref: { q: ulid(), routine: 'quiet' },
       }),
       ws,
       r,
-      { notifyPreferenceAck: async (message) => void preferenceAcks.push(message) },
     );
-
     expect(ws.acked(msgId)).toBe(true);
-    expect(preferenceAtIncomingAck).toEqual({ q, routine: 'quiet' });
-    expect(preferenceAcks).toHaveLength(1);
-    expect(preferenceAcks[0]).toMatchObject({ to: ALICE, notify: false });
-    expect(JSON.parse(preferenceAcks[0]!.body)).toEqual({
-      tcm: 'profile',
-      n: '',
-      a: '',
-      v: 0,
-      notifyPrefAck: { q, routine: 'quiet' },
-    });
+    expect(ws.sent.every((f) => f.type === 'ack')).toBe(true);
+    expect(existsSync(join(home, 'state', 'inb-bob', 'ai-notify-preference.json'))).toBe(false);
     expect(lines.some((line) => line.text === 'profile card: "Owner"')).toBe(true);
-  });
-
-  it('re-acks the exact persisted pair after an ack-send failure without logging it', async () => {
-    const q = ulid();
-    const before = log.read().length;
-    const failedWs = new FakeWs();
-    const failed = fakeReporter();
-    const profile = JSON.stringify({
-      tcm: 'profile',
-      n: '',
-      a: '',
-      v: 0,
-      notifyPref: { q, routine: 'quiet' },
-    });
-
-    await deliver(profile, failedWs, failed.r, {
-      notifyPreferenceAck: async () => {
-        throw new Error('receipt lost');
-      },
-    });
-    expect(readRoutineNotifyPreference('inb-bob')).toEqual({ q, routine: 'quiet' });
-    expect(failed.notes).toContain(
-      '!! notification preference applied; acknowledgement could not be sent — retry from phone',
-    );
-
-    const retryWs = new FakeWs();
-    const retry = fakeReporter();
-    const preferenceAcks: { to: string; body: string; notify: false }[] = [];
-
-    await deliver(profile, retryWs, retry.r, {
-      notifyPreferenceAck: async (message) => void preferenceAcks.push(message),
-    });
-
-    expect(preferenceAcks).toHaveLength(1);
-    expect(JSON.parse(preferenceAcks[0]!.body).notifyPrefAck).toEqual({ q, routine: 'quiet' });
     expect(log.read().length).toBe(before);
   });
 

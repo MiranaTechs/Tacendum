@@ -18,6 +18,7 @@ import {
 import { MessageLog } from './msglog.js';
 import type { Reporter } from './output.js';
 import { resolveRecipient } from './profile.js';
+import { refuseKnownAgentRecipient } from './retired-agents.js';
 import { sanitizeForTerminal } from './render.js';
 import { AuthSession } from './session.js';
 import { FileStores } from './stores.js';
@@ -27,28 +28,24 @@ import { WsClient } from './wsclient.js';
  * THE send path — resolve, bootstrap-if-absent, encrypt, transport, receipt —
  * extracted to the one function every sender calls.
  *
- * WHY ONE FUNCTION. This sequence used to exist verbatim in four places
- * (`cmdSend` here, `deliverNotification` in hooks.ts, `sendNotification` in
- * run.ts, and setup.ts's `sendPairingMessages`), and the repo's most-repeated
- * defect class is a rule implemented at N call sites that then diverge. It
- * happened to this exact rule: the encrypt-before-connect order was found
- * account-bricking and fixed in hooks.ts — and remained, identically wrong,
- * in two of the other copies; the setup copy ran the session BOOTSTRAP before
- * the dial, so every refused socket burned one of the owner's one-time
- * prekeys. So the ORDER now has one owner, and a caller can only get it by
- * calling this. `sendEncrypted` is the one-message entry; `sendEncryptedAll`
- * below is the SAME sequence for several messages on ONE socket (setup's
- * card-then-hello), and the single-message call is literally a one-element
- * call of it — there is exactly one implementation of the order in this
- * package, and gate.send-owner.test.ts holds the caller set closed.
+ * WHY ONE FUNCTION. A rule implemented at several call sites drifts apart,
+ * and for this rule the drift is account-bricking: a copy that encrypts
+ * before the dial advances the ratchet on every refused socket, and one that
+ * bootstraps the session before the dial burns one of the peer's one-time
+ * prekeys each time. So the ORDER has one owner, and a caller can only get it
+ * by calling this. `sendEncrypted` is the one-message entry;
+ * `sendEncryptedAll` below is the SAME sequence for several messages on ONE
+ * socket, and the single-message call is literally a one-element call of it
+ * — there is exactly one implementation of the order in this package, and
+ * gate.send-owner.test.ts holds the caller set closed.
  *
  * THE ORDER IS THE INVARIANT: THE SOCKET CONNECTS BEFORE ANYTHING TOUCHES THE
  * RATCHET. Encrypting first looked harmless and was the account-bricking
  * shape: every `encryptText` durably advances the sender chain whether or not
  * a frame ever leaves the machine, libsignal (0.98.0) caps the receiver's
  * forward jump at 25,000 messages, and `hasSession` prevents automatic
- * rebootstrap — so a refused WebSocket, retried enough times (a hook fires
- * every agent turn, a cron line every night, for months), put the chain
+ * rebootstrap — so a refused WebSocket, retried enough times (a cron line every
+ * night, for months), put the chain
  * permanently past what the phone will accept. Connect-first makes a failed
  * transport cost ZERO ratchet advances: every advance has a live socket to
  * leave on. A retry after a lost receipt re-encrypts under the SAME msgId
@@ -112,8 +109,7 @@ export type FetchedPrekeyBundle = Awaited<ReturnType<typeof apiGetPrekeyBundle>>
  *    its output is budgeted to fit this cap so it always passes the guard.
  *  - every shared entry point (`sendEncryptedAll`, `sendEncrypted`,
  *    `sendEncryptedFanout`) REFUSES via `assertBodyWithinCap`: a programmatic
- *    caller (attend replies, room fan-out, the notify queue, any future
- *    carrier) handing this module an over-cap body has a bug, and the honest
+ *    caller (room fan-out, any future carrier) handing this module an over-cap body has a bug, and the honest
  *    answer is a refusal it can see — silent truncation would hide the bug,
  *    a silent send would strand the ratchet.
  */
@@ -146,9 +142,9 @@ export interface SendEvents {
   /**
    * The socket, constructed but NOT yet dialled — the one moment a caller may
    * attach its inbound policy (`attachInbound` must see every frame, so it
-   * must be wired before the handshake settles; wsclient.ts). `notify`
-   * deliberately attaches nothing: a hook must exit inside its deadline, and
-   * an unconsumed frame is simply redelivered to the next `listen`/`sync`.
+   * must be wired before the handshake settles; wsclient.ts). A plain `send`
+   * attaches nothing: an unconsumed frame is simply redelivered to the next
+   * `listen`/`sync`.
    */
   onSocket?: (ws: WsClient) => void;
   /** About to dial. */
@@ -183,8 +179,8 @@ export interface OutboundMessage {
    * on every attempt so the server row and receiver dedupe collapse them;
    * omitted, a fresh `randomMsgId` is minted (see `mintWireMsgId`). */
   msgId?: string;
-  /** The frame's notify bit. `false` marks a CARRIER — setup's profile card
-   * renames a chat rather than saying anything, and the bit's contract is
+  /** The frame's notify bit. `false` marks a CARRIER — a frame that changes
+   * state rather than saying anything, and the bit's contract is
    * that carriers must not banner the peer's phone. Omitted, the field is
    * absent from the frame and the server notifies normally. */
   notify?: boolean;
@@ -193,11 +189,10 @@ export interface OutboundMessage {
 /**
  * The send sequence for `messages` (in order, at least one) to `to`, all on
  * ONE 'send'-role socket, connect-first (see the module header for why that
- * clause is load-bearing). Exists as the multi-message form because setup's
- * pairing flow sends a profile card and then a hello: two `sendEncrypted`
- * calls would be two dials — two single-use tickets minted, two handshakes —
- * for what is one delivery, and setup keeping its own loop instead was the
- * last divergent copy of this sequence.
+ * clause is load-bearing). Exists as the multi-message form because two
+ * `sendEncrypted` calls would be two dials — two single-use tickets minted,
+ * two handshakes — for what is one delivery, and a caller keeping its own
+ * loop instead would be a divergent copy of this sequence.
  *
  * Each message is encrypted under its own ratchet-lock acquisition, AFTER
  * the previous one's receipt arrived: an advance never outruns the socket's
@@ -240,7 +235,7 @@ export async function sendEncryptedAll(args: {
   // and the session bootstrap below counts: `establishSession` consumes one
   // of the peer's one-time prekeys and writes a session `hasSession` will
   // then answer for, so a pre-connect bootstrap burns prekeys against a
-  // peer the socket never reached (setup's own copy did exactly that).
+  // peer the socket never reached.
   await ws.connect(auth, 'send');
   try {
     const bundle = (await hasSession(stores, to))
@@ -521,8 +516,8 @@ export function composeBody(
     //
     // THE TTY GUARD ABOVE IS LOAD-BEARING, and this branch must never be
     // reached from anything but the `send` command as typed in a shell. Any
-    // future embedding that OWNS stdin — the MCP server speaks JSON-RPC over
-    // exactly this fd — must pass the body explicitly, because an omitted
+    // future embedding that OWNS stdin (a program speaking a protocol over
+    // exactly this fd) must pass the body explicitly, because an omitted
     // body here consumes ALL of fd 0 and would swallow the transport whole
     // (the security review named this one).
     body = readStdin();
@@ -661,6 +656,9 @@ export async function cmdSend(
   // the prekey fetch and the socket dial together (see session.ts).
   const auth = new AuthSession(fromName, stores);
   const peerUserId = resolveRecipient(toName);
+  // No message to an agent this machine records: refused before the upload,
+  // the socket and the prekey fetch.
+  refuseKnownAgentRecipient(fromName, peerUserId);
   let body: string;
   if (opts.attach !== undefined) {
     // A FileEnvelope has no caption field, so text alongside --attach would

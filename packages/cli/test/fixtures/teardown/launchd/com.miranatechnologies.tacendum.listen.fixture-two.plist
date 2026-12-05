@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key><string>com.miranatechnologies.tacendum.listen.fixture-two</string>
+    <key>ProgramArguments</key>
+    <array>
+      <string>@@HOME@@/node/bin/node</string>
+      <string>@@ENTRY@@</string>
+      <string>listen</string>
+      <string>fixture-two</string>
+      <string>--plain</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ThrottleInterval</key><integer>60</integer>
+    <key>StandardOutPath</key><string>/dev/null</string>
+    <key>StandardErrorPath</key><string>@@HOME@@/.tacendum/state/fixture-two/service.err.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+      <key>PATH</key><string>@@HOME@@/node/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+      <key>TACENDUM_HOME</key><string>@@HOME@@/.tacendum</string>
+    </dict>
+  </dict>
+</plist>

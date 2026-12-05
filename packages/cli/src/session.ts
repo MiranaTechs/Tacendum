@@ -1,22 +1,46 @@
 import { join } from 'node:path';
+import type { AuthResponse } from '@tacendum/shared';
 import { apiAuth, apiAuthChallenge, type TokenProvider } from './api.js';
 import { bytesToB64 } from './bytes.js';
 import { CliError, EXIT } from './exit.js';
 import { withFileLockAsync } from './lock.js';
 import { signAuthChallenge } from './messaging.js';
-import { loadProfile, readProfile, saveProfile, type Profile } from './profile.js';
+import {
+  loadProfile,
+  readProfile,
+  RetiredIntegrationError,
+  saveProfile,
+  UnusableTokenError,
+  type Profile,
+} from './profile.js';
 import type { FileStores } from './stores.js';
+
+/** How a session may treat the profile it is built on. */
+export interface AuthSessionOptions {
+  /**
+   * The session `teardown` builds to retire an integration account. It may
+   * hold an integration profile, and a stored token it cannot present does
+   * not stop it, because `signInNow` signs a fresh challenge and never
+   * presents the stored token.
+   */
+  allowIntegration?: boolean;
+}
 
 /**
  * The renewable credential — the item that decides whether this
  * product works at all.
  *
  * Sessions last 30 days (`SESSION_TTL_SECONDS`, packages/shared/src/dto.ts).
- * Without renewal, every integration installed today stops working on day 31,
- * and it stops working SILENTLY: the CLI is invoked by a Makefile, a cron
- * line, or a Claude Code hook, all of which discard stderr. A build pipeline
- * that has been failing to notify for a week is strictly worse than one that
- * never notified at all, because the operator believes they are covered.
+ * Without renewal, every account set up today stops working on day 31,
+ * and it stops working SILENTLY: the CLI is invoked by a Makefile or a cron
+ * line, both of which discard stderr. A build pipeline that has been failing
+ * to notify for a week is strictly worse than one that never notified at
+ * all, because the operator believes they are covered.
+ *
+ * AN INTEGRATION ACCOUNT IS REFUSED (profile.ts, `RetiredIntegrationError`):
+ * by the constructor for a profile that says so, and by `mint()` for an
+ * account the server reports as one. Only `teardown`'s session, built with
+ * `allowIntegration`, may hold one, to retire it.
  *
  * Keypair accounts make the fix nearly free. Everything needed to mint a new
  * token is already on this disk — the identity private key in `identity.json`
@@ -44,24 +68,29 @@ import type { FileStores } from './stores.js';
  *       - CROSS-PROCESS: `mint()` serializes through `auth.lock` and re-reads
  *         `profile.json` UNDER the lock, adopting a token another process
  *         already wrote instead of minting its own. The file is the shared
- *         point of truth; the in-memory field is only a cache of it. The
- *         re-read used to run without the lock and be the whole mitigation,
- *         and it lost whenever the mints genuinely OVERLAPPED: N parallel
- *         `tacendum send` processes — a `make -j` fan-out on the day the
- *         fleet's sessions expire — all read the expired profile before any
- *         wrote, minted N tokens of which the server kept one, and N-1
- *         commands failed with what read as dead credentials. Worse, the mint
- *         whose profile write landed LAST could leave an already-revoked
- *         token as the shared on-disk value, so the NEXT invocation started
- *         dead too. The profile write therefore stays inside the lock: no
- *         auth can begin until the previous winner's token is on disk.
+ *         point of truth; the in-memory field is only a cache of it. A
+ *         re-read without the lock loses whenever the mints genuinely
+ *         OVERLAP: N parallel `tacendum send` processes — a `make -j` fan-out
+ *         on the day the fleet's sessions expire — all read the expired
+ *         profile before any writes and mint N tokens, of which the server
+ *         keeps only the last; each command whose token a later mint revoked
+ *         before it was used fails with what reads as dead credentials.
+ *         Worse, the mint whose profile write lands LAST can leave an
+ *         already-revoked token as the shared on-disk value, so the NEXT
+ *         invocation starts dead too. The profile write therefore stays
+ *         inside the lock: no auth can begin until the previous winner's
+ *         token is on disk.
  *  2. **`userId` must be asserted unchanged.** `getOrCreateUserByIdentityKey`
  *     will happily CREATE an account for a known key whose user row is gone —
  *     which is exactly what `DELETE /v1/account` leaves behind. Silently
  *     adopting the new id would corrupt every `ProtocolAddress` in
  *     `sessions/` and `identities/` (they are keyed by userId), turning a
  *     recoverable "your account was deleted" into an unexplainable client
- *     whose every session is addressed to a stranger.
+ *     whose every session is addressed to a stranger. So renewal NAMES the
+ *     account it expects (`expectedUserId`): the server reads exactly that
+ *     row and never creates one, and an account that is gone answers 409
+ *     `account_gone`, which is terminal here. The comparison after the mint
+ *     stays as a belt.
  *  3. **409 `account_conflict` is terminal** — an account mid-deletion. It is
  *     classified AUTH by `api.ts` and never retried.
  *  4. **Retry exactly once** (enforced in `api.request` and `WsClient`). A
@@ -73,12 +102,31 @@ export class AuthSession implements TokenProvider {
   /** How many tokens this process actually minted. Observable so a test can
    * prove renewal HAPPENED rather than that the send merely succeeded. */
   private minted = 0;
+  /** See `signedIdentityKey`. */
+  private signedKey: string | null = null;
 
   constructor(
     readonly name: string,
     private readonly stores: FileStores,
+    private readonly opts: AuthSessionOptions = {},
   ) {
-    this.profile = loadProfile(name);
+    this.profile = this.loadOwnProfile();
+  }
+
+  /**
+   * The profile, read the way this session was built to read it. Under
+   * `allowIntegration` a stored token that cannot be presented costs the
+   * token and nothing else: the account's facts come back with the token
+   * emptied (`UnusableTokenError`), which is what a fresh sign-in needs.
+   */
+  private loadOwnProfile(): Profile {
+    if (this.opts.allowIntegration !== true) return loadProfile(this.name);
+    try {
+      return loadProfile(this.name, { allowIntegration: true });
+    } catch (err) {
+      if (err instanceof UnusableTokenError) return err.profile;
+      throw err;
+    }
   }
 
   /** The account this credential belongs to. Never changes for a live session. */
@@ -139,7 +187,7 @@ export class AuthSession implements TokenProvider {
    * corruption the network path's assertion exists to refuse.
    */
   private adoptFromDisk(): string | null {
-    const onDisk = loadProfile(this.name);
+    const onDisk = this.loadOwnProfile();
     if (onDisk.userId !== this.profile.userId) {
       throw new CliError(
         EXIT.AUTH,
@@ -147,7 +195,7 @@ export class AuthSession implements TokenProvider {
           `userId (${this.profile.userId} -> ${onDisk.userId}) — this client ` +
           `name was re-registered as a new account while this process ran. Its ` +
           `sessions and pinned peer keys address the old one, so nothing was ` +
-          `adopted. Re-run the command; if this repeats, re-pair the client.`,
+          `adopted. Re-run the command; if this repeats, register a fresh client name.`,
         'account_gone',
       );
     }
@@ -160,7 +208,7 @@ export class AuthSession implements TokenProvider {
 
   private async mint(): Promise<string> {
     // Constraint 1, the cheap half: a sibling that renewed MINUTES ago (the
-    // `listen` daemon next to a hook-driven `send`). One file read, no lock.
+    // `listen` daemon next to a cron-driven `send`). One file read, no lock.
     const already = this.adoptFromDisk();
     if (already !== null) return already;
 
@@ -172,80 +220,169 @@ export class AuthSession implements TokenProvider {
     return withFileLockAsync(this.authLockPath(), async () => {
       const adopted = this.adoptFromDisk();
       if (adopted !== null) return adopted;
+      const minted = await this.signInLocked(this.identityKeyB64());
+      // The server says this is an integration account. `signInLocked` has
+      // already written that class into the profile beside the new token, so
+      // the next command refuses before any request; this one stops here.
+      if (minted.accountClass === 'integration' && this.opts.allowIntegration !== true) {
+        throw new RetiredIntegrationError();
+      }
+      return minted.authToken;
+    });
+  }
 
-      // The STORE's key, not `profile.identityKey`: the profile copy is
-      // recorded "for display and for diagnosis, NOT as a credential"
-      // (profile.ts), and if the two ever disagree only the store's key can
-      // produce a signature that verifies.
-      const identityKey = bytesToB64(this.stores.identity.getPublicIdentityKey().serialize());
-      const { challenge } = await apiAuthChallenge(identityKey);
-      const signature = await signAuthChallenge(this.stores, challenge);
-      const { userId, authToken } = await apiAuth(identityKey, challenge, signature);
-
-      // Constraint 2. Loud and terminal, never adopted.
-      if (userId !== this.profile.userId) {
+  /**
+   * Sign a fresh challenge now, whatever token is on disk, and report what the
+   * server says about the account: its user id and, for an integration
+   * account, its class.
+   *
+   * For `teardown`, which deletes an account only when the SERVER says it is
+   * an integration. The adoption shortcut `mint()` takes would answer from
+   * the file, and the file is exactly what may not decide that. The server
+   * reports the class from the account's own row on every sign-in, and a class
+   * is fixed when the account is created, so it cannot change between this
+   * answer and the deletion that follows it.
+   *
+   * The same locked body as `mint()`: the sign-in names the account it expects
+   * (`expectedUserId`), an account that is gone answers `account_gone`, the
+   * new token is merged into the profile on disk, and every other session of
+   * the account is revoked by the server.
+   *
+   * The public identity key that signed is kept (`signedIdentityKey`), so a
+   * record of what the server confirmed can name the exact key it confirmed.
+   *
+   * `account_gone` comes in two kinds, and they must stay apart: the
+   * server's answer (HTTP 409, `status` set) says this server does not accept
+   * this key for this account; this module's own check (no `status`) says
+   * the server answered for a different account. Neither says the account
+   * was deleted.
+   */
+  async signInNow(): Promise<{ userId: string; accountClass?: 'integration' }> {
+    return withFileLockAsync(this.authLockPath(), async () => {
+      let identityKey: string;
+      try {
+        identityKey = this.identityKeyB64();
+      } catch (err) {
+        // keychain.ts and the store classify their own refusals; anything
+        // else here is a key that is not on this machine any more.
+        if (err instanceof CliError) throw err;
         throw new CliError(
           EXIT.AUTH,
-          `account gone: re-authenticating "${this.name}" returned a NEW userId ` +
-            `(${this.profile.userId} -> ${userId}). The account this client was ` +
-            `registered as no longer exists, so its sessions and pinned peer keys ` +
-            `address nobody. Nothing was overwritten. Register a fresh client name ` +
-            `and re-pair, or restore this one's account.`,
-          'account_gone',
+          "this machine's identity key for the account could not be read, so it cannot sign " +
+            'in; nothing was sent',
+          undefined,
+          'identity_unreadable',
         );
       }
-
-      // MERGE ONE FIELD INTO WHAT IS ON DISK NOW — never re-save the snapshot
-      // (an earlier review). `this.profile` was read in the constructor
-      // and refreshed only by `adoptFromDisk`, and `saveProfile` writes the
-      // WHOLE record: `saveProfile({ ...this.profile, authToken })` therefore
-      // reverted every field an external write added while this holder was
-      // alive. `ownerUserId` is the one that costs something — `pair` writes it
-      // WITHOUT touching the token (`main.ts`: `saveProfile({
-      // ...loadProfile(name), ownerUserId: owner })`), so `adoptFromDisk` sees
-      // no change, does not refresh, and the binding is silently dropped on the
-      // next renewal. The server's binding is write-once and untouched, so
-      // every server-side check goes on saying the pairing is fine while this
-      // machine has forgotten it and the MCP surface stops offering a send tool.
-      //
-      // No holder spans that window today (all thirteen `new AuthSession(`
-      // sites are per-command; `cmdListen` has no reconnect and exits from
-      // `onClose`; `attend` builds a fresh session per reply), so this is
-      // hardening, not a live bug — but "unreachable" there is a property of
-      // thirteen call sites, not of this class, and `cmdPair` and `setup.ts`
-      // already write profiles exactly this way. (The count is the evidence
-      // that the sweep was exhaustive, so it has to be right: an earlier revision
-      // recounted the earlier "twelve" and found thirteen — main.ts x3,
-      // call-session.ts, crew.ts, room-commands.ts, setup.ts x2,
-      // review-peer.ts, attend.ts, send.ts, hooks.ts, run.ts.)
-      //
-      // THE READ IS CORRECT HERE because it is inside the auth lock, taken
-      // after the round trips and immediately before the write, so no mint can
-      // interleave between them. `readProfile` rather than `loadProfile`: a
-      // stored token an older build wrote makes `loadProfile` THROW, and
-      // throwing away a token we have just minted — over the very field we are
-      // about to replace — would strand the account (profile.ts,
-      // `UnusableTokenError`). Its `profile` carries the account's facts with
-      // the credential emptied, which is precisely the record to merge into.
-      const onDisk = readProfile(this.name);
-      // Constraint 2 once more, for the file as it stands NOW. `register` runs
-      // under `register.lock`, not this one, so a re-registration CAN land
-      // between the adoption check above and here — and merging our token into
-      // a stranger's record would be the corruption constraint 2 exists to
-      // refuse, done quietly. Anything but a readable profile for the SAME
-      // account keeps the old behaviour: write our own record, which is what
-      // this line did unconditionally before.
-      const base =
-        onDisk.kind === 'ok' && onDisk.profile.userId === this.profile.userId
-          ? onDisk.profile
-          : this.profile;
-      this.profile = { ...base, authToken };
-      // Inside the lock on purpose: a save that landed after the NEXT mint
-      // would put a token that mint had already revoked back on disk as the
-      // shared value, and every later invocation would start dead.
-      saveProfile(this.profile);
-      this.minted += 1;
-      return authToken;
+      const signed = await this.signInLocked(identityKey);
+      this.signedKey = identityKey;
+      return signed.accountClass === 'integration'
+        ? { userId: signed.userId, accountClass: 'integration' }
+        : { userId: signed.userId };
     });
+  }
+
+  /** The public identity key (base64) that signed the last `signInNow` that
+   * succeeded; null before one has. */
+  get signedIdentityKey(): string | null {
+    return this.signedKey;
+  }
+
+  /**
+   * The STORE's key, not `profile.identityKey`: the profile copy is recorded
+   * "for display and for diagnosis, NOT as a credential" (profile.ts), and if
+   * the two ever disagree only the store's key can produce a signature that
+   * verifies.
+   */
+  private identityKeyB64(): string {
+    return bytesToB64(this.stores.identity.getPublicIdentityKey().serialize());
+  }
+
+  /** One sign-in, under `auth.lock`: challenge, signature, auth, and the new
+   * token merged into the profile on disk. */
+  private async signInLocked(identityKey: string): Promise<AuthResponse> {
+    const { challenge } = await apiAuthChallenge(identityKey);
+    const signature = await signAuthChallenge(this.stores, challenge);
+    let minted: AuthResponse;
+    try {
+      // Constraint 2, enforced by the server: the renewal names the account
+      // it expects, so the server reads that exact row and never mints one.
+      minted = await apiAuth(identityKey, challenge, signature, {
+        expectedUserId: this.profile.userId,
+      });
+    } catch (err) {
+      if (err instanceof CliError && err.code === 'account_gone') {
+        throw new CliError(
+          EXIT.AUTH,
+          `account gone: the server no longer accepts this machine's key for the account ` +
+            `"${this.name}" (${this.profile.userId}). It was deleted, revoked from the owner's ` +
+            `phone, or its key changed. Nothing was created and nothing was overwritten. Check ` +
+            `the device list on your phone; register a fresh client name to continue.`,
+          'account_gone',
+          'account_gone',
+          err.status,
+        );
+      }
+      throw err;
+    }
+    const { userId, authToken } = minted;
+
+    // Constraint 2, the client's belt. Loud and terminal, never adopted.
+    if (userId !== this.profile.userId) {
+      throw new CliError(
+        EXIT.AUTH,
+        `account gone: re-authenticating "${this.name}" returned a NEW userId ` +
+          `(${this.profile.userId} -> ${userId}). The account this client was ` +
+          `registered as no longer exists, so its sessions and pinned peer keys ` +
+          `address nobody. Nothing was overwritten. Register a fresh client name ` +
+          `or restore this one's account.`,
+        'account_gone',
+      );
+    }
+
+    // MERGE ONE FIELD INTO WHAT IS ON DISK NOW — never re-save the snapshot.
+    // `this.profile` was read in the constructor and refreshed only by
+    // `adoptFromDisk`, and `saveProfile` writes the WHOLE record, so
+    // `saveProfile({ ...this.profile, authToken })` would revert every field
+    // another process wrote while this holder was alive without touching the
+    // token — a change `adoptFromDisk` does not see, because it looks only at
+    // the token. Every session is built per command today, so the window is
+    // narrow, but it is a property of the callers, not of this class.
+    //
+    // THE READ IS CORRECT HERE because it is inside the auth lock, taken
+    // after the round trips and immediately before the write, so no mint can
+    // interleave between them. `readProfile` rather than `loadProfile`: a
+    // stored token an older build wrote makes `loadProfile` THROW, and
+    // throwing away a token we have just minted — over the very field we are
+    // about to replace — would strand the account (profile.ts,
+    // `UnusableTokenError`). Its `profile` carries the account's facts with
+    // the credential emptied, which is precisely the record to merge into.
+    const onDisk = readProfile(this.name);
+    // Constraint 2 once more, for the file as it stands NOW. `register` runs
+    // under `register.lock`, not this one, so a re-registration CAN land
+    // between the adoption check above and here — and merging our token into
+    // a stranger's record would be the corruption constraint 2 exists to
+    // refuse, done quietly. Anything but a readable profile for the SAME
+    // account: write this session's own record.
+    const base =
+      onDisk.kind === 'ok' && onDisk.profile.userId === this.profile.userId
+        ? onDisk.profile
+        : this.profile;
+    // The server reads the class from the account's row on every sign-in. An
+    // ordinary session that learns it holds an integration account records
+    // that, so every later command refuses it before the network.
+    const learnedIntegration =
+      minted.accountClass === 'integration' && this.opts.allowIntegration !== true;
+    this.profile = {
+      ...base,
+      authToken,
+      ...(learnedIntegration ? { accountClass: 'integration' as const } : {}),
+    };
+    // Inside the lock on purpose: a save that landed after the NEXT mint
+    // would put a token that mint had already revoked back on disk as the
+    // shared value, and every later invocation would start dead.
+    saveProfile(this.profile);
+    this.minted += 1;
+    return minted;
   }
 }

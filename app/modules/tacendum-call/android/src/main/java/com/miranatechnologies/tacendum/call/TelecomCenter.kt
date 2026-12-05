@@ -1,7 +1,9 @@
 package com.miranatechnologies.tacendum.call
 
+import android.Manifest
 import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
 import android.telecom.ConnectionRequest
@@ -158,7 +160,7 @@ internal object TelecomCenter {
   private var pendingPush: Pair<String, String>? = null // (cid, from)
 
   /** The person answered the placeholder before the offer decrypted. */
-  private var pendingAnswered = false
+  private var pendingAnswered: TacendumConnection? = null
 
   /** The report's verdict has not returned yet; rebinds arriving now PARK. */
   private var pendingPushConfirmed = false
@@ -311,7 +313,10 @@ internal object TelecomCenter {
               connectionsByCid[cid] === connection &&
                   lease != null &&
                   AccountCallOwnership.isCurrent(lease)
-          if (current) activate(connection)
+          if (current) {
+            CallConnectionPresence.enter(connection)
+            activate(connection)
+          }
           current
         }
     if (accepted) return true
@@ -380,50 +385,51 @@ internal object TelecomCenter {
 
   // MARK: - answering and ending
 
-  fun onAnswered(connection: TacendumConnection) {
-    // ONE lock hold from cid resolution through the parking decision. The
-    // counterexample for a resolve-release-recheck: the rebind re-keys this
-    // connection in the gap, so the answer resolves the SYNTHETIC cid, then
-    // finds `pendingPush` already cleared and emits the synthetic cid — JS
-    // rehydrates no offer under it and ends the call the person just answered.
-    // Held across both, the answer sees strictly-before (parked, replayed by
-    // the rebind) or strictly-after (the real cid), never the seam.
-    var authorized = false
-    val parked =
-        synchronized(lock) {
-          val cid = connection.cid
-          val lease = leaseByCid[cid]
-          authorized =
-              connectionsByCid[cid] === connection &&
-                  lease != null &&
-                  AccountCallOwnership.isCurrent(lease)
-          if (!authorized) {
-            false
-          } else if (pendingPush?.first == cid) {
-            // Answered before the offer decrypted. Park it; the rebind
-            // replays it with the real cid. The watchdog stays ARMED on
-            // purpose: a parked answer whose offer never arrives is exactly a
-            // ring nothing can resolve, and the rebind cancels it the moment
-            // it proves JS alive.
-            pendingAnswered = true
-            true
-          } else {
-            false
-          }
-        }
-    if (!authorized) {
+  fun onAnswered(connection: TacendumConnection, bringHostForward: Boolean = true) {
+    var unowned = false
+    val parked = synchronized(lock) {
+      val cid = connection.cid
+      val lease = leaseByCid[cid]
+      if (lease == null || connectionsByCid[cid] !== connection || !AccountCallOwnership.isCurrent(lease)) {
+        unowned = true
+        return@synchronized false
+      }
+      if (!isRingingLocked(connection, lease) || connection.systemAnswerClaimed) return
+      connection.systemAnswerClaimed = true
+      (pendingPush?.first == cid).also { if (it) pendingAnswered = connection }
+    }
+    if (unowned) {
+      // No account owns this connection, so nothing could ever answer or end
+      // it: end it now rather than leave it ringing.
+      CallNotifications.clearRing(appContext, connection)
       connection.finish(DisconnectCause.CANCELED)
       return
     }
-    // Active either way: on Android the app makes the call active, and a
-    // placeholder the person has already accepted is a call with audio.
-    connection.setActive()
-    CallNotifications.clearRing(appContext)
-    if (parked) return
-    cancelWatchdog(ifGuarding = connection)
-    val cid = connection.cid
-    emit { it.callKitAnswered(cid) }
+    if (bringHostForward) CallNotifications.openAnswerActivity(appContext)
+    if (!parked) emitSystemAnswer(connection)
+    // A host that never resumes cannot answer. Expire only this press and
+    // connection, including if a placeholder was rebound while waiting.
+    main.postDelayed({
+      finishFromTelecom(connection, "hangup", DisconnectCause.MISSED, onlyPendingAnswer = true)
+    }, PLACEHOLDER_TIMEOUT_MS)
   }
+
+  private fun emitSystemAnswer(connection: TacendumConnection) {
+    emit { target ->
+      synchronized(lock) {
+        val cid = connection.cid
+        val lease = leaseByCid[cid] ?: return@synchronized
+        if (connection.systemAnswerClaimed && isRingingLocked(connection, lease)) {
+          target.callKitAnswered(cid)
+        }
+      }
+    }
+  }
+
+  private fun isRingingLocked(connection: TacendumConnection, lease: AccountCallLease): Boolean =
+      connectionsByCid[connection.cid] === connection &&
+          AccountCallOwnership.isCurrent(lease) &&
+          connection.state == android.telecom.Connection.STATE_RINGING
 
   fun onRejected(connection: TacendumConnection) {
     finishFromTelecom(connection, "decline", DisconnectCause.REJECTED)
@@ -433,32 +439,38 @@ internal object TelecomCenter {
     finishFromTelecom(connection, "hangup", DisconnectCause.LOCAL)
   }
 
-  private fun finishFromTelecom(connection: TacendumConnection, reason: String, cause: Int) {
-    // Correlated, like the answer above. An uncorrelated cancel would leave
-    // "disarm whatever watchdog happens to be armed" as this action's only
-    // surviving effect, which after a hang-up followed by a fresh wake is a
-    // DIFFERENT placeholder's failsafe — the one cover that survives JS never
-    // running at all.
-    cancelWatchdog(ifGuarding = connection)
-    val cid = connection.cid
-    val authorized = synchronized(lock) {
-      val lease = leaseByCid[cid]
-      val current =
-          connectionsByCid[cid] === connection &&
-              lease != null &&
-              AccountCallOwnership.isCurrent(lease)
-      if (pendingPush?.first == cid) {
-        pendingPush = null
-        pendingAnswered = false
-        pendingPushConfirmed = false
+  private fun finishFromTelecom(
+      connection: TacendumConnection,
+      reason: String,
+      cause: Int,
+      onlyPendingAnswer: Boolean = false,
+  ) {
+    // Telecom's own end (reject, disconnect) always ends the connection; only
+    // the report upward needs a current owner. The expiry of an unclaimed
+    // system answer ends nothing that has since been answered or replaced.
+    var owned = false
+    val cid = synchronized(lock) {
+      val key = connection.cid
+      val lease = leaseByCid[key]
+      val tracked = connectionsByCid[key] === connection
+      owned = tracked && lease != null && AccountCallOwnership.isCurrent(lease)
+      if (onlyPendingAnswer && (!owned || !connection.systemAnswerClaimed ||
+              connection.state != android.telecom.Connection.STATE_RINGING)) return
+      if (tracked) {
+        if (watchdogConnection === connection) cancelWatchdogLocked()
+        if (pendingPush?.first == key) {
+          pendingPush = null
+          pendingAnswered = null
+          pendingPushConfirmed = false
+        }
+        connectionsByCid.remove(key)
+        leaseByCid.remove(key)
       }
-      connectionsByCid.remove(cid)
-      leaseByCid.remove(cid)
-      current
+      key
     }
-    CallNotifications.clearRing(appContext)
+    CallNotifications.clearRing(appContext, connection)
     connection.finish(cause)
-    if (authorized) emit { it.callKitEnded(cid, reason) }
+    if (owned) emit { it.callKitEnded(cid, reason) }
   }
 
   fun onMuted(connection: TacendumConnection, muted: Boolean) {
@@ -488,9 +500,7 @@ internal object TelecomCenter {
     // report-then-end path exists to prevent.
     val live = synchronized(lock) {
       val lease = leaseByCid[connection.cid]
-      connectionsByCid[connection.cid] === connection &&
-          lease != null &&
-          AccountCallOwnership.isCurrent(lease)
+      lease != null && isRingingLocked(connection, lease)
     }
     if (!live) return
     CallNotifications.showRing(context, connection)
@@ -500,11 +510,9 @@ internal object TelecomCenter {
     // the connection vanished mid-post.
     val stillLive = synchronized(lock) {
       val lease = leaseByCid[connection.cid]
-      connectionsByCid[connection.cid] === connection &&
-          lease != null &&
-          AccountCallOwnership.isCurrent(lease)
+      lease != null && isRingingLocked(connection, lease)
     }
-    if (!stillLive) CallNotifications.clearRing(context)
+    if (!stillLive) CallNotifications.clearRing(context, connection)
   }
 
   // MARK: - reporting
@@ -571,8 +579,8 @@ internal object TelecomCenter {
           existing.cid = cid
           pendingPush = null
           pendingPushConfirmed = false
-          replayAnswer = pendingAnswered
-          pendingAnswered = false
+          replayAnswer = pendingAnswered === existing
+          pendingAnswered = null
           rebindTarget = existing
         }
       }
@@ -601,12 +609,12 @@ internal object TelecomCenter {
       // ever resolve the ring. The rebind is proof JS is alive — leaving the
       // timer armed meant an IN-APP answer (which performs no Telecom action)
       // hit the 75-second mark mid-call and killed it.
-      cancelWatchdog()
+      cancelWatchdog(ifGuarding = target)
       applyDisplay(target, peerId, displayName)
       configureAudio(hasVideo)
       // The answer that arrived while the offer was still decrypting, replayed
       // with the cid the rest of the system actually knows.
-      if (replayAnswer) emit { it.callKitAnswered(cid) }
+      if (replayAnswer) emitSystemAnswer(target)
       completion(null)
       return
     }
@@ -677,10 +685,24 @@ internal object TelecomCenter {
     // system is about to hand us, and a self-managed Connection nobody can end
     // blocks the next one from ringing. Marked FIRST, then refused, so the
     // arrival can only find the mark already in place.
+    //
+    // ONLY A REPORT STILL WAITING TIMES OUT, decided under the same lock hold
+    // that refuses it. Once Telecom has answered, the accepted call keeps its
+    // lease: removing it here left a ringing call whose system answer, end or
+    // answer expiry could no longer find an owner.
     main.postDelayed(
         {
-          synchronized(lock) { markEndedBeforeVerdictLocked(cid) }
-          deliverVerdict(cid, REFUSAL_VERDICT)
+          val timedOut =
+              synchronized(lock) {
+                if (pendingVerdicts[cid] !== completion) {
+                  null
+                } else {
+                  markEndedBeforeVerdictLocked(cid)
+                  leaseByCid.remove(cid)
+                  pendingVerdicts.remove(cid)
+                }
+              }
+          timedOut?.invoke(REFUSAL_VERDICT)
         },
         VERDICT_TIMEOUT_MS,
     )
@@ -734,7 +756,7 @@ internal object TelecomCenter {
           // `pendingPush`.
           if (!ringing && !blocked) {
             pendingPush = cid to from
-            pendingAnswered = false
+            pendingAnswered = null
             pendingPushConfirmed = false
           }
           ringing
@@ -780,7 +802,7 @@ internal object TelecomCenter {
             synchronized(lock) {
               if (pendingPush?.first == cid) {
                 pendingPush = null
-                pendingAnswered = false
+                pendingAnswered = null
                 pendingPushConfirmed = false
               }
               connectionsByCid.remove(cid)
@@ -859,8 +881,8 @@ internal object TelecomCenter {
         existing.cid = parked!!.cid
         pendingPush = null
         pendingPushConfirmed = false
-        replayAnswer = pendingAnswered
-        pendingAnswered = false
+        replayAnswer = pendingAnswered === existing
+        pendingAnswered = null
         target = existing
       }
     }
@@ -878,10 +900,11 @@ internal object TelecomCenter {
       value.completion(REFUSAL_VERDICT)
       return
     }
-    cancelWatchdog()
-    applyDisplay(target!!, value.peerId, value.displayName)
+    val connection = target ?: return
+    cancelWatchdog(ifGuarding = connection)
+    applyDisplay(connection, value.peerId, value.displayName)
     configureAudio(value.hasVideo)
-    if (replayAnswer) emit { it.callKitAnswered(value.cid) }
+    if (replayAnswer) emitSystemAnswer(connection)
     value.completion(null)
   }
 
@@ -897,14 +920,14 @@ internal object TelecomCenter {
     val resolved = displayName.ifEmpty { mirroredName(peerId) ?: "" }
     if (resolved.isEmpty()) return
     connection.setCallerDisplayName(resolved, TelecomManager.PRESENTATION_ALLOWED)
-    CallNotifications.updateRingName(appContext, connection, resolved)
+    showIncomingCallUi(connection)
   }
 
   fun updateDisplay(cid: String, displayName: String) {
     if (displayName.isEmpty()) return
     val connection = synchronized(lock) { connectionsByCid[cid] } ?: return
     connection.setCallerDisplayName(displayName, TelecomManager.PRESENTATION_ALLOWED)
-    CallNotifications.updateRingName(appContext, connection, displayName)
+    showIncomingCallUi(connection)
   }
 
   fun reportOutgoingCall(
@@ -963,18 +986,21 @@ internal object TelecomCenter {
    * (a session's sid, for its one Telecom connection). The iOS twin requests
    * the `CXAnswerCallAction` CallKit never saw; here the Telecom equivalent
    * is making the ringing connection ACTIVE, which is this platform's
-   * activation moment (§7.4, re-derived in `CallAudioGate`). No event goes up
+   * activation moment (re-derived in `CallAudioGate`). No event goes up
    * — JS is the one answering — and a connection that is not ringing (already
    * answered from the notification, or outgoing) is left exactly as it is. */
-  fun answerFromApp(cid: String) {
-    val connection = synchronized(lock) {
-      val lease = leaseByCid[cid]
-      if (lease != null && AccountCallOwnership.isCurrent(lease)) connectionsByCid[cid] else null
-    } ?: return
-    if (connection.state != android.telecom.Connection.STATE_RINGING) return
-    cancelWatchdog(ifGuarding = connection)
-    connection.setActive()
-    CallNotifications.clearRing(appContext)
+  fun answerFromApp(cid: String, lease: AccountCallLease, expected: TacendumConnection?) {
+    if (expected == null) return
+    synchronized(lock) {
+      if (expected.cid != cid || !isRingingLocked(expected, lease) ||
+          appContext?.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+              PackageManager.PERMISSION_GRANTED) return
+      if (watchdogConnection === expected) cancelWatchdogLocked()
+      expected.systemAnswerClaimed = false
+      if (pendingAnswered === expected) pendingAnswered = null
+      expected.setActive()
+    }
+    CallNotifications.clearRing(appContext, expected)
   }
 
   fun endCall(cid: String, reason: String) {
@@ -999,11 +1025,11 @@ internal object TelecomCenter {
     synchronized(lock) {
       if (pendingPush?.first == cid) {
         pendingPush = null
-        pendingAnswered = false
+        pendingAnswered = null
         pendingPushConfirmed = false
       }
     }
-    CallNotifications.clearRing(appContext)
+    CallNotifications.clearRing(appContext, connection)
     connection.finish(disconnectCauseFor(reason))
   }
 
@@ -1012,7 +1038,7 @@ internal object TelecomCenter {
       leaseByCid.remove(cid)
       connectionsByCid.remove(cid)
     } ?: return
-    CallNotifications.clearRing(appContext)
+    CallNotifications.clearRing(appContext, connection)
     connection.finish(DisconnectCause.MISSED)
   }
 
@@ -1046,7 +1072,7 @@ internal object TelecomCenter {
       if (!(cid.isEmpty() || pending.first == cid)) return
       cancelWatchdogLocked()
       pendingPush = null
-      pendingAnswered = false
+      pendingAnswered = null
       pendingPushConfirmed = false
       // A rebind parked on this pending call must not be re-driven later — the
       // call is being dismissed; a re-drive would FRESH-report it and ring a
@@ -1062,7 +1088,7 @@ internal object TelecomCenter {
     }
     parked?.completion?.invoke(null)
     val connection = doomed ?: return
-    CallNotifications.clearRing(appContext)
+    CallNotifications.clearRing(appContext, connection)
     connection.finish(
         if (reason == "cancelled") DisconnectCause.REMOTE else DisconnectCause.MISSED
     )
@@ -1092,15 +1118,16 @@ internal object TelecomCenter {
         if (connectionsByCid[cid] === connection) {
           if (pendingPush?.first == cid) {
             pendingPush = null
-            pendingAnswered = false
+            pendingAnswered = null
             pendingPushConfirmed = false
           }
           connectionsByCid.remove(cid)
+          leaseByCid.remove(cid)
           doomed = connection
         }
       }
       if (doomed != null) {
-        CallNotifications.clearRing(appContext)
+        CallNotifications.clearRing(appContext, doomed!!)
         doomed!!.finish(DisconnectCause.MISSED)
       }
     }
@@ -1116,10 +1143,6 @@ internal object TelecomCenter {
     watchdog?.let { main.removeCallbacks(it) }
     watchdog = null
     watchdogConnection = null
-  }
-
-  private fun cancelWatchdog() {
-    synchronized(lock) { cancelWatchdogLocked() }
   }
 
   /**
@@ -1166,40 +1189,40 @@ internal object TelecomCenter {
   fun activeConnection(): TacendumConnection? =
       synchronized(lock) { connectionsByCid.values.firstOrNull() }
 
-  /** The live Connection for a cid, or null. The notification actions' lookup. */
   fun connectionFor(cid: String): TacendumConnection? =
       synchronized(lock) { connectionsByCid[cid] }
+
+  fun connectionForAction(token: String): TacendumConnection? =
+      synchronized(lock) { connectionsByCid.values.firstOrNull { it.actionToken == token } }
 
   fun hasLiveConnection(): Boolean = synchronized(lock) { connectionsByCid.isNotEmpty() }
 
   // MARK: - shared-state mirrors
 
   /**
-   * The saved display name for a peer, read from the shared-state mirror.
+   * The saved display name for a peer, read from the shared-state mirror
+   * (`peer-names`, a JSON object, ulid → name), for a ring that has no name
+   * from JavaScript: a push that rang before JavaScript ran, or a report or
+   * rebind that came with an empty name.
    *
-   * The app writes `peer-names` (a JSON object, ulid → name) alongside the
-   * blocked-peers mirror. Reading it here is what lets the FIRST paint of the
-   * ring carry the caller's real name even when the process was dead a moment
-   * ago — the app-side correction still runs later, but it needs seconds the
-   * person is already spending looking at "Incoming call".
-   *
-   * Null in duress (the app deletes the mirror) and for unknown callers. Every
-   * null shows the placeholder — never the raw ULID, which means nothing to
-   * anyone.
+   * Only while a missed-call notice could name this caller: the permission is
+   * captured before the read (a live version-2 preview lease, the level
+   * `sender` or `full`, the published self id) and must still be the same
+   * lease, level and self id after it, so a mirror write in flight across a
+   * lock is never shown. Without it, and for an unknown caller, this is null
+   * and the ring says "Incoming call" — never the raw ULID.
    */
-  // Internal, not private: the missed-call notice (`MissedCallNotification`)
-  // reads the same mirror when the JS side knows no name — the locked
-  // phone's case, the one a missed call most often lands on.
-  fun mirroredName(peerId: String): String? {
+  private fun mirroredName(peerId: String): String? {
     if (peerId.isEmpty()) return null
     val context = appContext ?: return null
-    return try {
-      val file = File(File(context.filesDir, SHARED_DIR), "peer-names")
-      if (!file.isFile) return null
-      val name = JSONObject(file.readText()).optString(peerId, "")
-      name.ifEmpty { null }
-    } catch (unreadable: Exception) {
-      null
+    return RingName.fromMirror(MissedCallNotification.namePermission(context)) {
+      try {
+        val file = File(File(context.filesDir, SHARED_DIR), "peer-names")
+        if (!file.isFile) null
+        else JSONObject(file.readText()).optString(peerId, "").ifEmpty { null }
+      } catch (unreadable: Exception) {
+        null
+      }
     }
   }
 
@@ -1236,7 +1259,7 @@ internal object TelecomCenter {
       pendingVerdicts.clear()
       endedBeforeVerdict.clear()
       pendingPush = null
-      pendingAnswered = false
+      pendingAnswered = null
       pendingPushConfirmed = false
       parked = parkedRebind
       parkedRebind = null
@@ -1244,8 +1267,10 @@ internal object TelecomCenter {
     }
     synchronized(sinkLock) { preSink.clear() }
     synchronized(routeLock) { desiredSpeaker = false }
-    CallNotifications.clearRing(appContext)
-    for (connection in connections) connection.finish(DisconnectCause.CANCELED)
+    for (connection in connections) {
+      CallNotifications.clearRing(appContext, connection)
+      connection.finish(DisconnectCause.CANCELED)
+    }
     for (completion in verdicts) completion(REFUSAL_VERDICT)
     parked?.completion?.invoke(REFUSAL_VERDICT)
   }
@@ -1255,20 +1280,24 @@ internal object TelecomCenter {
    * we thought we had is gone.
    */
   fun reset() {
-    val cids: List<String>
+    val connections: List<TacendumConnection>
     synchronized(lock) {
-      cids = connectionsByCid.keys.toList()
+      connections = connectionsByCid.values.distinct()
       connectionsByCid.clear()
       leaseByCid.clear()
       pendingVerdicts.clear()
       pendingPush = null
-      pendingAnswered = false
+      pendingAnswered = null
       pendingPushConfirmed = false
       parkedRebind = null
       endedBeforeVerdict.clear()
       cancelWatchdogLocked()
     }
     synchronized(routeLock) { desiredSpeaker = false }
-    for (cid in cids) emit { it.callKitEnded(cid, "failed") }
+    for (connection in connections) {
+      CallConnectionPresence.exit(connection)
+      CallNotifications.clearRing(appContext, connection)
+      emit { it.callKitEnded(connection.cid, "failed") }
+    }
   }
 }

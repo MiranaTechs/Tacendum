@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -11,7 +11,9 @@ const { FileStores } = await import('../src/stores.js');
 const { generateAndStoreKeys } = await import('../src/messaging.js');
 const { apiAuthChallenge, apiUploadKeys } = await import('../src/api.js');
 const { AuthSession } = await import('../src/session.js');
-const { loadProfile, profilePath, saveProfile } = await import('../src/profile.js');
+const { loadProfile, profilePath, readProfile, RetiredIntegrationError, saveProfile } = await import(
+  '../src/profile.js'
+);
 const { CliError, EXIT } = await import('../src/exit.js');
 
 const NAME = 'ci-bot';
@@ -30,8 +32,14 @@ interface FakeServer {
   live: string;
   /** userId that POST /v1/auth will return. */
   issuesUserId: string;
+  /** The class POST /v1/auth reports, as the server reads it from the row. */
+  accountClass: 'integration' | null;
   /** When set, POST /v1/auth fails with this status (409 = account_conflict). */
   authStatus: number | null;
+  /** The error code that failure carries. */
+  authCode: string;
+  /** Every POST /v1/auth body, parsed, in arrival order. */
+  authBodies: Record<string, unknown>[];
   /** When true, the authed route 401s no matter which token is presented. */
   alwaysRefuse: boolean;
   /**
@@ -67,18 +75,26 @@ function install(): void {
     }
     if (path === '/v1/auth') {
       server.calls.auth += 1;
+      server.authBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
       if (server.authStatus !== null) {
         return new Response(
-          JSON.stringify({ error: { code: 'account_conflict', detail: 'mid-deletion' } }),
+          JSON.stringify({ error: { code: server.authCode, detail: 'refused' } }),
           { status: server.authStatus, headers: { 'content-type': 'application/json' } },
         );
       }
       server.minted += 1;
       server.live = `fresh-${server.minted}`;
-      return new Response(JSON.stringify({ userId: server.issuesUserId, authToken: server.live }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
+      return new Response(
+        JSON.stringify({
+          userId: server.issuesUserId,
+          authToken: server.live,
+          ...(server.accountClass !== null ? { accountClass: server.accountClass } : {}),
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      );
     }
     if (path === '/v1/keys') {
       server.calls.keys += 1;
@@ -101,7 +117,10 @@ function reset(storedToken = 'expired-30-days-ago'): void {
   server = {
     live: 'live-0',
     issuesUserId: USER_ID,
+    accountClass: null,
     authStatus: null,
+    authCode: 'account_conflict',
+    authBodies: [],
     alwaysRefuse: false,
     slowKeysCall: null,
     calls: { challenge: 0, auth: 0, keys: 0 },
@@ -145,50 +164,67 @@ describe('C3 transparent re-auth on 401', () => {
   });
 
   /**
-   * an earlier review: THE MINT RE-SAVED A SNAPSHOT.
-   *
-   * `AuthSession` reads `profile.json` once, in its constructor, and `mint()`
-   * used to persist `{ ...this.profile, authToken }` — that construction-time
-   * snapshot with one field swapped — through `saveProfile`, which is a WHOLE
-   * RECORD overwrite. Any field an external write added in between was gone:
-   * the profile came back as this holder remembered it, plus the new token.
-   *
-   * `ownerUserId` is the field that costs something. It is what tells the MCP
-   * surface this integration is paired at all, `pair` writes it with exactly
-   * the merge this test now demands (`main.ts`: `saveProfile({
-   * ...loadProfile(name), ownerUserId: owner })`), and the server's binding is
-   * write-once — so the machine forgets a pairing every check on the server
-   * still says is fine, which is the worst shape of failure to diagnose. The
-   * token is preserved by that external write, so `adoptFromDisk` sees no
-   * change and does not refresh the snapshot either.
-   *
-   * NO HOLDER SPANS THAT WINDOW TODAY — all twelve `new AuthSession(` sites
-   * are per-command, `cmdListen` has no reconnect and exits from `onClose`,
-   * and `attend` builds a fresh session per reply — which is why this is
-   * hardening rather than a bug report. It is the same hardening `cmdPair` and
-   * `setup.ts` already carry, and the reason to apply it here is that
-   * "unreachable" is a property of today's twelve call sites, not of this
-   * class.
+   * THE MINT MERGES ONE FIELD INTO WHAT IS ON DISK, never re-saves the
+   * snapshot this holder read at construction: `saveProfile` writes the whole
+   * record, so a re-saved snapshot would revert every field another process
+   * wrote meanwhile without touching the token — a write `adoptFromDisk`
+   * cannot see, because it looks at the token alone.
    */
-  it('a token-preserving external write survives the mint — only authToken is merged', async () => {
-    const OWNER = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
-    // The holder takes its snapshot HERE, before the external write.
-    const auth = new AuthSession(NAME, stores);
+  it('an integration profile is refused by the default constructor; teardown\'s session renews it and keeps the class, through adoptFromDisk too', async () => {
+    const record = JSON.parse(readFileSync(profilePath(NAME), 'utf8')) as Record<string, unknown>;
+    writeFileSync(profilePath(NAME), JSON.stringify({ ...record, accountClass: 'integration' }), {
+      mode: 0o600,
+    });
+    expect(() => new AuthSession(NAME, stores)).toThrow(RetiredIntegrationError);
 
-    // …and `tacendum pair` lands while it is alive: it merges `ownerUserId`
-    // into whatever is on disk and leaves the token exactly as it found it,
-    // so nothing about this write is visible to `adoptFromDisk`.
-    saveProfile({ ...loadProfile(NAME), accountClass: 'integration', ownerUserId: OWNER });
+    // The holder takes its snapshot HERE. Another process then writes a
+    // token-preserving change: a key an earlier version wrote beside the
+    // class, which this client reads nothing from and must not erase.
+    const auth = new AuthSession(NAME, stores, { allowIntegration: true });
+    writeFileSync(
+      profilePath(NAME),
+      JSON.stringify({ ...record, accountClass: 'integration', ownerUserId: USER_ID }),
+      { mode: 0o600 },
+    );
 
     await apiUploadKeys(auth, upload);
 
-    const after = loadProfile(NAME);
-    // The premise: a mint really happened, so the save under test really ran.
-    expect(server.calls.auth, 'no mint occurred — the assertion below is vacuous').toBe(1);
+    const after = JSON.parse(readFileSync(profilePath(NAME), 'utf8')) as Record<string, unknown>;
+    expect(server.calls.auth, 'no mint occurred — the assertions below are vacuous').toBe(1);
     expect(after.authToken).toBe('fresh-1');
-    // The finding, in the two fields the external write added.
-    expect(after.ownerUserId, 'the mint erased the pairing this machine records').toBe(OWNER);
-    expect(after.accountClass, 'the mint erased the account class').toBe('integration');
+    expect(after.accountClass, 'the renewal erased the account class').toBe('integration');
+    expect(after.ownerUserId, 'the renewal erased a key it does not read').toBe(USER_ID);
+
+    // adoptFromDisk: another process renewed while this one held the old
+    // token. Its 401 adopts the token on disk with no sign-in of its own,
+    // and the integration session does not refuse its own profile on the way.
+    const second = new AuthSession(NAME, stores, { allowIntegration: true });
+    server.live = 'live-elsewhere';
+    const current = readProfile(NAME);
+    if (current.kind !== 'ok') throw new Error('the profile should read');
+    saveProfile({ ...current.profile, authToken: 'live-elsewhere' });
+    const signInsBefore = server.calls.auth;
+    await apiUploadKeys(second, upload);
+    expect(server.calls.auth).toBe(signInsBefore);
+    expect(second.token()).toBe('live-elsewhere');
+  });
+
+  it('an ordinary session that the server answers as an integration records the class and stops', async () => {
+    server.accountClass = 'integration';
+    const auth = new AuthSession(NAME, stores);
+
+    const err = await apiUploadKeys(auth, upload).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(RetiredIntegrationError);
+    expect(server.calls.auth).toBe(1);
+    const after = readProfile(NAME);
+    expect(after.kind === 'ok' && after.profile.accountClass).toBe('integration');
+    expect(after.kind === 'ok' && after.profile.authToken).toBe('fresh-1');
+    // The next command refuses before any request.
+    expect(() => new AuthSession(NAME, stores)).toThrow(RetiredIntegrationError);
   });
 
   it('does the renewal ONCE for concurrent callers (single-flight)', async () => {
@@ -268,6 +304,35 @@ describe('C3 transparent re-auth on 401', () => {
     );
     expect((err as CliError).exitCode).toBe(EXIT.AUTH);
     expect(server.calls.auth).toBe(1);
+  });
+
+  it('renewal names the account it expects: the auth body carries the stored userId', async () => {
+    await apiUploadKeys(new AuthSession(NAME, stores), upload);
+
+    expect(server.calls.auth).toBe(1);
+    expect(server.authBodies[0]?.expectedUserId).toBe(USER_ID);
+    // The class is set at birth only; a renewal never sends one.
+    expect(server.authBodies[0]).not.toHaveProperty('accountClass');
+  });
+
+  it('a 409 account_gone on renewal is terminal: AUTH, one auth call, profile untouched', async () => {
+    server.authStatus = 409;
+    server.authCode = 'account_gone';
+    const before = readFileSync(profilePath(NAME));
+
+    const err = await apiUploadKeys(new AuthSession(NAME, stores), upload).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(CliError);
+    expect((err as CliError).exitCode).toBe(EXIT.AUTH);
+    expect((err as CliError).code).toBe('account_gone');
+    expect((err as CliError).slug).toBe('account_gone');
+    expect((err as Error).message).toContain('account gone');
+    expect((err as Error).message).toContain(USER_ID);
+    expect(server.calls.auth).toBe(1);
+    expect(readFileSync(profilePath(NAME)).equals(before)).toBe(true);
   });
 
   it('adopts a token another process already wrote, with zero round trips', async () => {
@@ -410,5 +475,62 @@ describe('the request budget: one stalled round trip must not wedge the process'
     await call;
 
     expect(settled).toMatchObject({ challenge: 'bm9uY2U=' });
+  });
+});
+
+/**
+ * The session `teardown` builds: it may hold an integration profile and one
+ * whose stored token cannot be presented, and `signInNow` signs a fresh
+ * challenge whatever is on disk, so the class it reports is the server's.
+ */
+describe('a session that signs in fresh for teardown', () => {
+  it('constructs for an integration profile whose stored token cannot be presented', () => {
+    const record = JSON.parse(readFileSync(profilePath(NAME), 'utf8')) as Record<string, unknown>;
+    writeFileSync(
+      profilePath(NAME),
+      JSON.stringify({ ...record, accountClass: 'integration', authToken: 'stored\nunusable' }),
+      { mode: 0o600 },
+    );
+
+    // Refused as an integration before its token is even looked at.
+    expect(() => new AuthSession(NAME, stores)).toThrow(RetiredIntegrationError);
+    const auth = new AuthSession(NAME, stores, { allowIntegration: true });
+    expect(auth.userId).toBe(USER_ID);
+    expect(auth.token()).toBe('');
+  });
+
+  it('signInNow signs a fresh challenge even when another process wrote a token, and reports the server\'s class', async () => {
+    server.accountClass = 'integration';
+    const auth = new AuthSession(NAME, stores, { allowIntegration: true });
+    // `mint()` would adopt this token with no round trip; signInNow must not.
+    saveProfile({ ...loadProfile(NAME), authToken: 'written-by-the-other-process' });
+
+    const signed = await auth.signInNow();
+
+    expect(signed).toEqual({ userId: USER_ID, accountClass: 'integration' });
+    expect(server.calls.challenge).toBe(1);
+    expect(server.calls.auth).toBe(1);
+    expect(server.authBodies[0]?.expectedUserId).toBe(USER_ID);
+    expect(auth.token()).toBe(server.live);
+    expect(loadProfile(NAME).authToken).toBe(server.live);
+  });
+
+  it('signInNow reports no class for an account the server holds as ordinary', async () => {
+    expect(await new AuthSession(NAME, stores).signInNow()).toEqual({ userId: USER_ID });
+  });
+
+  it('signInNow on an account the server no longer has is account_gone, and writes nothing', async () => {
+    server.authStatus = 409;
+    server.authCode = 'account_gone';
+    const before = readFileSync(profilePath(NAME));
+
+    const err = await new AuthSession(NAME, stores, { allowIntegration: true }).signInNow().then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect((err as InstanceType<typeof CliError>).code).toBe('account_gone');
+    expect((err as InstanceType<typeof CliError>).exitCode).toBe(EXIT.AUTH);
+    expect(readFileSync(profilePath(NAME)).equals(before)).toBe(true);
   });
 });

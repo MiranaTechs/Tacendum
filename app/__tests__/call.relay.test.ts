@@ -197,18 +197,11 @@ const callEvents = (
 ).__call;
 
 /**
- * A FIXED TICK BUDGET, WITH THE MEASUREMENT WRITTEN DOWN — it was 40, which
- * was exactly what the cold-launch answer below needed and not one tick more,
- * so the first honest thing the sqlite mock did (modelling `sqlite3_interrupt`,
- * which costs a parked statement two microtask hops) turned a green suite red
- * for a reason that had nothing to do with relaying. Re-measured this round
- * with the door's handle gate in place: the lock-screen case still settles at
- * exactly 42, so the gate itself costs nothing — it hands back the driver's own
- * promise. Anything below 42 fails; the rest is deliberate slack, and shrinking
- * it back buys nothing.
+ * Give restored calls enough microtask turns to finish both caller eligibility
+ * checks, including the recheck before answering.
  */
 async function flush(): Promise<void> {
-  for (let i = 0; i < 60; i++) await Promise.resolve();
+  for (let i = 0; i < 90; i++) await Promise.resolve();
 }
 
 let teardown: (() => void) | undefined;

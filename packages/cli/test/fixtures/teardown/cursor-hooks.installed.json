@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "hooks": {
+    "stop": [
+      {
+        "command": "/usr/local/bin/notifier --event stop"
+      },
+      {
+        "command": "@@NODE@@ @@ENTRY@@ notify --hook cursor --account fixture-one"
+      }
+    ],
+    "afterAgentResponse": [
+      {
+        "command": "@@NODE@@ @@ENTRY@@ notify --hook cursor --account fixture-one"
+      }
+    ]
+  }
+}

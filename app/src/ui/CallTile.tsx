@@ -251,12 +251,12 @@ function makeStyles(t: Theme) {
      * A leg that will not change again reads quieter than a live one — in
      * the INK, never in opacity.
      *
-     * This was `opacity: 0.66`, the exact line `ApprovalCard.tsx:312-318`
-     * removed from itself: it measured the settled status line at ≈2.8:1,
-     * under the 4.5:1 AA floor, named the defect "the CallTile rule" and
-     * left the rule unapplied here. `primitives.tsx:173` states it outright
+     * Opacity is the wrong tool: at `opacity: 0.66` a settled status line
+     * measures about 2.8:1, under the 4.5:1 AA floor, so the quieter leg
+     * would fail the contrast rule every other surface keeps.
+     * `primitives.tsx:173` states it outright
      * — "Disabled is a recessed surface, never opacity" — and dimming the
-     * whole tile also dimmed the person's photo, which is not a state.
+     * whole tile would also dim the person's photo, which is not a state.
      *
      * The tile keeps its hairline edge; the NAME takes muted ink, and the
      * distinction is still never colour alone: the status line below says

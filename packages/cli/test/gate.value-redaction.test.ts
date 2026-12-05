@@ -32,9 +32,8 @@ import { afterAll, afterEach, describe, expect, it } from 'vitest';
  *
  * THE FIX IS STRUCTURAL, NOT A LONGER ESCAPE LIST: redact the VALUES and then
  * serialize, so the document is valid BY CONSTRUCTION and a marker can never
- * land anywhere but inside a string. This file pins that property from three
- * directions — the boundary itself, the real binary, and the MCP transport,
- * which was writing to stdout outside the boundary altogether.
+ * land anywhere but inside a string. This file pins that property from two
+ * directions — the boundary itself and the real binary.
  */
 
 const home = mkdtempSync(join(tmpdir(), 'tacendum-valueredact-'));
@@ -42,9 +41,6 @@ process.env.TACENDUM_HOME = home;
 
 const { Reporter } = await import('../src/output.js');
 const { forgetCredentials, guardCredential } = await import('../src/render.js');
-const { saveProfile } = await import('../src/profile.js');
-const { McpServer } = await import('../src/mcp.js');
-const { MessageLog } = await import('../src/msglog.js');
 
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 
@@ -220,63 +216,4 @@ describe('through the real binary', () => {
     expect(parsed.se).toBe(COLLIDING_MS);
     expect(`${r.stdout}${r.stderr}`).not.toContain(NUMERIC_TOKEN);
   }, 120_000);
-});
-
-/**
- * MCP WRITES TO STDOUT OUTSIDE THE REPORTER ENTIRELY.
- *
- * `runMcpServer` owns its own stream — stdout IS the JSON-RPC transport — so
- * every serialization in mcp.ts stood outside the credential chokepoint that
- * output.ts installed. Under the same `userId === authToken` response the
- * `gate.structured-credential` gate reproduces, `tacendum_whoami` returned the
- * bearer TWICE in one frame: once inside `content[0].text` and once as
- * `structuredContent.userId`.
- */
-describe('the MCP transport is inside the boundary too', () => {
-  afterEach(() => forgetCredentials());
-
-  it('tacendum_whoami emits no run of the bearer, in either half of the frame', async () => {
-    // The hostile-but-well-formed response `AuthResponse` permits: the same
-    // 43-character value as both `userId` and `authToken`.
-    const COLLIDED = 'Zq3Rk8Xv1TbN7wLpD4hJ2msY6ceA0uGfWi5oQxE9rSt';
-    const name = 'mcpcollide';
-    saveProfile({
-      name,
-      identityKey: 'IDKEYMARKERBASE64==',
-      userId: COLLIDED,
-      authToken: COLLIDED,
-      registrationId: 7,
-      deviceId: 1,
-    });
-    new MessageLog(name); // the spool the server validates at construction
-
-    const server = new McpServer(name);
-    const raw = await server.handleLine(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: { name: 'tacendum_whoami', arguments: {} },
-      }),
-    );
-    expect(raw).not.toBeNull();
-    const line = raw as string;
-
-    // NOT VACUOUS: the frame is still a frame, and the tool still answered.
-    const frame = JSON.parse(line) as {
-      result: { content: { type: string; text: string }[]; structuredContent: unknown };
-    };
-    expect(frame.result.structuredContent).toBeTruthy();
-    // The nested document a host reads as text must still parse.
-    const nested = JSON.parse(frame.result.content[0]!.text) as { label: string };
-    expect(nested.label).toBe(name);
-
-    // THE ASSERTION. Eight characters is the chokepoint's own disclosure floor
-    // and below the ten V8 quotes; a leak that arrives cut in half is a leak.
-    for (let i = 0; i + 8 <= COLLIDED.length; i++) {
-      expect(line, `an 8-character run of the bearer (offset ${i}) reached stdout`).not.toContain(
-        COLLIDED.slice(i, i + 8),
-      );
-    }
-  });
 });

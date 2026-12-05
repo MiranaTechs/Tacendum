@@ -319,7 +319,7 @@ function installVaultModel(name = REAL) {
         snapshot = null;
         return { rows: [] };
       }
-      if (/SELECT msgId FROM messages WHERE expiresAt/.test(s)) {
+      if (/SELECT msgId, peerId, direction FROM messages WHERE expiresAt/.test(s)) {
         return { rows: doomed.msgIds.map(msgId => ({ msgId })) };
       }
       if (!s.includes('vault_items')) return { rows: [] };

@@ -59,8 +59,16 @@ jest.mock('../src/api', () => ({
 import * as db from '../src/db';
 import { callMetricDrain, callMetricLifecycle } from '../src/call/metrics';
 import { AUTH_TOKEN_KEY, messaging } from '../src/messaging';
+import { LEGACY_AI_SECRET_NAMES, purgeLegacyAiSecrets } from '../src/legacyAiSecrets';
 import { createOrRestoreAccount, deleteAccount } from '../src/registration';
 import { session } from '../src/session';
+
+/** The writing assistant's stored keys from earlier builds. */
+function seedLegacyWritingKeys(): void {
+  for (const name of LEGACY_AI_SECRET_NAMES) {
+    crypto.__keychain.set(name, 'real-writing-fixture');
+  }
+}
 
 interface FakeDb {
   name: string;
@@ -386,8 +394,7 @@ describe('deleteAccount (the most dangerous seam)', () => {
   });
 
   test('duress delete clears decoy tables only — no network, real identity intact', async () => {
-    crypto.__keychain.set('aiWriting.openai', 'real-writing-fixture');
-    crypto.__keychain.set('aiWriting.anthropic', 'real-writing-fixture');
+    seedLegacyWritingKeys();
     crypto.__keychain.set('authToken', 'token-1');
     crypto.__keychain.set('lock.passcode', '123456');
     crypto.__keychain.set('lock.enabled', '1');
@@ -405,13 +412,25 @@ describe('deleteAccount (the most dangerous seam)', () => {
     expect(crypto.__keychain.get('authToken')).toBe('token-1');
     expect(crypto.__keychain.get('lock.passcode')).toBe('123456');
     expect(crypto.__keychain.get('lock.enabled')).toBe('1');
-    expect(crypto.__keychain.get('aiWriting.openai')).toBe('real-writing-fixture');
-    expect(crypto.__keychain.get('aiWriting.anthropic')).toBe('real-writing-fixture');
+    // A duress session never reaches the real secure storage: not one delete
+    // of the writing assistant's keys is even attempted.
+    const deleted = crypto.deleteSecret.mock.calls.map(([name]) => name);
+    for (const name of LEGACY_AI_SECRET_NAMES) {
+      expect(deleted).not.toContain(name);
+      expect(crypto.__keychain.get(name)).toBe('real-writing-fixture');
+    }
+
+    // The next real launch runs the same purge before its lock verdict, and
+    // that one removes them.
+    session.setMode('real');
+    await expect(purgeLegacyAiSecrets()).resolves.toEqual({ failed: [] });
+    for (const name of LEGACY_AI_SECRET_NAMES) {
+      expect(crypto.__keychain.has(name)).toBe(false);
+    }
   });
 
   test('real delete retires the account server-side, then wipes identity, token, lock state, and the decoy', async () => {
-    crypto.__keychain.set('aiWriting.openai', 'real-writing-fixture');
-    crypto.__keychain.set('aiWriting.anthropic', 'real-writing-fixture');
+    seedLegacyWritingKeys();
     api.apiDeleteAccount.mockResolvedValueOnce(undefined);
     crypto.__keychain.set('authToken', 'token-1');
     crypto.__keychain.set('lock.passcode', '123456');
@@ -425,15 +444,15 @@ describe('deleteAccount (the most dangerous seam)', () => {
     expect(crypto.__keychain.has('authToken')).toBe(false);
     expect(crypto.__keychain.has('lock.passcode')).toBe(false);
     expect(crypto.__keychain.has('lock.enabled')).toBe(false);
-    expect(crypto.__keychain.has('aiWriting.openai')).toBe(false);
-    expect(crypto.__keychain.has('aiWriting.anthropic')).toBe(false);
+    for (const name of LEGACY_AI_SECRET_NAMES) {
+      expect(crypto.__keychain.has(name)).toBe(false);
+    }
     const decoy = sqlite.instances.get('tacendum-decoy.sqlite');
     expect(statementsOf(decoy).some(s => s.includes('DELETE FROM'))).toBe(true);
   });
 
   test('an offline delete throws and wipes NOTHING — the promise must never be false', async () => {
-    crypto.__keychain.set('aiWriting.openai', 'real-writing-fixture');
-    crypto.__keychain.set('aiWriting.anthropic', 'real-writing-fixture');
+    seedLegacyWritingKeys();
     // The default api mock rejects: the server was never reached, so the ID
     // still works, so nothing local may be destroyed.
     crypto.__keychain.set('authToken', 'token-1');
@@ -447,8 +466,9 @@ describe('deleteAccount (the most dangerous seam)', () => {
     expect(crypto.resetProtocolState).not.toHaveBeenCalled();
     expect(crypto.__keychain.get('authToken')).toBe('token-1');
     expect(crypto.__keychain.get('lock.passcode')).toBe('123456');
-    expect(crypto.__keychain.get('aiWriting.openai')).toBe('real-writing-fixture');
-    expect(crypto.__keychain.get('aiWriting.anthropic')).toBe('real-writing-fixture');
+    for (const name of LEGACY_AI_SECRET_NAMES) {
+      expect(crypto.__keychain.get(name)).toBe('real-writing-fixture');
+    }
     const wipes = real.execute.mock.calls
       .slice(before)
       .map(c => String(c[0]))

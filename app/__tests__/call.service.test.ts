@@ -1,3 +1,5 @@
+import { deleteSharedState, readSharedState, writeSharedState } from 'tacendum-crypto';
+import { armedMarker } from '../src/previews';
 import {
   MAX_ICE_CANDIDATES_PER_ENVELOPE,
   type CallEnvelope,
@@ -35,9 +37,12 @@ const ANSWER_SDP = 'v=0\r\na=fingerprint:sha-256 CC:DD\r\na=setup:active\r\nANSW
  * of the wall clock. One owner: no test installs or restores timers itself.
  */
 const EPOCH = 1_800_000_000_000;
-beforeEach(() => {
+beforeEach(async () => {
   jest.useFakeTimers();
   jest.setSystemTime(EPOCH);
+  await writeSharedState('self-user-id', 'local-account');
+  await writeSharedState('preview-level', 'sender');
+  await writeSharedState('previews-armed', armedMarker(Date.now()));
 });
 
 interface Harness {
@@ -284,6 +289,38 @@ describe('teardown', () => {
     expect(h.native.endCall).toHaveBeenCalled();
     expect(h.logs).toHaveLength(1);
   });
+
+  it.each(['none', 'no lease', 'unreadable', 'no self id', 'sender', 'full'])(
+    '%s controls the direct report',
+    async policy => {
+      if (policy === 'none' || policy === 'full') {
+        await writeSharedState('preview-level', policy);
+      } else if (policy === 'no lease') {
+        await deleteSharedState('previews-armed');
+      } else if (policy === 'no self id') {
+        await deleteSharedState('self-user-id');
+      }
+      const read = jest.mocked(readSharedState);
+      const original = read.getMockImplementation()!;
+      if (policy === 'unreadable') {
+        read.mockImplementation(async path => {
+          if (path === 'preview-level') throw new Error('unreadable');
+          return original(path);
+        });
+      }
+      try {
+        const h = harness();
+        await h.service.dispatch({
+          type: 'offerReceived', cid: 'C2', peerId: 'P1', sdp: OFFER_SDP,
+          video: false, exp: h.now() + 60_000, serverTs: h.now(),
+        });
+        const name = policy === 'sender' || policy === 'full' ? 'name:P1' : '';
+        expect(h.native.reportIncomingCall).toHaveBeenCalledWith('C2', 'P1', name, name, false);
+      } finally {
+        read.mockImplementation(original);
+      }
+    },
+  );
 
   it('uses the display name for CallKit, never the raw peer id', async () => {
     const h = harness();

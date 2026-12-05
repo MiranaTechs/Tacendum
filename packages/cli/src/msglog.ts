@@ -20,15 +20,15 @@ import { ATOMIC_TMP_SUFFIX_RE } from './atomic-write.js';
 import { stateDir, tacendumHome } from './config.js';
 import { CliError, EXIT } from './exit.js';
 import { withFileLock } from './lock.js';
+import type { RenderedBody } from './render.js';
 
 /**
  * The durable message log.
  *
  * `listen` used to be the only way to receive: a process holding a socket
  * open, printing to a stdout that scrolls away. Anything sent while it was
- * not running redelivered for 30 days and then vanished. MCP is
- * request/response — `read_messages` needs something on disk to read — and a
- * human's `inbox` needs the same thing, so this file is where consumed
+ * not running redelivered for 30 days and then vanished. A human's `inbox`
+ * needs something on disk to read, so this file is where consumed
  * messages land, appended by the one inbound policy (`attachInbound`) BEFORE
  * the ack that deletes the server's only copy.
  *
@@ -152,15 +152,8 @@ export interface MessageRecord {
   ref?: string;
   /** For a reply: true iff the QUOTED message was authored by the replier. */
   ofs?: boolean;
-  /** For dir:'out' LEDGER rows (the reserved outbound shape, now written):
-   * which host session this send belongs to. `key` is the host's own
-   * session id where one exists (claude/gemini session_id, cursor
-   * conversation_id); `tag` is the short human tag the title carried. */
-  sess?: { host: string; key?: string; tag?: string };
-  /** grp.msg rows ONLY: the room id. On dir:'in' rows it is what
-   * the room trigger predicate routes by; on attend's dir:'out' room-reply
-   * ledger rows (keyed `${selfUserId}.${m}`, the compound row key) it is what
-   * reply-to-continue joins against — the SAME-grp clause. */
+  /** grp.msg rows ONLY: the room id — what the AI-marked authors of a room
+   * are looked up by (`roomAiAuthorIds`). */
   grp?: string;
   /** grp.msg rows ONLY: the structured mention envelope's who[]
    * named this account. Written only when true; rendered text never sets it
@@ -173,38 +166,65 @@ export interface MessageRecord {
    * since the roster-class upgrade the OTHER half is the room
    * fold's `classes` — the owner's authoritative roster write — so an agent
    * never heard AI-marked is no longer invisible where its owner classed
-   * it. The room send path reads the union back to drop an unaddressed
-   * agent's leg. */
+   * it. The room send path reads the union back to drop an agent's leg.
+   *
+   * Rows an earlier version wrote may carry further keys (a host session, a
+   * room message id, a second half of a message's body). They are read
+   * back as written, never relied on, and dropped by redaction. */
   ai?: boolean;
-  /** grp.msg rows ONLY: the room message id (`env.m`), the
-   * SECOND half of the §5.3 compound row key `${peer}.${rm}` every member of
-   * the room derives for this message. `id` above is the wire msgId of THIS
-   * account's own leg, which differs per member by construction (rule 19), so
-   * it is not the room-wide key and cannot stand in for one — without `rm` the
-   * rounds composer cannot build the reply `ref` that joins an answer to the
-   * human turn it answers, and cannot key the once-per-round guard.
-   *
-   * Routing metadata of the `grp`/`men`/`ai` class, never body: a ULID this
-   * client rendered off an authenticated frame. It SURVIVES redaction with
-   * them (see `applyRetention`) — a detail, which is body, would not. */
-  rm?: string;
-  /**
-   * `msg` and `reply` rows: the DETAIL the sender wrote
-   * beside this row's brief. `text` stays the brief on every surface; this is
-   * the rest of the same message, by the same author, in the same frame.
-   *
-   * BODY, NOT METADATA, and that distinction is the whole of R16: `grp`,
-   * `men`, `ai` and `rm` are ULID/flag-class routing this client derived from
-   * an authenticated frame, and they ride through redaction because losing
-   * them silently changes routing. A detail is prose a peer wrote — the exact
-   * class of thing `applyRetention` exists to purge — so it is DROPPED there
-   * with `text`, and the drop is pinned by a test rather than left to a
-   * reviewer noticing an absent line.
-   *
-   * `bytes` on a redacted row keeps meaning "the size of the delivered body",
-   * i.e. `text` alone; see `applyRetention`.
-   */
-  detail?: string;
+}
+
+/**
+ * A server's receipt time as this client keeps it: the frame's own `ts` when
+ * it is a finite number this clock has already reached, and now otherwise.
+ *
+ * `MsgFrame.ts` is an unbounded, server-chosen number. Kept as sent, a date in
+ * the future outlives every retention rule written as `now - ts >= limit` —
+ * a spool row, a quarantined row, a call-log row would all wait for that date
+ * — so whatever this client stores or decides from a frame's time goes
+ * through here first. Written as "keep only what this clock has reached"
+ * rather than "reject what is in the future", because `x > now` is false for
+ * NaN too.
+ */
+export function receiptTs(ts: number | undefined, now = Date.now()): number {
+  return typeof ts === 'number' && Number.isFinite(ts) && ts <= now ? ts : now;
+}
+
+/**
+ * The spool record of one decrypted inbound frame — the ONE construction for
+ * both listeners and for the quarantine a failed spool write falls back to.
+ *
+ * Both listeners build their rows here, so a room row stored through
+ * `listen --calls` carries `grp` and `ai` exactly as one stored through
+ * `listen` does: an agent heard posting AI-marked in a room is recorded as
+ * one either way, and while that row is in the log, new messages this
+ * account sends to that room leave it out.
+ * Room rows (`grp.msg`, and only they) carry the room metadata the header
+ * describes; everything else is the rendered body and its reply route.
+ */
+export function inboundRecord(
+  frame: { msgId: string; from: string; ts?: number | undefined },
+  rendered: RenderedBody,
+  now = Date.now(),
+): MessageRecord {
+  return {
+    id: frame.msgId,
+    dir: 'in',
+    peer: frame.from,
+    ts: receiptTs(frame.ts, now),
+    tcm: rendered.tcm,
+    text: rendered.text,
+    read: false,
+    ...(rendered.ref ? { ref: rendered.ref } : {}),
+    ...(rendered.ofs ? { ofs: rendered.ofs } : {}),
+    ...(rendered.tcm === 'grp.msg'
+      ? {
+          ...(rendered.grp ? { grp: rendered.grp } : {}),
+          ...(rendered.men ? { men: true } : {}),
+          ...(rendered.ai ? { ai: true } : {}),
+        }
+      : {}),
+  };
 }
 
 export interface ReadOptions {
@@ -388,10 +408,10 @@ export class MessageLog {
   /**
    * The open-time validation, runnable at STARTUP by a long-lived embedder.
    *
-   * The MCP server must refuse to serve before its
-   * first frame if the spool has been loosened or replaced — deferring to the
-   * per-call refusal would mean the host is first told the tools exist and
-   * only later, mid-session, that the account's storage is compromised.
+   * A long-lived embedder must refuse to serve before its first frame if the
+   * spool has been loosened or replaced — deferring to the per-call refusal
+   * would mean it is first told the log is usable and only later, mid-session,
+   * that the account's storage is compromised.
    * Validates whatever exists and CREATES NOTHING: a fresh account with no
    * spool yet is healthy, not broken, and a read-only embedder must not mint
    * an empty spool as a side effect (same rule as `ensureDir` being
@@ -492,9 +512,8 @@ export class MessageLog {
     // what is future": `input.ts > now` is FALSE for NaN and so would have let
     // a non-finite value through, and `applyRetention`'s own comparison is
     // false for NaN too — the same row, immortal by a different route.
-    const now = Date.now();
-    const record: MessageRecord =
-      Number.isFinite(input.ts) && input.ts <= now ? input : { ...input, ts: now };
+    const ts = receiptTs(input.ts);
+    const record: MessageRecord = ts === input.ts ? input : { ...input, ts };
     // CONSTRAINT: ONCE THE BODY IS FSYNCED, THIS METHOD RETURNS NORMALLY —
     // whatever fails afterwards. A throw is the only way append() can say
     // "the record is not on disk", and inbound.ts answers that (inbound.ts,
@@ -892,20 +911,14 @@ export class MessageLog {
             tcm: record.tcm,
             text: '',
             read: true,
-            // `bytes` KEEPS ITS MEANING: the size of the DELIVERED body, i.e.
-            // `text` alone. A detail is purged with it and
-            // is deliberately not added in here — this number is documented
-            // as what was shown, `mcp.ts` reports it as `byte_count`, and
-            // silently redefining it to "everything the frame carried" is
-            // worse than under-reporting: a caller comparing it against a
-            // body it received would find a discrepancy with no explanation.
+            // `bytes` is the size of the DELIVERED body, i.e. `text`: the
+            // number a reader compares against what it was shown.
             bytes: Buffer.byteLength(record.text, 'utf8'),
             red: true,
             // The route is metadata, not content: a redacted reply still
             // says WHICH message it answered (an earlier review t1-2).
             ...(record.ref ? { ref: record.ref } : {}),
             ...(record.ofs ? { ofs: record.ofs } : {}),
-            ...(record.sess ? { sess: record.sess } : {}),
             // The ROOM routing/exclusion metadata is the same class: `grp`
             // (the room id), `men` (mentions-self) and `ai` (this author spoke
             // AI-marked here) are ULID/flag-class fields the header already
@@ -920,28 +933,12 @@ export class MessageLog {
             ...(record.grp ? { grp: record.grp } : {}),
             ...(record.men ? { men: record.men } : {}),
             ...(record.ai ? { ai: record.ai } : {}),
-            // `rm` rides through for the same reason and by the same rule
-            //the room message id is a ULID, the
-            // second half of the §5.3 row key — routing, not content.
-            // Dropping it would silently un-key a redacted row, so a round
-            // whose human turn had aged into redaction would compose a bare
-            // answer with no reply ref and no once-per-round guard — a
-            // behaviour change nothing would report.
-            ...(record.rm ? { rm: record.rm } : {}),
-            // AND `detail` IS ABSENT HERE ON PURPOSE. It is
-            // the one new field of the BODY class: prose a peer wrote, the
-            // second half of the same message `text` is the first half of.
-            // Everything listed above is routing this client derived from an
-            // authenticated frame; dropping one of those silently changes
-            // where messages go, which is why they ride through. Carrying a
-            // detail through instead would leave the longest peer-written
-            // text on this disk surviving the purge that exists to remove
-            // exactly it — and `inbox --purge`'s promise ("get the consumed
-            // plaintext off this disk NOW") would be false by the width of a
-            // 3 000-character finding. The rebuild is an ALLOWLIST, so the
-            // absence is enforced by construction; `msglog.rounds.test.ts`
-            // pins it, because an absence no test names is an absence the
-            // next field addition quietly ends.
+            // EVERY OTHER KEY IS DROPPED HERE, and the rebuild is an
+            // ALLOWLIST so that is enforced by construction: a key an earlier
+            // version wrote beside the body (a second half of the message
+            // among them) must not survive the purge that exists to remove
+            // the body — `inbox --purge` promises to get the consumed
+            // plaintext off this disk now.
           };
           kept.push(JSON.stringify(purged));
           redacted += 1;

@@ -1,4 +1,4 @@
-import { shortId } from '../person';
+import { withIncomingRingName } from './incomingRingName';
 import {
   callReducer,
   idleState,
@@ -159,8 +159,12 @@ function errorName(err: unknown): string {
   return err instanceof Error ? err.name : 'unknown';
 }
 
+/** One continuous incoming ring, independent of changes to its ICE and media state. */
+export type IncomingRing = Readonly<{ cid: string; peerId: string; video: boolean }>;
+
 export class CallService {
   private state: CallState = idleState();
+  private ring: IncomingRing | null = null;
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   /**
    * SDP produced by the effect immediately preceding a `sendEnvelope`
@@ -197,6 +201,10 @@ export class CallService {
     return this.state;
   }
 
+  get incomingRing(): IncomingRing | null {
+    return this.ring;
+  }
+
   /** Install relay credentials. Must precede the first call. */
   configure(iceServers: IceServer[], relayOnly: boolean): Promise<void> {
     return this.deps.native.configure(iceServers, relayOnly);
@@ -231,6 +239,12 @@ export class CallService {
     const effects = this.deps.filterEffects ? this.deps.filterEffects(produced) : produced;
     const runningCid = state.call?.cid ?? null;
     this.state = state;
+    if (state.name !== 'incoming_ringing') {
+      this.ring = null;
+    } else if (this.ring?.cid !== state.call.cid || this.ring.peerId !== state.call.peerId) {
+      const { cid, peerId, video } = state.call;
+      this.ring = { cid, peerId, video };
+    }
 
     // Per-call scratch state, reset whenever the CALL changes.
     //
@@ -519,22 +533,9 @@ export class CallService {
         // native side matches on the caller to re-key that ring rather than
         // start a second one.
         //
-        // The name crosses this seam only when the database actually KNOWS
-        // one. displayNameFor's fallback is a shortened ULID, and passing it
-        // here had the native side stamp it over the placeholder — or over
-        // the mirror name the push path had already shown — making the
-        // controller's guarded later correction moot. Empty string means
-        // "you decide": the native side consults its mirror, then keeps an
-        // honest placeholder.
-        const name = await deps.displayNameFor(effect.peerId);
-        const known = name !== shortId(effect.peerId);
         try {
-          await native.reportIncomingCall(
-            effect.cid,
-            effect.peerId,
-            known ? name : '',
-            known ? name : '',
-            effect.hasVideo,
+          await withIncomingRingName(effect.peerId, deps.displayNameFor, name =>
+            native.reportIncomingCall(effect.cid, effect.peerId, name, name, effect.hasVideo),
           );
         } catch (err) {
           // CallKit refused the ring. Swallowing this left the machine
@@ -691,6 +692,7 @@ export class CallService {
    */
   dispose(): void {
     this.disposed = true;
+    this.ring = null;
     for (const handle of this.timers.values()) clearTimeout(handle);
     this.timers.clear();
     if (this.iceFlush) clearTimeout(this.iceFlush);

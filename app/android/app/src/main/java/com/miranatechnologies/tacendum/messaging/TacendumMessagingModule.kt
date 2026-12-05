@@ -84,7 +84,7 @@ class TacendumMessagingModule(reactContext: ReactApplicationContext) :
   @ReactMethod
   fun start(promise: Promise) {
     val context = reactApplicationContext
-    MessagingChannels.ensure(context)
+    MessageNotifier.resumeWakes(context)
     requestPostNotificationsIfNeeded()
     if (!navListenerInstalled) {
       context.addActivityEventListener(navListener)
@@ -138,25 +138,72 @@ class TacendumMessagingModule(reactContext: ReactApplicationContext) :
    * `generic`, the same answer every other degraded route gives.
    */
   @ReactMethod
-  fun notifyMessage(payload: ReadableMap, promise: Promise) {
+  fun notifyMessage(payload: ReadableMap, promise: Promise) =
+      renderMessage(payload, false, promise)
+
+  @ReactMethod
+  fun replaceMessageWake(payload: ReadableMap, promise: Promise) =
+      renderMessage(payload, true, promise)
+
+  private fun renderMessage(payload: ReadableMap, replaceOnly: Boolean, promise: Promise) {
     val from = payload.getString("from") ?: ""
     val msgId = payload.getString("msgId") ?: ""
     val roomId = payload.getString("roomId") ?: ""
     val preview = payload.getString("preview") ?: ""
     val structured = payload.hasKey("structured") && payload.getBoolean("structured")
-    if (from.isEmpty() || msgId.isEmpty()) {
-      promise.resolve(MessageNotifier.VERDICT_GENERIC)
-      return
-    }
+    val conversationId = if (payload.hasKey("conversationId")) payload.getString("conversationId").orEmpty() else ""
+    val messageId = if (payload.hasKey("messageId")) payload.getString("messageId").orEmpty() else ""
     val context = reactApplicationContext
+    val generation = MessageNotifier.generation()
     QUEUE.execute {
       val verdict =
           try {
-            MessageNotifier.show(context, from, msgId, roomId, preview, structured)
+            MessageNotifier.show(
+                context, from, msgId, roomId, preview, structured, conversationId, messageId,
+                replaceOnly = replaceOnly, generation = generation,
+            )
           } catch (failed: Exception) {
-            MessageNotifier.VERDICT_GENERIC
+            if (replaceOnly) "skipped" else MessageNotifier.VERDICT_GENERIC
           }
       promise.resolve(verdict)
+    }
+  }
+
+  @ReactMethod
+  fun removeMessageWake(senderId: String, wireMessageId: String, promise: Promise) =
+      cleanNotices(promise) { MessageNotifier.removeWake(reactApplicationContext, senderId, wireMessageId) }
+
+  @ReactMethod
+  fun removeMessageNotice(conversationId: String, messageId: String, promise: Promise) =
+      cleanNotices(promise) { MessageNotifier.removeMessage(reactApplicationContext, conversationId, messageId) }
+
+  @ReactMethod
+  fun removeConversationNotices(conversationId: String, promise: Promise) =
+      cleanNotices(promise) { MessageNotifier.removeConversation(reactApplicationContext, conversationId) }
+
+  @ReactMethod
+  fun removePrivateNotices(promise: Promise) =
+      cleanNotices(promise) { MessageNotifier.removePrivate(reactApplicationContext) }
+
+  @ReactMethod
+  fun removeAllMessageAndMissedCallNotices(promise: Promise) =
+      cleanNotices(promise) { MessageNotifier.removeAll(reactApplicationContext) }
+
+  /**
+   * Resolves only after the removal ran, and rejects when it could not be
+   * confirmed (the active notices were unreadable, or a cancel was refused), so
+   * the caller asks again instead of believing a private notice is gone.
+   */
+  private fun cleanNotices(promise: Promise, remove: () -> Boolean) {
+    QUEUE.execute {
+      val removed =
+          try {
+            remove()
+          } catch (failed: Exception) {
+            false
+          }
+      if (removed) promise.resolve(null)
+      else promise.reject(CLEANUP_FAILED, "the notices could not be confirmed removed")
     }
   }
 
@@ -314,6 +361,8 @@ class TacendumMessagingModule(reactContext: ReactApplicationContext) :
     const val EVENT_WAKE = "TacendumMessagingWake"
 
     private const val PERMISSION_REQUEST = 4902
+
+    private const val CLEANUP_FAILED = "cleanup_failed"
 
     /**
      * One serial executor, off the native-modules thread: the notifier reads

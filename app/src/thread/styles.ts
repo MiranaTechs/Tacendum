@@ -94,6 +94,8 @@ function makeStyles(t: Theme) {
       marginHorizontal: -space.s4,
     },
     listContent: { paddingHorizontal: layout.gutter, paddingBottom: space.s7 },
+    /** The AI tag's explanation, under the encryption rule. */
+    aiTagInfo: { marginBottom: space.s5 },
     emptyThread: {
       alignItems: 'center',
       marginTop: space.s7,

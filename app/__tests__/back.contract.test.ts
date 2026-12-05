@@ -61,7 +61,7 @@
  * inside a doc comment ABOUT the pattern, which is exactly the shape a
  * half-done sweep leaves behind. The walk reads declarations and calls.
  * (`inputs.contract.test.ts` is the idiom this file
- * follows, and `android.copy.divergences.test.ts` is the idiom before that.)
+ * follows.)
  *
  * Falsifiers, per CONTRIBUTING.md: the scan is split from the file reader,
  * so every planted case below goes through the very same parser and the very
@@ -75,7 +75,7 @@ export {};
 
 // The app's tsconfig types only `jest`, so node's modules are absent from
 // the type environment though present at runtime — the same idiom
-// inputs.contract.test.ts and android.copy.divergences.test.ts use.
+// inputs.contract.test.ts and version.test.ts use.
 const { readFileSync, readdirSync, statSync } = require('fs') as {
   readFileSync: (path: string, encoding: string) => string;
   readdirSync: (path: string) => string[];

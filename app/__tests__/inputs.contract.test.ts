@@ -38,8 +38,8 @@
  * for a screen with three fields — which is exactly how this pattern came to
  * be half-applied. The walk reads elements, matches props to the element that
  * owns them, and names the file and line of anything short. The TypeScript
- * parser is already in the devDependency set (the D22 drift net,
- * `android.copy.divergences.test.ts`, is the idiom this file follows).
+ * parser is already in the devDependency set, and the other repo-wide
+ * source scans in this directory read their files the same way.
  *
  * Falsifiers, per CONTRIBUTING.md: the scan is split from the file reader so
  * planted source goes through the very same predicate, and nine cases below
@@ -53,7 +53,7 @@ export {};
 
 // The app's tsconfig types only `jest`, so node's modules are absent from the
 // type environment though present at runtime — the same idiom
-// android.copy.divergences.test.ts and version.test.ts use to read repo files.
+// version.test.ts and back.contract.test.ts use to read repo files.
 const { readFileSync, readdirSync, statSync } = require('fs') as {
   readFileSync: (path: string, encoding: string) => string;
   readdirSync: (path: string) => string[];

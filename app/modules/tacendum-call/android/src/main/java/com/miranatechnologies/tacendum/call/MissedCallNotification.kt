@@ -1,104 +1,169 @@
 package com.miranatechnologies.tacendum.call
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
+import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 
-/**
- * The "Missed call" notice.
- *
- * A missed call on a locked phone used to leave nothing: the ring notification
- * came down with the Telecom connection (`DisconnectCause.MISSED` is
- * bookkeeping, not a notice), and the app posted nothing of its own — the only
- * way to learn of the call was to open the Calls tab. The JS side calls `post`
- * from the same path that writes the missed row; the row is the fact, this is
- * its notice.
- *
- * ITS OWN CHANNEL, separate from the ring's and the ongoing call's, for the
- * reason `CallNotifications` keeps those two apart: a missed call must neither
- * interrupt like a ring (IMPORTANCE_HIGH, full-screen) nor hide like an
- * in-progress call (IMPORTANCE_LOW, silent, ongoing). Default importance — a
- * sound and a shade entry, nothing that takes over the screen — and a person
- * can switch it off without losing either of the others. Created here rather
- * than in `CallNotifications.ensureChannels`, which is native-owned.
- *
- * TAGGED BY PEER. One notification id, a tag per peer: a second missed call
- * from the same person replaces the first rather than stacking, and clearing
- * by peer is `cancel(tag, id)`. Clearing ALL walks the active notifications
- * for the tag prefix, so nothing else this app posts is touched.
- *
- * The payload carries NOTHING but the title and the name: a posted
- * notification is readable by anything that can read the lock screen, and an
- * id, an offer or a thread in it would be that much readable. Tapping opens
- * the app — the Calls tab is where the row is.
- *
- * `displayName` is what JS knows; empty when it knows nothing (a locked
- * workspace refuses the read), in which case the name mirror the ring itself
- * paints from is consulted, and failing that the body says only that someone
- * called. Never throws: a refused post (POST_NOTIFICATIONS declined) costs the
- * notice, never the row or the call. */
-internal object MissedCallNotification {
+/** Missed calls are separate from both the live ring and the ongoing service. */
+object MissedCallNotification {
 
-  const val CHANNEL = "tacendum-call-missed"
-  const val NOTIFICATION_ID = 4303
+  private const val LEGACY_CHANNEL = "tacendum-call-missed"
+  private const val CHANNEL = "tacendum-call-missed-private"
+  private const val NOTIFICATION_ID = 4303
   private const val TAG_PREFIX = "missed-call:"
+  private const val TITLE = "Missed call"
+  private const val GENERIC_BODY = "Tap to see who called."
+  private const val EXTRA_PEER = "tacendum.call.missed.peer"
+  private const val EXTRA_PRIVATE = "tacendum.call.missed.private"
 
-  fun ensureChannel(context: Context) {
-    val manager = context.getSystemService(NotificationManager::class.java) ?: return
-    val channel =
-        NotificationChannel(CHANNEL, "Missed calls", NotificationManager.IMPORTANCE_DEFAULT)
-    channel.description = "Tells you about calls you did not answer."
-    channel.setShowBadge(true)
-    channel.lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
-    manager.createNotificationChannel(channel)
+  private val lock = Any()
+  @Volatile private var allGeneration = 0L
+  @Volatile private var privateGeneration = 0L
+  @Volatile private var capturePreview: ((Context) -> (() -> Boolean)?)? = null
+
+  /** The application owns the shared policy; a standalone call module shows less. */
+  fun initialize(context: Context, capture: (Context) -> (() -> Boolean)?) {
+    capturePreview = capture
+    synchronized(lock) {
+      runCatching { ensureChannel(context) }
+    }
   }
 
-  fun post(context: Context, peerId: String, displayName: String) {
-    ensureChannel(context)
-    val known = displayName.ifEmpty { TelecomCenter.mirroredName(peerId) ?: "" }
-    // `sym_call_missed` is the framework's own missed-call glyph, the one the
-    // ring's Decline action already uses; see `CallNotifications` on why no
-    // drawable of our own ships from a library.
-    val notification =
+  /**
+   * The permission a named notice needs, captured now: null when no name may
+   * be shown, otherwise a recheck that stays true only while the same lease,
+   * level and self id are in place. Shared with the ring's stored-name read.
+   */
+  internal fun namePermission(context: Context): (() -> Boolean)? =
+      runCatching { capturePreview?.invoke(context) }.getOrNull()
+
+  private fun ensureChannel(context: Context): Boolean {
+    val manager = context.getSystemService(NotificationManager::class.java) ?: return false
+    val old = manager.getNotificationChannel(LEGACY_CHANNEL)
+    if (manager.getNotificationChannel(CHANNEL) == null) {
+      val importance =
+          if (old?.importance == NotificationManager.IMPORTANCE_NONE) NotificationManager.IMPORTANCE_NONE
+          else NotificationManager.IMPORTANCE_DEFAULT
+      val channel = NotificationChannel(CHANNEL, "Missed calls", importance)
+      channel.description = "Tells you about calls you did not answer."
+      channel.setShowBadge(true)
+      channel.lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+      manager.createNotificationChannel(channel)
+    }
+    val replacement = manager.getNotificationChannel(CHANNEL) ?: return false
+    if (old == null) return true
+    if (old.importance == NotificationManager.IMPORTANCE_NONE &&
+        replacement.importance != NotificationManager.IMPORTANCE_NONE) return false
+    val notices = active(manager) ?: return true
+    for (posted in notices) {
+      if (posted.notification.channelId == LEGACY_CHANNEL && isMissed(posted)) {
+        manager.cancel(posted.tag, posted.id)
+      }
+    }
+    if (notices.none { it.notification.channelId == LEGACY_CHANNEL && !isMissed(it) }) {
+      manager.deleteNotificationChannel(LEGACY_CHANNEL)
+    }
+    return true
+  }
+
+  internal fun post(context: Context, peerId: String, displayName: String) {
+    if (peerId.isEmpty()) return
+    val allAtEntry = allGeneration
+    val privateAtEntry = privateGeneration
+    try {
+      val lease = AccountCallOwnership.currentLease(context) ?: return
+      val recheck = if (displayName.isEmpty()) null else capturePreview?.invoke(context)
+      synchronized(lock) {
+        if (allAtEntry != allGeneration || !AccountCallOwnership.isCurrent(lease)) return
+        if (!ensureChannel(context)) return
+        val generic = build(context, peerId, "")
+        val named =
+            if (recheck != null && privateAtEntry == privateGeneration) build(context, peerId, displayName)
+            else null
+        val manager = NotificationManagerCompat.from(context)
+        if (!AccountCallOwnership.isCurrent(lease)) return
+        val tag = TAG_PREFIX + peerId
+        manager.notify(tag, NOTIFICATION_ID, if (named != null && recheck?.invoke() == true) named else generic)
+        // If ownership moved during handoff, only this exact notice can be ours.
+        if (!AccountCallOwnership.isCurrent(lease)) manager.cancel(tag, NOTIFICATION_ID)
+      }
+    } catch (denied: RuntimeException) {
+      // A refused post costs the notice, never the missed-call row.
+    }
+  }
+
+  private fun build(context: Context, peerId: String, displayName: String): Notification {
+    val publicVersion =
         NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(android.R.drawable.sym_call_missed)
-            .setContentTitle("Missed call")
-            .setContentText(known.ifEmpty { "Tap to see who called." })
-            .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setAutoCancel(true)
-            .setContentIntent(launchIntent(context))
+            .setContentTitle(TITLE)
+            .setContentText(GENERIC_BODY)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()
-    try {
-      NotificationManagerCompat.from(context).notify(TAG_PREFIX + peerId, NOTIFICATION_ID, notification)
-    } catch (denied: SecurityException) {
-      // POST_NOTIFICATIONS was refused. The row is written either way; what
-      // is lost is the notice. Not logged with a peer id attached.
-    }
+    return NotificationCompat.Builder(context, CHANNEL)
+        .setSmallIcon(android.R.drawable.sym_call_missed)
+        .setContentTitle(TITLE)
+        .setContentText(displayName.ifEmpty { GENERIC_BODY })
+        .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
+        .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        .setPublicVersion(publicVersion)
+        .setAutoCancel(true)
+        .setContentIntent(launchIntent(context))
+        .setExtras(Bundle().apply {
+          putString(EXTRA_PEER, peerId)
+          putBoolean(EXTRA_PRIVATE, displayName.isNotEmpty())
+        })
+        .build()
   }
 
-  /** `peerId` empty clears every missed-call notice this app has up. */
-  fun clear(context: Context, peerId: String) {
-    val compat = NotificationManagerCompat.from(context)
-    if (peerId.isNotEmpty()) {
-      compat.cancel(TAG_PREFIX + peerId, NOTIFICATION_ID)
-      return
+  /**
+   * An empty peer matches all missed calls, never a ring or a service. False
+   * when the active notices could not be read or a cancel was refused, so the
+   * caller can report the clear as unconfirmed; nothing to clear is true.
+   */
+  fun clear(context: Context, peerId: String, privateOnly: Boolean = false): Boolean = synchronized(lock) {
+    if (privateOnly) privateGeneration += 1
+    else if (peerId.isEmpty()) allGeneration += 1
+    val manager = context.getSystemService(NotificationManager::class.java) ?: return@synchronized false
+    val notices = active(manager) ?: return@synchronized false
+    var cleared = true
+    for (posted in notices) {
+      if (!isMissed(posted)) continue
+      if (peerId.isNotEmpty() && posted.tag != TAG_PREFIX + peerId) continue
+      if (!privateOnly || isPrivate(posted.notification)) {
+        if (runCatching { manager.cancel(posted.tag, posted.id) }.isFailure) cleared = false
+      }
     }
-    val manager = context.getSystemService(NotificationManager::class.java) ?: return
-    val active =
-        try {
-          manager.activeNotifications
-        } catch (unavailable: RuntimeException) {
-          return
-        }
-    for (posted in active) {
-      val tag = posted.tag ?: continue
-      if (posted.id == NOTIFICATION_ID && tag.startsWith(TAG_PREFIX)) compat.cancel(tag, posted.id)
-    }
+    cleared
+  }
+
+  private fun active(manager: NotificationManager): Array<StatusBarNotification>? =
+      try {
+        manager.activeNotifications
+      } catch (unavailable: RuntimeException) {
+        null
+      }
+
+  internal fun isMissed(tag: String?, id: Int, channel: String?): Boolean =
+      id == NOTIFICATION_ID && tag?.startsWith(TAG_PREFIX) == true &&
+          (channel == CHANNEL || channel == LEGACY_CHANNEL)
+
+  private fun isMissed(posted: StatusBarNotification): Boolean =
+      isMissed(posted.tag, posted.id, posted.notification.channelId)
+
+  private fun isPrivate(notification: Notification): Boolean {
+    val extras = notification.extras
+    if (extras.containsKey(EXTRA_PRIVATE)) return extras.getBoolean(EXTRA_PRIVATE)
+    return extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() != TITLE ||
+        extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() != GENERIC_BODY
   }
 
   private fun launchIntent(context: Context): PendingIntent? {

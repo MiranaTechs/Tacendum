@@ -1,0 +1,264 @@
+{
+  "about": [
+    "The reserved-carrier rule: whether a message body is a control signal in the reserved \"x.\" namespace, or wraps one, so that it is never stored, previewed or shared as a message.",
+    "A body is one when it starts with exactly {\"tcm\": (case-sensitive), optionally followed by JSON whitespace (space, tab, line feed, carriage return only), and its kind starts with \"x.\".",
+    "The kind is the \"tcm\" string of the parsed JSON object when the whole body parses (escapes decoded); otherwise the characters after the kind's opening quote up to the closing quote, a backslash or the end of the body. A \"tcm\" that is not a string declares no kind.",
+    "A room message (\"grp.msg\") or device leg (\"dev.msg\") whose parsed \"b\" string is one is one too, and so is one whose parsed \"b\" is itself a room message or device leg that parses: no build nests a wrapper, so a body may sit inside at most maxWrappers wrapper. A wrapper that does not parse is decided by its own kind, and so is an inner wrapper that does not parse.",
+    "\"kind\" is the declared kind the reader returns (null for none); \"reserved\" is the rule's answer."
+  ],
+  "maxWrappers": 1,
+  "vectors": [
+    {
+      "name": "a control, compact",
+      "body": "{\"tcm\":\"x.approval\",\"id\":\"01REQ000000000000000000000\",\"kind\":\"command\",\"text\":\"run the tests\"}",
+      "reserved": true,
+      "kind": "x.approval"
+    },
+    {
+      "name": "a control with a space after the colon",
+      "body": "{\"tcm\": \"x.approval\",\"id\":\"01REQ000000000000000000000\",\"kind\":\"command\",\"text\":\"run the tests\"}",
+      "reserved": true,
+      "kind": "x.approval"
+    },
+    {
+      "name": "a control with a tab, a carriage return and a line feed after the colon",
+      "body": "{\"tcm\":\t\r\n\"x.edit\",\"ref\":\"01MSG000000000000000000000\",\"text\":\"still typing\"}",
+      "reserved": true,
+      "kind": "x.edit"
+    },
+    {
+      "name": "a control with many spaces after the colon",
+      "body": "{\"tcm\":      \"x.typing\",\"state\":\"on\",\"ai\":true}",
+      "reserved": true,
+      "kind": "x.typing"
+    },
+    {
+      "name": "a kind this build has never seen, in the namespace",
+      "body": "{\"tcm\":\"x.future-kind_2\",\"v\":1}",
+      "reserved": true,
+      "kind": "x.future-kind_2"
+    },
+    {
+      "name": "a linked device’s sync, spaced (decided by its own handler first, but never a message)",
+      "body": "{\"tcm\": \"x.acct.sync\",\"k\":\"read\",\"d\":{\"peerId\":\"01R00M00000000000000000000\",\"msgIds\":[],\"ts\":1}}",
+      "reserved": true,
+      "kind": "x.acct.sync"
+    },
+    {
+      "name": "a control whose kind is written with a JSON escape",
+      "body": "{\"tcm\":\"\\u0078.approval\",\"id\":\"01REQ000000000000000000000\",\"kind\":\"command\",\"text\":\"run the tests\"}",
+      "reserved": true,
+      "kind": "x.approval"
+    },
+    {
+      "name": "a control cut off inside its kind",
+      "body": "{\"tcm\":\"x.appro",
+      "reserved": true,
+      "kind": "x.appro"
+    },
+    {
+      "name": "a control cut off just after the namespace, spaced",
+      "body": "{\"tcm\": \"x.",
+      "reserved": true,
+      "kind": "x."
+    },
+    {
+      "name": "a control cut off after its kind",
+      "body": "{\"tcm\":\"x.approval\",\"id\":\"01REQ000000000",
+      "reserved": true,
+      "kind": "x.approval"
+    },
+    {
+      "name": "a control cut off inside its kind after a line feed",
+      "body": "{\"tcm\":\n\"x.edi",
+      "reserved": true,
+      "kind": "x.edi"
+    },
+    {
+      "name": "a room message wrapping a control",
+      "body": "{\"tcm\":\"grp.msg\",\"g\":\"01R00M00000000000000000000\",\"m\":\"01MSG000000000000000000000\",\"b\":\"{\\\"tcm\\\":\\\"x.approval\\\",\\\"id\\\":\\\"01REQ000000000000000000000\\\",\\\"kind\\\":\\\"command\\\",\\\"text\\\":\\\"run the tests\\\"}\"}",
+      "reserved": true,
+      "kind": "grp.msg"
+    },
+    {
+      "name": "a room message wrapping a spaced control",
+      "body": "{\"tcm\":\"grp.msg\",\"g\":\"01R00M00000000000000000000\",\"m\":\"01MSG000000000000000000000\",\"b\":\"{\\\"tcm\\\": \\\"x.approval\\\",\\\"id\\\":\\\"01REQ000000000000000000000\\\",\\\"kind\\\":\\\"command\\\",\\\"text\\\":\\\"run the tests\\\"}\"}",
+      "reserved": true,
+      "kind": "grp.msg"
+    },
+    {
+      "name": "a room message wrapping a control cut off inside its kind",
+      "body": "{\"tcm\":\"grp.msg\",\"g\":\"01R00M00000000000000000000\",\"m\":\"01MSG000000000000000000000\",\"b\":\"{\\\"tcm\\\":\\\"x.appr\"}",
+      "reserved": true,
+      "kind": "grp.msg"
+    },
+    {
+      "name": "a device leg wrapping a spaced control",
+      "body": "{\"tcm\":\"dev.msg\",\"m\":\"01SHAREDM00000000000000000\",\"b\":\"{\\\"tcm\\\": \\\"x.approval\\\",\\\"id\\\":\\\"01REQ000000000000000000000\\\",\\\"kind\\\":\\\"command\\\",\\\"text\\\":\\\"run the tests\\\"}\"}",
+      "reserved": true,
+      "kind": "dev.msg"
+    },
+    {
+      "name": "a spaced device leg wrapping a control",
+      "body": "{\"tcm\": \"dev.msg\",\"m\":\"01SHAREDM00000000000000000\",\"b\":\"{\\\"tcm\\\":\\\"x.edit\\\",\\\"ref\\\":\\\"01MSG000000000000000000000\\\",\\\"text\\\":\\\"still typing\\\"}\"}",
+      "reserved": true,
+      "kind": "dev.msg"
+    },
+    {
+      "name": "a device leg wrapping a spaced room message wrapping a control",
+      "body": "{\"tcm\":\"dev.msg\",\"m\":\"01SHAREDM00000000000000000\",\"b\":\"{\\\"tcm\\\": \\\"grp.msg\\\",\\\"g\\\":\\\"01R00M00000000000000000000\\\",\\\"m\\\":\\\"01MSG000000000000000000000\\\",\\\"b\\\":\\\"{\\\\\\\"tcm\\\\\\\":\\\\\\\"x.typing\\\\\\\",\\\\\\\"state\\\\\\\":\\\\\\\"on\\\\\\\",\\\\\\\"ai\\\\\\\":true}\\\"}\"}",
+      "reserved": true,
+      "kind": "dev.msg"
+    },
+    {
+      "name": "a device leg wrapping a spaced room message around ordinary words: no build nests a wrapper",
+      "body": "{\"tcm\":\"dev.msg\",\"m\":\"01SHAREDM00000000000000000\",\"b\":\"{\\\"tcm\\\": \\\"grp.msg\\\",\\\"g\\\":\\\"01R00M00000000000000000000\\\",\\\"m\\\":\\\"01MSG000000000000000000000\\\",\\\"b\\\":\\\"hello\\\"}\"}",
+      "reserved": true,
+      "kind": "dev.msg"
+    },
+    {
+      "name": "a room message wrapping a device leg around ordinary words",
+      "body": "{\"tcm\":\"grp.msg\",\"g\":\"01R00M00000000000000000000\",\"m\":\"01MSG000000000000000000000\",\"b\":\"{\\\"tcm\\\":\\\"dev.msg\\\",\\\"m\\\":\\\"01SHAREDM00000000000000000\\\",\\\"b\\\":\\\"hello\\\"}\"}",
+      "reserved": true,
+      "kind": "grp.msg"
+    },
+    {
+      "name": "a room message wrapping a room message around ordinary words",
+      "body": "{\"tcm\":\"grp.msg\",\"g\":\"01R00M00000000000000000000\",\"m\":\"01MSG000000000000000000000\",\"b\":\"{\\\"tcm\\\":\\\"grp.msg\\\",\\\"g\\\":\\\"01R00M00000000000000000000\\\",\\\"m\\\":\\\"01MSG000000000000000000000\\\",\\\"b\\\":\\\"hello\\\"}\"}",
+      "reserved": true,
+      "kind": "grp.msg"
+    },
+    {
+      "name": "three wrappers deep, around ordinary words",
+      "body": "{\"tcm\":\"grp.msg\",\"g\":\"01R00M00000000000000000000\",\"m\":\"01MSG000000000000000000000\",\"b\":\"{\\\"tcm\\\": \\\"dev.msg\\\",\\\"m\\\":\\\"01SHAREDM00000000000000000\\\",\\\"b\\\":\\\"{\\\\\\\"tcm\\\\\\\": \\\\\\\"grp.msg\\\\\\\",\\\\\\\"g\\\\\\\":\\\\\\\"01R00M00000000000000000000\\\\\\\",\\\\\\\"m\\\\\\\":\\\\\\\"01MSG000000000000000000000\\\\\\\",\\\\\\\"b\\\\\\\":\\\\\\\"hello\\\\\\\"}\\\"}\"}",
+      "reserved": true,
+      "kind": "grp.msg"
+    },
+    {
+      "name": "a room message wrapping a device leg that cannot be read",
+      "body": "{\"tcm\":\"grp.msg\",\"g\":\"01R00M00000000000000000000\",\"m\":\"01MSG000000000000000000000\",\"b\":\"{\\\"tcm\\\":\\\"dev.msg\\\",\\\"m\\\":\\\"01SHARED\"}",
+      "reserved": false,
+      "kind": "grp.msg"
+    },
+    {
+      "name": "a room message wrapping ordinary words",
+      "body": "{\"tcm\":\"grp.msg\",\"g\":\"01R00M00000000000000000000\",\"m\":\"01MSG000000000000000000000\",\"b\":\"see you at nine\"}",
+      "reserved": false,
+      "kind": "grp.msg"
+    },
+    {
+      "name": "a room message wrapping a photo",
+      "body": "{\"tcm\":\"grp.msg\",\"g\":\"01R00M00000000000000000000\",\"m\":\"01MSG000000000000000000000\",\"b\":\"{\\\"tcm\\\":\\\"image\\\",\\\"att\\\":\\\"att-1\\\",\\\"key\\\":\\\"a2V5\\\",\\\"w\\\":640,\\\"h\\\":480}\"}",
+      "reserved": false,
+      "kind": "grp.msg"
+    },
+    {
+      "name": "a room message cut off before its body could be read",
+      "body": "{\"tcm\":\"grp.msg\",\"g\":\"01R00M00000000000000000000\",\"m\":\"01MSG",
+      "reserved": false,
+      "kind": "grp.msg"
+    },
+    {
+      "name": "a room message whose body is not a string",
+      "body": "{\"tcm\":\"grp.msg\",\"g\":\"01R00M00000000000000000000\",\"m\":\"01MSG000000000000000000000\",\"b\":5}",
+      "reserved": false,
+      "kind": "grp.msg"
+    },
+    {
+      "name": "ordinary words",
+      "body": "see you at nine",
+      "reserved": false,
+      "kind": null
+    },
+    {
+      "name": "an empty body",
+      "body": "",
+      "reserved": false,
+      "kind": null
+    },
+    {
+      "name": "a photo",
+      "body": "{\"tcm\":\"image\",\"att\":\"att-1\",\"key\":\"a2V5\",\"w\":640,\"h\":480}",
+      "reserved": false,
+      "kind": "image"
+    },
+    {
+      "name": "upper-case TCM in ordinary text",
+      "body": "{\"TCM\":\"x.approval\",\"id\":\"01REQ000000000000000000000\"}",
+      "reserved": false,
+      "kind": null
+    },
+    {
+      "name": "an upper-case namespace",
+      "body": "{\"tcm\":\"X.approval\",\"id\":\"01REQ000000000000000000000\"}",
+      "reserved": false,
+      "kind": "X.approval"
+    },
+    {
+      "name": "ordinary text quoting a control after other words",
+      "body": "it said {\"tcm\":\"x.approval\"} and stopped",
+      "reserved": false,
+      "kind": null
+    },
+    {
+      "name": "a space before the opening brace",
+      "body": " {\"tcm\":\"x.approval\",\"id\":\"01REQ000000000000000000000\",\"kind\":\"command\",\"text\":\"run the tests\"}",
+      "reserved": false,
+      "kind": null
+    },
+    {
+      "name": "a space before the colon",
+      "body": "{\"tcm\" :\"x.approval\",\"id\":\"01REQ000000000000000000000\",\"kind\":\"command\",\"text\":\"run the tests\"}",
+      "reserved": false,
+      "kind": null
+    },
+    {
+      "name": "a space inside the opening brace",
+      "body": "{ \"tcm\":\"x.approval\",\"id\":\"01REQ000000000000000000000\",\"kind\":\"command\",\"text\":\"run the tests\"}",
+      "reserved": false,
+      "kind": null
+    },
+    {
+      "name": "a no-break space after the colon is not JSON whitespace",
+      "body": "{\"tcm\": \"x.approval\",\"id\":\"01REQ000000000000000000000\",\"kind\":\"command\",\"text\":\"run the tests\"}",
+      "reserved": false,
+      "kind": null
+    },
+    {
+      "name": "a form feed after the colon is not JSON whitespace",
+      "body": "{\"tcm\":\f\"x.approval\",\"id\":\"01REQ000000000000000000000\",\"kind\":\"command\",\"text\":\"run the tests\"}",
+      "reserved": false,
+      "kind": null
+    },
+    {
+      "name": "a kind that only begins with the letter",
+      "body": "{\"tcm\":\"xray\",\"v\":1}",
+      "reserved": false,
+      "kind": "xray"
+    },
+    {
+      "name": "the letter alone, cut off before the dot",
+      "body": "{\"tcm\":\"x",
+      "reserved": false,
+      "kind": "x"
+    },
+    {
+      "name": "the sentinel alone",
+      "body": "{\"tcm\":",
+      "reserved": false,
+      "kind": null
+    },
+    {
+      "name": "a discriminator that is not a string",
+      "body": "{\"tcm\":5,\"b\":\"x\"}",
+      "reserved": false,
+      "kind": null
+    },
+    {
+      "name": "call signalling (a carrier by its own rule, not this one)",
+      "body": "{\"tcm\":\"call.end\",\"cid\":\"01CA1100000000000000000000\"}",
+      "reserved": false,
+      "kind": "call.end"
+    }
+  ]
+}

@@ -309,8 +309,8 @@ export function makeMemoryDb(
    * its skeleton (rename/unlink/revoke/dissolve): the live rows leave their
    * maps, the tombstones take their keys. `formerGroupId` AND `formerUserId`
    * both absent = the nobody-reclaims shape; both present = a rename or a
-   * surviving unlink (the member's right outlives a later dissolve — the
-   * 2026-10-08 gate pass); `formerUserId` alone = the dissolving unlink's
+   * surviving unlink (the member's right outlives a later dissolve);
+   * `formerUserId` alone = the dissolving unlink's
    * member-held take-back (S3). A ref whose live row is gone writes
    * nothing; a live row without its skeleton key throws, as the store's
    * pre-read does. */
@@ -1947,7 +1947,7 @@ export function makeMemoryDb(
         if (row?.groupId === groupId) {
           delete row.groupId;
           // The username cool-down the dying row carried moves onto the
-          // member (the store's dissolve Update, 2026-10-08 gate pass).
+          // member (the store's dissolve Update).
           if (group.usernameRenamedAt !== undefined) {
             row.usernameRenamedAt = Math.max(row.usernameRenamedAt ?? 0, group.usernameRenamedAt);
           }
@@ -2377,8 +2377,8 @@ export function makeMemoryDb(
         group.members.length === 1 &&
         group.members[0]!.userId === userId;
       // The former-owner right rides the GROUP while the group survives to
-      // exercise it — and the MEMBER beside it (the store's rule since the
-      // 2026-10-08 gate pass: the right outlives a later dissolve) — and the
+      // exercise it — and the MEMBER beside it (the store's rule: the right
+      // outlives a later dissolve) — and the
       // MEMBER alone when this unlink dissolves it (S3): no dangling group
       // id in a row — but the person stays, and the take-back the unlink
       // confirmation promised is theirs from whatever fresh group their

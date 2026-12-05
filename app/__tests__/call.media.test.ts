@@ -1,5 +1,8 @@
 import { AppState, type AppStateStatus } from 'react-native';
 import * as native from 'tacendum-call';
+import * as crypto from 'tacendum-crypto';
+import { applyFieldMode } from '../src/fieldMode';
+import { armPreviews, setPreviewLevel, PREVIEWS_ARMED_FILE, PREVIEW_LEASE_MS } from '../src/previews';
 import * as calling from '../src/call';
 import * as db from '../src/db';
 import { messaging } from '../src/messaging';
@@ -1052,12 +1055,19 @@ describe('a missed call posts a notice', () => {
 
   afterEach(() => {
     post.mockRestore();
+    jest.mocked(crypto.readSharedState).mockClear();
+    const state = crypto as unknown as { __sharedState: Map<string, string>; __keychain: Map<string, string> };
+    state.__sharedState.clear();
+    state.__keychain.clear();
     jest.useRealTimers();
   });
 
-  it('posts "Missed call" with the name this device holds when the ring runs out — with or without a row', async () => {
+  it.each(['sender', 'full'] as const)('passes the known name when %s previews are permitted', async level => {
     // No database here, so the row write fails; the notice must not.
     jest.useFakeTimers();
+    await setPreviewLevel(level);
+    await armPreviews();
+    await crypto.writeSharedState('self-user-id', 'account-alice');
     await ringing(false, { displayName: 'Dana', localName: '' });
 
     await jest.advanceTimersByTimeAsync(61_000);
@@ -1068,11 +1078,30 @@ describe('a missed call posts a notice', () => {
     expect(post).toHaveBeenCalledWith(PEER, 'Dana');
   });
 
-  it('sends an EMPTY name when it knows none — never a raw id fragment', async () => {
-    // '' lets native fall back to the name mirror the ring itself paints
-    // from; a short id on the lock screen would name nobody the owner
-    // recognises and identify them to anyone else.
+  it('reports a timed-out post without affecting the ended call', async () => {
     jest.useFakeTimers();
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    post.mockRejectedValueOnce(Object.assign(new Error('native detail'), { code: 'timeout' }));
+    try {
+      await ringing(false);
+      await jest.advanceTimersByTimeAsync(61_000);
+      await flush();
+      await calling.callController().whenIdle();
+
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith('[notices] missed-call post was not confirmed');
+      expect(calling.currentStateForTests().name).toBe('idle');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('sends an EMPTY name when it knows none — never a raw id fragment', async () => {
+    // Even with permission, an unknown caller must not be identified.
+    jest.useFakeTimers();
+    await setPreviewLevel('sender');
+    await armPreviews();
+    await crypto.writeSharedState('self-user-id', 'account-alice');
     await ringing(false);
 
     await jest.advanceTimersByTimeAsync(61_000);
@@ -1080,6 +1109,130 @@ describe('a missed call posts a notice', () => {
     await calling.callController().whenIdle();
 
     expect(post).toHaveBeenCalledWith(PEER, '');
+  });
+
+  it.each([
+    [null, false], [PEER, false], ['another-conversation', true],
+  ] as const)('clearing notices for %s during a lookup only affects that scope', async (scope, shouldPost) => {
+    jest.useFakeTimers();
+    await setPreviewLevel('sender');
+    await armPreviews();
+    await crypto.writeSharedState('self-user-id', 'account-alice');
+    await ringing(false);
+    let finish!: (chat: db.ChatRow | null) => void;
+    const lookup = new Promise<db.ChatRow | null>(resolve => { finish = resolve; });
+    const getChat = jest.mocked(db.getChat);
+    getChat.mockClear().mockReturnValueOnce(lookup);
+    const clear = jest.spyOn(calling.missedCallBridge, 'clear').mockResolvedValue(true);
+    try {
+      await jest.advanceTimersByTimeAsync(61_000);
+      await flush();
+      expect(getChat).toHaveBeenCalledWith(PEER);
+      expect(post).not.toHaveBeenCalled();
+
+      await calling.clearMissedCallNotices(scope);
+      expect(clear).toHaveBeenCalledWith(scope ?? '');
+      finish({ peerId: PEER, displayName: 'Dana' } as db.ChatRow);
+      await flush();
+
+      if (shouldPost) expect(post).toHaveBeenCalledWith(PEER, 'Dana');
+      else expect(post).not.toHaveBeenCalled();
+    } finally {
+      clear.mockRestore();
+    }
+  });
+
+
+  it.each([PEER, 'another-conversation'])(
+    'deleting %s during a name lookup cancels only that conversation’s notice',
+    async deleted => {
+      jest.useFakeTimers();
+      await db.initDb();
+      try {
+        await setPreviewLevel('sender');
+        await armPreviews();
+        await crypto.writeSharedState('self-user-id', 'account-alice');
+        await ringing(false);
+        let finish!: (chat: db.ChatRow | null) => void;
+        const lookup = new Promise<db.ChatRow | null>(resolve => { finish = resolve; });
+        const getChat = jest.mocked(db.getChat);
+        getChat.mockClear().mockReturnValueOnce(lookup);
+
+        await jest.advanceTimersByTimeAsync(61_000);
+        await flush();
+        expect(getChat).toHaveBeenCalledWith(PEER);
+        expect(post).not.toHaveBeenCalled();
+
+        await db.deleteChat(deleted);
+        finish({ peerId: PEER, displayName: 'Dana' } as db.ChatRow);
+        await flush();
+
+        if (deleted === PEER) expect(post).not.toHaveBeenCalled();
+        else expect(post).toHaveBeenCalledWith(PEER, 'Dana');
+      } finally {
+        await db.close();
+      }
+    },
+  );
+
+  it.each(['nothing', 'Field Mode', 'App Lock', 'failed read', 'old lease'])(
+    'passes no name when previews are refused by %s',
+    async policy => {
+      jest.useFakeTimers();
+      await setPreviewLevel('sender');
+      await armPreviews();
+      await crypto.writeSharedState('self-user-id', 'account-alice');
+      await ringing(false, { displayName: 'Dana', localName: '' });
+
+      // The policy must be read when the ring ends, not when it starts.
+      if (policy === 'nothing') await setPreviewLevel('none');
+      if (policy === 'Field Mode') await applyFieldMode();
+      if (policy === 'App Lock') await crypto.setSecret('lock.enabled', '1');
+      if (policy === 'failed read') {
+        const read = jest.mocked(crypto.readSharedState);
+        const original = read.getMockImplementation()!;
+        read.mockImplementation(async key => {
+          if (key === 'preview-level') throw new Error('unreadable');
+          return original(key);
+        });
+        try {
+          await jest.advanceTimersByTimeAsync(61_000);
+          await calling.callController().whenIdle();
+        } finally {
+          read.mockImplementation(original);
+        }
+      } else {
+        if (policy === 'old lease') {
+          await crypto.writeSharedState(
+            PREVIEWS_ARMED_FILE,
+            JSON.stringify({ v: 1, deadline: Date.now() + PREVIEW_LEASE_MS }),
+          );
+        }
+        await jest.advanceTimersByTimeAsync(61_000);
+        await calling.callController().whenIdle();
+      }
+      await flush();
+      expect(post).toHaveBeenCalledWith(PEER, '');
+    },
+  );
+
+  it('passes no name when a live lease cannot be proven revocable', async () => {
+    jest.useFakeTimers();
+    await setPreviewLevel('sender');
+    await armPreviews();
+    await crypto.writeSharedState('self-user-id', 'account-alice');
+    await ringing(false, { displayName: 'Dana' });
+    const write = jest.mocked(crypto.writeSharedState);
+    const original = write.getMockImplementation()!;
+    write.mockRejectedValue(new Error('unwritable'));
+    try {
+      await jest.advanceTimersByTimeAsync(61_000);
+      await calling.callController().whenIdle();
+      await flush();
+      expect(post).toHaveBeenCalledWith(PEER, '');
+    } finally {
+      write.mockImplementation(original);
+    }
   });
 
   it('posts nothing for a call the person declined', async () => {

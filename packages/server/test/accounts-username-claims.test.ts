@@ -926,8 +926,7 @@ function uniquenessSuite(
         createdAt: clock.nowMs,
         expiresAt: clock.nowSeconds + 300,
       });
-      // THE WINDOW SURVIVES THE GROUP (the 2026-10-08 gate pass, re-cutting
-      // this case's own earlier pin — `bob` used to be `claimed` here): the
+      // THE WINDOW SURVIVES THE GROUP: the
       // dissolving unlink carried its stamp onto the member's user row, and
       // the verify handler hands a still-running stamp to the lazy-solo
       // attach, which copies it onto the group it mints — exactly as the
@@ -979,7 +978,7 @@ function uniquenessSuite(
       }
     });
 
-    gated('the take-back survives the OTHER order (gate pass 2026-10-08): the name leaves first — its tombstones name the group AND the member — then the email dissolves the group: the stamp moves onto the member, a stranger is `taken`, and the former owner reclaims from a fresh group that inherited the window (a different name is `cooldown` there)', async () => {
+    gated('the take-back survives the OTHER order: the name leaves first — its tombstones name the group AND the member — then the email dissolves the group: the stamp moves onto the member, a stranger is `taken`, and the former owner reclaims from a fresh group that inherited the window (a different name is `cooldown` there)', async () => {
       const db = getDb();
       const v = verbs(db);
       const clock = new Clock();
@@ -990,7 +989,7 @@ function uniquenessSuite(
 
       // The name leaves first: the group survives on the email, stamped,
       // and BOTH owners stand on both tombstones (the surviving-unlink
-      // shape since the gate pass; the group alone before it).
+      // shape).
       clock.advance(DAY);
       expect(await v.unlink(a, clock)).toBe('unlinked');
       const unlinkedAt = clock.nowSeconds;

@@ -272,7 +272,7 @@ describe('the launch window is painted in the chosen ground', () => {
   const { join } = require('path') as { join: (...parts: string[]) => string };
   // This file is a global SCRIPT, not a module — privacy.manifest.test.ts
   // declares `__dirname` in that same shared scope, so declaring it here
-  // too is a redeclaration. android.foundation.test.ts's idiom instead:
+  // too is a redeclaration. Instead, as other repo readers here do,
   // ask jest where the test file is.
   const testPath = expect.getState().testPath ?? '';
   const APP_ROOT = testPath.slice(0, testPath.lastIndexOf('/__tests__/'));

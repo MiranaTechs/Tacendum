@@ -133,8 +133,8 @@ export function CallPicker({
               accessibilityState={{ checked: on, disabled }}
               accessibilityLabel={shown}
               {...(disabled ? { accessibilityHint: CALL_PICKER_COPY.cap } : {})}
-              // A full row RECEDES, it does not dim (following the
-              // ApprovalCard treatment): `opacity: 0.45` dropped the name
+              // A full row RECEDES, it does not dim (muted ink and a soft
+              // edge, not opacity): `opacity: 0.45` would drop the name
               // under the contrast floor, and `primitives.tsx:173`'s rule is
               // "a recessed surface, never opacity". The edge softens and
               // the ink mutes — OutlineButton's own disabled arm — and the

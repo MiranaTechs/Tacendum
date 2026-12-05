@@ -2,28 +2,10 @@ import React from 'react';
 import { BackHandler, Text } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import * as decoy from '../src/decoy';
+import * as legacyAgents from '../src/legacyAgents';
 import * as lock from '../src/lock';
 import { SettingsScreen } from '../src/screens/SettingsScreen';
 import { session } from '../src/session';
-
-jest.mock('../src/aiWritingService', () => ({
-  getWritingConnections: jest.fn(async () => ({
-    status: 'completed',
-    state: {
-      mode: 'external',
-      externalProvider: 'chatgpt',
-      selected: null,
-      providers: {
-        openai: { configured: false },
-        anthropic: { configured: false },
-      },
-    },
-  })),
-  removeWritingConnection: jest.fn(),
-  saveWritingConnection: jest.fn(),
-  selectExternalWritingProvider: jest.fn(),
-  selectWritingProvider: jest.fn(),
-}));
 
 const keychain = (
   jest.requireMock('tacendum-crypto') as { __keychain: Map<string, string> }
@@ -35,7 +17,6 @@ const CATEGORY_IDS = [
   'settings-category-chats',
   'settings-category-notifications',
   'settings-category-appearance',
-  'settings-category-writing',
   'settings-category-about',
 ] as const;
 
@@ -131,12 +112,14 @@ async function hardwareBack(): Promise<boolean> {
   return consumed;
 }
 
-test('the Settings home is seven accessible category rows, without mounted detail controls', async () => {
+test('the Settings home is six accessible category rows, without mounted detail controls', async () => {
   const tree = await render();
 
   expect(
     CATEGORY_IDS.map(testID => button(tree, testID).props.accessibilityRole),
-  ).toEqual(Array(7).fill('button'));
+  ).toEqual(Array(6).fill('button'));
+  expect(has(tree, 'settings-category-writing')).toBe(false);
+  expect(copy(tree)).not.toContain('Writing assistant');
   expect(copy(tree)).toContain('Privacy & security');
   expect(copy(tree)).toContain('Rooms & calls');
   expect(
@@ -145,6 +128,42 @@ test('the Settings home is seven accessible category rows, without mounted detai
   expect(has(tree, 'settings-lock-enable')).toBe(false);
   expect(has(tree, 'settings-account-email')).toBe(false);
   expect(has(tree, 'settings-preview-full')).toBe(false);
+});
+
+test('"Old AI connections" is a category only while something is left, placed above About', async () => {
+  const left = jest.spyOn(legacyAgents, 'hasLeftovers').mockResolvedValue(false);
+  const without = await render();
+  await ReactTestRenderer.act(async () => {});
+  expect(has(without, 'settings-category-agents')).toBe(false);
+  expect(copy(without)).not.toContain('Old AI connections');
+  await ReactTestRenderer.act(async () => without.unmount());
+
+  left.mockResolvedValue(true);
+  jest.spyOn(legacyAgents, 'loadLeftovers').mockResolvedValue({
+    machines: [],
+    sharing: [],
+    prompts: [],
+  });
+  const tree = await render();
+  await ReactTestRenderer.act(async () => {});
+  const order = tree.root
+    .findAll(
+      n =>
+        typeof n.props.testID === 'string' &&
+        n.props.testID.startsWith('settings-category-') &&
+        n.props.accessibilityRole === 'button',
+    )
+    .map(n => n.props.testID as string)
+    // A testID reaches the composite and its host nodes; one per row.
+    .filter((id, i, all) => all.indexOf(id) === i);
+  expect(order).toEqual([...CATEGORY_IDS.slice(0, -1), 'settings-category-agents', 'settings-category-about']);
+  expect(button(tree, 'settings-category-agents').props.accessibilityHint).toBe(
+    'Machines, sharing and saved prompts from earlier versions',
+  );
+
+  await press(tree, 'settings-category-agents');
+  expect(has(tree, 'legacy-agents')).toBe(true);
+  expect(copy(tree)).toContain('Tacendum no longer works with AI agents. Disconnect what earlier versions set up.');
 });
 
 test('a category mounts only its controls and header back returns through home', async () => {
@@ -168,7 +187,7 @@ test('a category mounts only its controls and header back returns through home',
   expect(onBack).toHaveBeenCalledTimes(1);
 });
 
-test('App Lock returns to Privacy while Writing assistant opens directly and returns home', async () => {
+test('App Lock returns to Privacy, and Privacy returns home', async () => {
   const tree = await render();
 
   await press(tree, 'settings-category-privacy');
@@ -178,22 +197,8 @@ test('App Lock returns to Privacy while Writing assistant opens directly and ret
   expect(has(tree, 'settings-lock-enable')).toBe(true);
   expect(has(tree, 'settings-category-privacy')).toBe(false);
   await press(tree, 'settings-back');
-
-  await press(tree, 'settings-category-writing');
-  expect(has(tree, 'writing-connection')).toBe(true);
-  expect(
-    tree.root.findAll(
-      node => node.type === Text && node.props.accessibilityRole === 'header',
-    ),
-  ).toHaveLength(1);
-  await press(tree, 'writing-connection-done');
-  expect(has(tree, 'writing-connection')).toBe(false);
-  expect(has(tree, 'settings-category-writing')).toBe(true);
-
-  await press(tree, 'settings-category-writing');
-  await press(tree, 'settings-back');
-  expect(has(tree, 'writing-connection')).toBe(false);
-  expect(has(tree, 'settings-category-writing')).toBe(true);
+  expect(has(tree, 'settings-lock-enable')).toBe(false);
+  expect(has(tree, 'settings-category-privacy')).toBe(true);
 });
 
 test('Android back mirrors header back and a busy App Lock commit cannot be escaped', async () => {

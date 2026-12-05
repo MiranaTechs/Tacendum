@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  type AccessibilityActionEvent,
   AppState,
   FlatList,
   Pressable,
@@ -15,6 +16,7 @@ import {
   type CallLogRowData,
 } from '../components/CallLogRow';
 import * as db from '../db';
+import { messaging } from '../messaging';
 import { personName, sanitizeDisplayName } from '../person';
 import { useTheme, type Theme } from '../theme';
 import { timeLabel } from '../time';
@@ -72,6 +74,12 @@ interface CallListItem {
    */
   rawName: string | null;
   avatarB64: string | null;
+  /**
+   * The account is one this user's devices recorded as an AI agent. Nothing
+   * new is sent to it, so a call to it would be refused at the send; its row
+   * offers no call back, like its call record in the conversation.
+   */
+  noCallBack: boolean;
 }
 
 function toRowData(r: db.CallLogRow): CallLogRowData {
@@ -108,22 +116,25 @@ export function CallsScreen({
     null,
   );
   const refusalSeq = React.useRef(0);
+  const startingCall = React.useRef(false);
   const placeCall = useCallback(
-    (peerId: string, kind: 'audio' | 'video') => {
+    async (peerId: string, kind: 'audio' | 'video') => {
+      if (startingCall.current) return;
+      startingCall.current = true;
       // Cleared at the tap, not at the answer: the old sentence must not sit
       // under the header describing an attempt that is already over.
       setRefusal(null);
-      void Promise.resolve(onCall(peerId, kind))
-        .then(reason => {
-          if (!reason) return;
+      try {
+        const reason = await onCall(peerId, kind);
+        if (reason) {
           refusalSeq.current += 1;
           setRefusal({ message: reason, seq: refusalSeq.current });
-        })
-        .catch(() => {
-          // The shell RESOLVES refusals; a thrown one is a defect, and an
-          // Error's message is written for a log ('peer is blocked'), never
-          // for a person. Nothing is shown rather than something wrong.
-        });
+        }
+      } catch {
+        // The shell resolves refusals. Never show a thrown error verbatim.
+      } finally {
+        startingCall.current = false;
+      }
     },
     [onCall],
   );
@@ -152,6 +163,7 @@ export function CallsScreen({
                 sanitizeDisplayName(chat?.displayName) ||
                 null,
               avatarB64: chat?.avatarB64 ?? null,
+              noCallBack: messaging.recognisedAgentSource(row.peerId) !== undefined,
             };
           }),
         );
@@ -214,16 +226,21 @@ export function CallsScreen({
             // …AND the row offers the same call as a rotor action, so both
             // navigation styles reach it: swiping right to the next element
             // finds the button, and someone who never leaves the row finds
-            // "Call back" in the actions rotor.
-            accessibilityActions={CALL_ROW_ACTIONS}
-            onAccessibilityAction={e => {
-              // The system passes activate/magicTap and friends through this
-              // same prop; anything that is not ours is ignored (the pip's
-              // rule, pipCornerForAction).
-              if (e.nativeEvent.actionName === CALL_BACK_ACTION) {
-                placeCall(item.row.peerId, item.row.kind);
-              }
-            }}
+            // "Call back" in the actions rotor. A row with no call back
+            // offers neither.
+            {...(item.noCallBack
+              ? {}
+              : {
+                  accessibilityActions: CALL_ROW_ACTIONS,
+                  onAccessibilityAction: (e: AccessibilityActionEvent) => {
+                    // The system passes activate/magicTap and friends through
+                    // this same prop; anything that is not ours is ignored
+                    // (the pip's rule, pipCornerForAction).
+                    if (e.nativeEvent.actionName === CALL_BACK_ACTION) {
+                      placeCall(item.row.peerId, item.row.kind);
+                    }
+                  },
+                })}
           >
             <Avatar
               peerId={item.row.peerId}
@@ -259,20 +276,22 @@ export function CallsScreen({
           {/* The glyph kit, not a typographic stand-in: the
               same camera and handset the thread's call buttons draw, in a
               full 44pt disc. */}
-          <Pressable
-            onPress={() => placeCall(item.row.peerId, item.row.kind)}
-            accessibilityRole="button"
-            accessibilityLabel={`${
-              item.row.kind === 'video' ? 'Video' : 'Audio'
-            } call ${item.name}`}
-            style={({ pressed }) => [styles.redial, pressed && styles.redialPressed]}
-          >
-            {item.row.kind === 'video' ? (
-              <VideoGlyph size={20} color={t.color.pine} />
-            ) : (
-              <PhoneGlyph size={20} color={t.color.pine} />
-            )}
-          </Pressable>
+          {item.noCallBack ? null : (
+            <Pressable
+              onPress={() => { void placeCall(item.row.peerId, item.row.kind); }}
+              accessibilityRole="button"
+              accessibilityLabel={`${
+                item.row.kind === 'video' ? 'Video' : 'Audio'
+              } call ${item.name}`}
+              style={({ pressed }) => [styles.redial, pressed && styles.redialPressed]}
+            >
+              {item.row.kind === 'video' ? (
+                <VideoGlyph size={20} color={t.color.pine} />
+              ) : (
+                <PhoneGlyph size={20} color={t.color.pine} />
+              )}
+            </Pressable>
+          )}
         </View>
       );
     },

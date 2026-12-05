@@ -11,18 +11,11 @@ import { afterAll, describe, expect, it } from 'vitest';
  * A FAILED READ IS NEVER EVIDENCE THAT THE PROFILE IS GONE — and the command
  * that acts on the mistake is the one that DESTROYS something.
  *
- * profile.json is the only local record of what an account IS: its class, and
- * the owner an integration was paired with. `cmdRegister` carries those
- * forward from `tryLoadProfile`, which answers `null` for a file it merely
- * could not READ — a mode, an owner, a truncated write, a synced home that
- * dropped a 0600 file. So a recoverable state (fix the file, everything is
- * still there) was turned into an unrecoverable one by the very command
- * `doctor` recommended: registration rewrote the profile with no
- * `ownerUserId`, and the server went on holding the write-once binding while
- * every local surface said the integration was unbound.
- *
- * The gate log recorded this as a wrong REMEDY over a correct refusal, with
- * "nothing is destroyed" beside it. Both halves were false.
+ * profile.json is the only local record of what an account IS. A file that
+ * merely could not be READ — a mode, an owner, a truncated write, a synced
+ * home that dropped a 0600 file — is recoverable: fix the file and everything
+ * is still there. Registering over it would turn that into an unrecoverable
+ * state, so `doctor` must not recommend it and `register` must refuse it.
  *
  * THIS TEST IS THE OPERATOR'S PATH, end to end through the real binary:
  * corrupt the file, ask doctor what to do, do it, and read what survived.
@@ -30,11 +23,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 
 const home = mkdtempSync(join(tmpdir(), 'tacendum-unreadable-'));
 
-/** 26 characters of Crockford base32 — the shape `isUserId` accepts, with I,
- * L, O and U absent as the alphabet requires. */
-const OWNER = '01WNER0NREAD0GATE0000000ZZ';
-
-const accounts = new Map<string, { userId: string; integration: boolean }>();
+const accounts = new Map<string, { userId: string }>();
 let minted = 0;
 
 const server = createServer((req, res) => {
@@ -53,28 +42,20 @@ const server = createServer((req, res) => {
       });
     }
     if (req.method === 'POST' && req.url === '/v1/auth') {
-      const parsed = JSON.parse(body || '{}') as { identityKey?: string; accountClass?: string };
+      const parsed = JSON.parse(body || '{}') as { identityKey?: string };
       const key = parsed.identityKey ?? '';
       let row = accounts.get(key);
       if (row === undefined) {
         minted += 1;
-        row = {
-          userId: `01NREAD${String(minted).padStart(2, '0')}ZZZZZZZZZZZZZZZZZ`,
-          integration: parsed.accountClass === 'integration',
-        };
+        row = { userId: `01NREAD${String(minted).padStart(2, '0')}ZZZZZZZZZZZZZZZZZ` };
         accounts.set(key, row);
       }
       return json(200, {
         userId: row.userId,
         authToken: `tok-unread-${Math.random().toString(36).slice(2, 10)}`,
-        ...(row.integration ? { accountClass: 'integration' as const } : {}),
       });
     }
     if (req.method === 'PUT' && req.url === '/v1/keys') return json(200, {});
-    if (req.method === 'POST' && req.url === '/v1/integrations/bind') {
-      res.writeHead(204);
-      return res.end();
-    }
     json(404, { error: { code: 'not_found', detail: 'no route' } });
   });
 });
@@ -122,10 +103,11 @@ const TRUNCATED = '{"name":"bindkeep","userId":"01NREAD01ZZZZZZZZZZZZZZZZZ","aut
 describe('a profile that will not READ is never treated as a profile that is GONE', () => {
   it('doctor names the state and does NOT tell the operator to register', async () => {
     const name = 'bindkeep';
-    expect((await runCli(['register', name, '--integration'])).code).toBe(0);
-    expect((await runCli(['pair', name, OWNER])).code).toBe(0);
+    expect((await runCli(['register', name])).code).toBe(0);
     const good = readFileSync(profileFile(name), 'utf8');
-    expect(JSON.parse(good).ownerUserId, 'the premise is missing — nothing was bound').toBe(OWNER);
+    expect(JSON.parse(good).userId, 'the premise is missing — nothing was registered').toBe(
+      '01NREAD01ZZZZZZZZZZZZZZZZZ',
+    );
 
     writeFileSync(profileFile(name), TRUNCATED, { mode: 0o600 });
 
@@ -147,7 +129,7 @@ describe('a profile that will not READ is never treated as a profile that is GON
     expect(session!.remedy, 'doctor still recommends the destructive command').toMatch(
       /do NOT register/i,
     );
-    expect(session!.remedy).toMatch(/owner|paired|binding/i);
+    expect(session!.remedy).toMatch(/only local record of what this account IS/);
   }, 180_000);
 
   it('register REFUSES rather than overwriting it, and the file is untouched', async () => {
@@ -163,7 +145,7 @@ describe('a profile that will not READ is never treated as a profile that is GON
     expect(readFileSync(profileFile(name), 'utf8')).toBe(before);
   }, 180_000);
 
-  it('…so repairing the file brings the binding back — it was never lost', async () => {
+  it('…so repairing the file brings the account back — it was never lost', async () => {
     const name = 'bindkeep';
     // What "recoverable" means: the operator fixes whatever made the file
     // unreadable (here, restoring the bytes) and the account is whole.
@@ -177,8 +159,6 @@ describe('a profile that will not READ is never treated as a profile that is GON
         authToken: 'tok-unread-restored',
         registrationId: 1,
         deviceId: 1,
-        accountClass: 'integration',
-        ownerUserId: OWNER,
       },
       null,
       2,
@@ -188,12 +168,12 @@ describe('a profile that will not READ is never treated as a profile that is GON
     const after = await runCli(['register', name]);
     expect(after.code, `register stderr was:\n${after.stderr}`).toBe(0);
     const stored = JSON.parse(readFileSync(profileFile(name), 'utf8')) as {
-      ownerUserId?: string;
+      userId?: string;
       accountClass?: string;
     };
-    expect(stored.ownerUserId, 'the binding did not survive a readable re-registration').toBe(
-      OWNER,
+    expect(stored.userId, 'a readable re-registration is a sign-in to the same account').toBe(
+      '01NREAD01ZZZZZZZZZZZZZZZZZ',
     );
-    expect(stored.accountClass).toBe('integration');
+    expect(stored.accountClass).toBeUndefined();
   }, 180_000);
 });

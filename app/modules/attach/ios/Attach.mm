@@ -1,3 +1,4 @@
+#import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #import <React/RCTBridgeModule.h>
 
@@ -23,6 +24,10 @@
 @interface Attach : NativeAttachSpecBase <NativeAttachSpec>
 @end
 
+// Capture the app-start boundary before a picker can be invoked from JS.
+static const NSTimeInterval attachProcessBeganAt =
+    CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970;
+
 @implementation Attach
 
 RCT_EXPORT_MODULE()
@@ -32,7 +37,7 @@ RCT_EXPORT_MODULE()
 - (instancetype)init
 {
   if ((self = [super init])) {
-    [[AttachImpl shared] sweepPreviewLeftovers];
+    [[AttachImpl shared] sweepPreviewLeftovers:attachProcessBeganAt];
   }
   return self;
 }
@@ -76,6 +81,26 @@ RCT_EXPORT_MODULE()
                             reject:^(NSString *code, NSString *message) {
                               reject(code, message, nil);
                             }];
+}
+
+- (void)dismissPreview:(RCTPromiseResolveBlock)resolve
+                reject:(RCTPromiseRejectBlock)reject
+{
+  [[AttachImpl shared] dismissPreviewWithResolve:^{ resolve(nil); }
+                                          reject:^(NSString *code, NSString *message) {
+                                            reject(code, message, nil);
+                                          }];
+}
+
+- (void)releasePickedPhoto:(NSString *)uri
+                   resolve:(RCTPromiseResolveBlock)resolve
+                    reject:(RCTPromiseRejectBlock)reject
+{
+  [[AttachImpl shared] releasePickedPhoto:uri
+                                  resolve:^{ resolve(nil); }
+                                   reject:^(NSString *code, NSString *message) {
+                                     reject(code, message, nil);
+                                   }];
 }
 
 - (std::shared_ptr<facebook::react::TurboModule>)getTurboModule:

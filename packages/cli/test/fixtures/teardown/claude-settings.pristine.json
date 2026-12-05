@@ -1,0 +1,20 @@
+{
+  "model": "fixture-model",
+  "permissions": {
+    "allow": [
+      "Bash(ls:*)"
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/bin/notifier --event stop"
+          }
+        ]
+      }
+    ]
+  }
+}

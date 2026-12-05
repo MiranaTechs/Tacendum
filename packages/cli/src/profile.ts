@@ -27,36 +27,48 @@ export interface Profile {
   registrationId: number;
   deviceId: number; // always 1 in the local milestone (no multi-device)
   /**
-   * Set at birth for an integration account, absent for
-   * an ordinary one. Recorded because `GET /v1/me` returns only a userId, so
-   * this is the only way the CLI can tell you which kind of account you are
-   * holding — and the two behave very differently in a way that is otherwise
-   * invisible until a send is refused.
+   * The class the server recorded when the account was created; this client
+   * uses it to refuse to act as an integration account
+   * (`refuseRetiredIntegration`) and to refuse to send to one
+   * (`outboundRestrictions`, retired-agents.ts). Absent for an ordinary
+   * account. A profile an earlier version wrote may hold other keys beside it;
+   * they are kept on every rewrite and read by nothing.
    */
   accountClass?: 'integration';
-  /**
-   * The owner this integration is bound to, once `pair` has succeeded.
-   *
-   * LOCAL BOOKKEEPING, NOT AUTHORITY. The server decides: it refuses any frame
-   * from an integration addressed anywhere but its bound owner, and it will go
-   * on refusing after an owner revokes the binding even though this field still
-   * says otherwise. Used to decide what the CLI can usefully OFFER — chiefly
-   * whether the MCP server advertises a send tool at all — never to decide what
-   * is permitted.
-   *
-   * OWNER GROUPING CHANGES NOTHING HERE: the binding
-   * stays write-once to this ONE ULID, forever. When the owner links devices into
-   * a group, the SERVER resolves this ULID to the owner's whole group at
-   * predicate time, so notify/ask and sends may reach the human on whichever
-   * of their devices is in hand — without this field ever changing, and
-   * without the CLI learning or storing any sibling ULID. If the bound device
-   * amicably unlinks, the binding rides with it (this agent belongs to that
-   * now-standalone account and loses group reach); if the bound device is
-   * revoked as lost/stolen, the server tombstones this agent's account in the
-   * same transaction and every call here starts refusing — re-pair a fresh
-   * integration from any surviving device.
-   */
-  ownerUserId?: string;
+}
+
+/**
+ * The one sentence every command but `teardown` answers for an integration
+ * account. It names no account.
+ */
+export const RETIRED_INTEGRATION_MESSAGE =
+  'this account is an AI integration, and this CLI no longer operates integrations. Run ' +
+  '"tacendum teardown" to remove it from this machine and delete it from the server.';
+
+/** An integration account, refused before anything is sent. */
+export class RetiredIntegrationError extends CliError {
+  constructor() {
+    super(EXIT.REFUSED, RETIRED_INTEGRATION_MESSAGE, undefined, 'integration_retired');
+    this.name = 'RetiredIntegrationError';
+  }
+}
+
+/** Refuse an integration account. The server still serves integration
+ * accounts to clients that talk to them, so this refusal is this client's
+ * own, made before any request. */
+export function refuseRetiredIntegration(profile: Pick<Profile, 'accountClass'>): void {
+  if (profile.accountClass === 'integration') throw new RetiredIntegrationError();
+}
+
+/**
+ * Refuse a local account name whose profile says integration, reading only
+ * its facts: no credential is touched and nothing is written. An account
+ * with no readable profile is not refused here; the command then refuses it
+ * in its own words.
+ */
+export function refuseRetiredIntegrationNamed(name: string): void {
+  const facts = tryLoadProfile(name);
+  if (facts !== null) refuseRetiredIntegration(facts);
 }
 
 /**
@@ -241,16 +253,11 @@ export function saveProfile(profile: Profile): void {
  * The refusal `loadProfile` makes when the STORED TOKEN cannot be a header
  * value — carrying everything about the account that is still true.
  *
- * A REFUSAL MUST NOT COST THE OPERATOR STATE THE REFUSAL WAS NOT ABOUT, and
- * the previous round's remedy did exactly that. `tryLoadProfile` turned this
- * refusal into `null`, `null` means "there is no profile", and `cmdRegister`
- * inherits the account's class and its `ownerUserId` from the profile it finds
- * — so a bound integration whose token an older build wrote came back from a
- * re-registration locally UNBOUND. The server's binding is write-once and was
- * never touched; only this machine forgot, which is the worst kind of failure
- * to diagnose because every server-side check says the pairing is fine. The
- * MCP surface then stops offering a send tool, and the remedy the refusal
- * printed ("register this account again") never mentioned `pair`.
+ * A REFUSAL MUST NOT COST THE OPERATOR STATE THE REFUSAL WAS NOT ABOUT. If
+ * `tryLoadProfile` turned this refusal into `null`, every caller would read it
+ * as "there is no profile", and a re-registration — the very command the
+ * remedy names — would rewrite the record without what it held (the account's
+ * class among it, which is what lets `teardown` find an agent account).
  *
  * The answer is not to soften the refusal — a token that cannot be presented
  * genuinely cannot be presented — but to make it DISTINGUISHABLE, so a caller
@@ -284,18 +291,17 @@ export class UnusableTokenError extends CliError {
  * The profile, or null when there is not a readable one.
  *
  * For the callers that are ASKING rather than requiring — a returning sign-in
- * wanting to carry forward what it already knew, a status line wanting to say
- * "unbound". A missing or corrupt profile is an answer to those questions, not
+ * wanting to carry forward what it already knew, a check of an account's
+ * class. A missing or corrupt profile is an answer to those questions, not
  * an error, and `loadProfile`'s throw would turn a re-registration on a
  * half-installed account into an unexplained exit.
  *
- * A PROFILE WITH AN UNUSABLE TOKEN IS A READABLE PROFILE. That distinction is
- * the whole of an earlier regression: this function used to answer `null`
- * for it, which is a lie about the file on disk and cost a bound integration
- * its binding on the very command the refusal told the operator to run. The
- * credential is emptied on the way out (`UnusableTokenError`), so nothing
- * downstream can present what was refused, and everything downstream that
- * asked about the ACCOUNT still gets a true answer.
+ * A PROFILE WITH AN UNUSABLE TOKEN IS A READABLE PROFILE: answering `null`
+ * for it would be a lie about the file on disk. The credential is emptied on
+ * the way out (`UnusableTokenError`), so nothing downstream can present what
+ * was refused, and everything downstream that asked about the ACCOUNT still
+ * gets a true answer. An integration profile is readable here too: this is a
+ * read of facts, and callers that act on the account refuse it themselves.
  */
 export function tryLoadProfile(name: string): Profile | null {
   // Through `readProfile`, so the "is there a record" answer and the
@@ -316,11 +322,13 @@ export function tryLoadProfile(name: string): Profile | null {
  * credential this process was never going to present. Same rule as
  * `tryLoadProfile`'s, from the other end: the refusal is about the token, so
  * it may cost the token and nothing else. Absence and corruption still throw,
- * because those really are "there is no such account".
+ * because those really are "there is no such account". An integration
+ * profile answers too: naming an agent account is how a send to it is found
+ * and refused.
  */
 function loadProfileFacts(name: string): Profile {
   try {
-    return loadProfile(name);
+    return loadProfile(name, { allowIntegration: true });
   } catch (err) {
     if (err instanceof UnusableTokenError) return err.profile;
     throw err;
@@ -431,13 +439,12 @@ function parseProfileBytes(text: string): Profile {
  *                 not malformed, and a refusal about the token may cost the
  *                 token and nothing else).
  *
- * WHAT THE COLLAPSE COST, exactly, and it is not a wording problem. With a
- * paired integration's profile temporarily unreadable, `doctor` reported "no
- * profile" and recommended registration; `cmdRegister` asked `tryLoadProfile`,
- * got `null`, inherited nothing, and rewrote the file WITHOUT `ownerUserId` —
- * destroying the only local record of a binding that was still perfectly
- * recoverable by fixing a file mode. The remedy was the mechanism of the
- * damage.
+ * WHAT THE COLLAPSE WOULD COST, and it is not a wording problem. With a
+ * profile temporarily unreadable, `doctor` would report "no profile" and
+ * recommend registration, and `cmdRegister` would read `null`, inherit
+ * nothing, and rewrite the file — destroying the only local record of an
+ * account that was still perfectly recoverable by fixing a file mode. The
+ * remedy would be the mechanism of the damage.
  *
  * Callers that genuinely only want "is there a record" keep `tryLoadProfile`
  * and are unchanged. Callers that are about to WRITE, or to tell an operator
@@ -453,7 +460,7 @@ export type ProfileRead =
 
 export function readProfile(name: string): ProfileRead {
   try {
-    return { kind: 'ok', profile: loadProfile(name), tokenUsable: true };
+    return { kind: 'ok', profile: loadProfile(name, { allowIntegration: true }), tokenUsable: true };
   } catch (err) {
     // A REFUSAL ABOUT THE TOKEN IS A READABLE PROFILE, and the record it
     // carries is the account's facts with the credential emptied.
@@ -477,7 +484,13 @@ export function readProfile(name: string): ProfileRead {
   }
 }
 
-export function loadProfile(name: string): Profile {
+/**
+ * The profile of an account this command will ACT AS. An integration account
+ * is refused (`RetiredIntegrationError`) unless `allowIntegration` is set —
+ * by `teardown`'s session, which retires it, and by the fact reads above,
+ * which never act on what they read.
+ */
+export function loadProfile(name: string, opts: { allowIntegration?: boolean } = {}): Profile {
   const path = profilePath(name);
   if (!existsSync(path)) {
     // USAGE, not ERROR: no amount of retrying an unregistered client name
@@ -528,6 +541,9 @@ export function loadProfile(name: string): Profile {
   // `parseProfileBytes` refuses to let any file byte into a parse error at
   // all, so the ordering of this call stops being load-bearing.
   guardCredential(profile.authToken);
+  // AN INTEGRATION ACCOUNT IS REFUSED HERE, before the token check: whatever
+  // its token, nothing but `teardown` may act as it.
+  if (opts.allowIntegration !== true) refuseRetiredIntegration(profile);
   // THE TOKEN IS CHECKED WHERE IT IS LOADED, not only where it was minted.
   //
   // api.ts checks the token `POST /v1/auth` answers with, on the reasoning
@@ -547,7 +563,7 @@ export function loadProfile(name: string): Profile {
   // error message is for it never to reach the header that composes it.
   //
   // AUTH, not USAGE or ERROR: this is the "credentials are dead, a human must
-  // re-pair" case exactly (C5) — nothing about the command line is wrong, and
+  // act" case exactly — nothing about the command line is wrong, and
   // no retry can help, so a cron wrapper needs the code that means "stop and
   // page someone" rather than the one that means "try again".
   //
@@ -563,12 +579,10 @@ export function loadProfile(name: string): Profile {
   //
   // AND IT COSTS THE TOKEN, NOT THE ACCOUNT. The refusal is `UnusableTokenError`
   // rather than a bare CliError, and it carries the record with the credential
-  // emptied, because the previous shape of this line destroyed state it was
-  // never about: `tryLoadProfile` read the refusal as "no profile", and the
-  // re-registration the remedy names then wrote a profile with no
-  // `ownerUserId`, silently unbinding a paired integration on this machine.
-  // The remedy below is now the WHOLE remedy — nothing else is required, and
-  // it must stay that way or this sentence has to grow.
+  // emptied, so a caller that reads the refusal as "no profile" cannot go on
+  // to rewrite the record without what it held (see `UnusableTokenError`).
+  // The remedy below is the WHOLE remedy — nothing else is required, and it
+  // must stay that way or this sentence has to grow.
   //
   // …AND THIS FILE NO LONGER SAYS WHAT THE REMEDY IS. It says what is WRONG,
   // which is the part it knows: a stored token that cannot be a header value.
@@ -647,8 +661,8 @@ export function normalizeUserId(value: string): string {
  * built `$TACENDUM_HOME/01ARZ.../profile.json`, found nothing, and reported
  * `no profile for "01ARZ..." — run: cli register 01ARZ...`, which is advice
  * that would have created a SECOND ACCOUNT named after the recipient. That is
- * not a product: an integration is handed a 26-char code out of the app and
- * has nothing local about the person it is notifying.
+ * not a product: a sender is often handed a 26-char code out of the app and
+ * has nothing local about the person it is writing to.
  *
  * The wire has always been ULID-addressed end to end (`SendFrame.to`); only
  * the command line refused to let one in.
@@ -703,5 +717,12 @@ export function resolveRecipient(peer: string): string {
   // function wants is the userId, and refusing to address a recipient because
   // of a credential nobody here will present is a refusal about the wrong
   // thing.
+  //
+  // THE CLASS THE PROFILE HOLDS IS NOT LOST HERE. Resolution stays a lookup —
+  // `room remove`, `safety` and `trust` must still reach an agent account — and
+  // every outbound check asks `outboundRestrictions` (retired-agents.ts), which
+  // reads every profile in this home, an account directory that is a link to
+  // one kept elsewhere included. So a recipient named here is refused exactly
+  // as the same account named by its id.
   return loadProfileFacts(peer).userId;
 }

@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { Pressable, StyleSheet, Text } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useTheme } from '../theme';
 
 /**
@@ -24,8 +24,10 @@ export interface CallLogRowData {
 
 export interface CallLogRowProps {
   row: CallLogRowData;
-  /** Tapping places a new call of the same kind to the same peer. */
-  onRedial(kind: 'audio' | 'video'): void;
+  /** Tapping places a new call of the same kind to the same peer. Absent
+   * where no call can be placed (a conversation that sends nothing): the row
+   * is then a plain record, with nothing to tap. */
+  onRedial?: (kind: 'audio' | 'video') => void;
 }
 
 /**
@@ -96,13 +98,8 @@ export function CallLogRow({ row, onRedial }: CallLogRowProps): React.JSX.Elemen
   // distinguish the colours loses nothing.
   const tone = row.missed ? theme.color.danger : theme.color.inkMuted;
 
-  return (
-    <Pressable
-      onPress={() => onRedial(row.kind)}
-      accessibilityRole="button"
-      accessibilityLabel={duration ? `${label}, ${duration}. Call back.` : `${label}. Call back.`}
-      style={({ pressed }) => [styles.row, pressed && { backgroundColor: theme.color.pineWashFaint }]}
-    >
+  const content = (
+    <>
       <Text style={[styles.glyph, { color: tone }]} accessibilityElementsHidden importantForAccessibility="no">
         {callGlyph(row)}
       </Text>
@@ -110,6 +107,27 @@ export function CallLogRow({ row, onRedial }: CallLogRowProps): React.JSX.Elemen
         {label}
       </Text>
       {duration !== null && <Text style={styles.duration}>{duration}</Text>}
+    </>
+  );
+  if (!onRedial) {
+    return (
+      <View
+        accessible
+        accessibilityLabel={duration ? `${label}, ${duration}.` : `${label}.`}
+        style={styles.row}
+      >
+        {content}
+      </View>
+    );
+  }
+  return (
+    <Pressable
+      onPress={() => onRedial(row.kind)}
+      accessibilityRole="button"
+      accessibilityLabel={duration ? `${label}, ${duration}. Call back.` : `${label}. Call back.`}
+      style={({ pressed }) => [styles.row, pressed && { backgroundColor: theme.color.pineWashFaint }]}
+    >
+      {content}
     </Pressable>
   );
 }

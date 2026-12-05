@@ -41,9 +41,6 @@ import {
 } from '../safety';
 import { useTheme } from '../theme';
 import { Avatar } from '../ui/Avatar';
-import { apiCrewAdopt, apiIntegrationRevoke } from '../api';
-import { MACHINE_COPY as MACHINE, machineFailureCopy } from '../machine';
-import { currentToken } from '../reauth';
 import {
   IdentityRow,
   InlineError,
@@ -53,8 +50,6 @@ import {
   ScreenHeader,
   TextAction,
 } from '../ui/primitives';
-import { InfoDisclosure } from '../ui/InfoDisclosure';
-import { AiAgentSection } from '../ui/AiAgentSection';
 import { QuietRoom } from '../ui/QuietRoom';
 import { useCoalescedSubscribe } from '../ui/useCoalescedSubscribe';
 import { VaultSection } from '../ui/VaultSection';
@@ -187,11 +182,10 @@ const RELAY = {
       `You and ${who} have connected before, so calls connect directly.`,
   },
   /**
-   * The price of each answer, in the open rather than behind an ⓘ. This screen
-   * puts teaching copy behind a disclosure when it explains the LIMITS of
-   * something already chosen (the machine section); the cost of a choice has
-   * to be readable before the finger moves, which is the rule the Settings
-   * relay note follows too.
+   * The price of each answer, in the open rather than behind an ⓘ. Teaching
+   * copy may sit behind a disclosure when it explains the LIMITS of something
+   * already chosen; the cost of a choice has to be readable before the finger
+   * moves, which is the rule the Settings relay note follows too.
    */
   explain: (who: string, whoCap: string): string[] => [
     `A direct call connects faster and sounds better. It also shows ${who}’s device your IP address — roughly, where you are.`,
@@ -243,9 +237,9 @@ const PEER_DEVICES = {
 
 /**
  * A section's answer to the Android back button.
- * The two questions on this page that belong to sibling components publish
+ * A question on this page that belongs to a sibling component publishes
  * one of these into a ref the screen holds, so the screen's SINGLE back
- * handler can retire them in a stated order. `true` means this section had
+ * handler can retire it in a stated order. `true` means this section had
  * something open and dealt with the press; `false` means it had nothing and
  * the press belongs to whatever is asked next.
  */
@@ -276,6 +270,14 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
   const [blockedAt, setBlockedAt] = useState<number | null>(null);
   /** Agreed disappearing-message timer in seconds; 0 = off. Shared setting. */
   const [disappearSec, setDisappearSec] = useState(0);
+  /**
+   * Set when this account is recorded as an AI agent, which is sent nothing
+   * new: the timer is then this device's own setting, and the vault offers
+   * no save. Re-read on every notify, so it follows a withdrawn grant.
+   */
+  const [sendsNothing, setSendsNothing] = useState(
+    messaging.recognisedAgentSource(peerId) !== undefined,
+  );
   const [disappearFailed, setDisappearFailed] = useState(false);
   /** Blocking is a two-step commitment, never a single tap. */
   const [confirmingBlock, setConfirmingBlock] = useState(false);
@@ -317,15 +319,14 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
   confirmingSafetyRef.current = confirming;
   busyRef.current = busy;
   /**
-   * The two questions this file's SIBLING sections own — the report chooser
-   * (`step`) and the machine adopt/revoke (`confirming`) — are state this
-   * component cannot read. Each section publishes a closer here instead: a
-   * function that shuts whatever it has open and says whether it did. That
-   * keeps ONE listener on the screen, which is what lets the order below be
-   * a decision rather than an accident of which component mounted last.
+   * The question this file's SIBLING report section owns — its reason
+   * chooser (`step`) — is state this component cannot read. The section
+   * publishes a closer here instead: a function that shuts whatever it has
+   * open and says whether it did. That keeps ONE listener on the screen,
+   * which is what lets the order below be a decision rather than an accident
+   * of which component mounted last.
    */
   const closeReportRef = useRef<() => boolean>(NOTHING_OPEN);
-  const closeMachineRef = useRef<() => boolean>(NOTHING_OPEN);
 
   useEffect(() => {
     // Android Back dismisses one confirmation before leaving this profile.
@@ -334,9 +335,9 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
     // priority does not depend on component effect or mount order.
     //
     // Several sections may be open. Close the report chooser first because
-    // it holds only reselectable chips and has sent nothing; then the machine
-    // pairing question, the safety comparison, and the relationship block.
-    // This orders section-specific commitments before the broader ones.
+    // it holds only reselectable chips and has sent nothing; then the safety
+    // comparison, and the relationship block. This orders section-specific
+    // commitments before the broader ones.
     //
     // Each closer consumes Back while its own write is busy, matching its
     // disabled Cancel control. Safety and block confirmations use the same
@@ -350,7 +351,6 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
       'hardwareBackPress',
       () => {
         if (closeReportRef.current()) return true;
-        if (closeMachineRef.current()) return true;
         if (confirmingSafetyRef.current) {
           if (busyRef.current) return true;
           setConfirming(false);
@@ -388,11 +388,6 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
   const [pairRecords, setPairRecords] = useState<Map<string, db.PeerPairSafetyRow>>(
     new Map(),
   );
-  /** Source-backed integration facts only. A historical machine marker is
-   * not enough to claim current configured capabilities or usage. */
-  const [aiState, setAiState] = useState<db.AiAgentStateRow | null>(null);
-  const [aiNotifyPreference, setAiNotifyPreference] =
-    useState<db.AiNotifyPreferenceRow | null>(null);
 
   const refresh = useCallback(() => {
     const seq = ++refreshSeq.current;
@@ -414,25 +409,10 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
       .then(setSafety)
       .catch(() => setSafety(null));
     setBlocked(messaging.isPeerBlocked(peerId));
+    setSendsNothing(messaging.recognisedAgentSource(peerId) !== undefined);
     // The database, not messaging's enforcement Set: the Set is empty in a
     // duress session, where the decoy workspace's own rows are the truth.
     void db.getBlockedAt(peerId).then(setBlockedAt, () => {});
-    void db.getAiAgentState(peerId).then(
-      value => {
-        if (seq === refreshSeq.current) setAiState(value);
-      },
-      () => {
-        if (seq === refreshSeq.current) setAiState(null);
-      },
-    );
-    void db.getAiNotifyPreference(peerId).then(
-      value => {
-        if (seq === refreshSeq.current) setAiNotifyPreference(value);
-      },
-      () => {
-        if (seq === refreshSeq.current) setAiNotifyPreference(null);
-      },
-    );
     // Re-read on every notify, so the standing warning leaves the moment a
     // reconcile finally rewrites the mirror — and arrives if one fails.
     setBlockPartial(messaging.isBlockNotificationMirrorStale());
@@ -481,8 +461,6 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
     setAccepted(false);
     setNickSaved(false);
     setIdCopied(false);
-    setAiState(null);
-    setAiNotifyPreference(null);
   }, [peerId]);
 
   // The two notices' timers go with the screen, or with the peer they were
@@ -868,16 +846,6 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
               </Text>
             ) : null}
           </View>
-
-          {/* AI workflows are the primary purpose of a source-backed agent
-              connection, so they follow the identity the owner just opened.
-              Ordinary contacts have no aiState and retain the longstanding
-              profile order with no empty section inserted. */}
-          <AiAgentSection
-            peerId={peerId}
-            state={aiState}
-            preference={aiNotifyPreference}
-          />
 
           <View style={styles.nickname}>
             <Text style={[t.type.utilityLabel, { color: t.color.inkMuted }]}>
@@ -1393,16 +1361,27 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
                 {COPY.timerWhileBlocked}
               </Text>
             ) : null}
-            <Text
-              style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkMuted }]}
-            >
-              {DISAPPEAR.shared}
-            </Text>
-            <Text
-              style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkMuted }]}
-            >
-              {DISAPPEAR.limit}
-            </Text>
+            {sendsNothing ? (
+              <Text
+                style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkMuted }]}
+                testID="peer-disappear-this-device"
+              >
+                {DISAPPEAR.thisDeviceOnly}
+              </Text>
+            ) : (
+              <>
+                <Text
+                  style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkMuted }]}
+                >
+                  {DISAPPEAR.shared}
+                </Text>
+                <Text
+                  style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkMuted }]}
+                >
+                  {DISAPPEAR.limit}
+                </Text>
+              </>
+            )}
             {disappearFailed ? (
               <InlineError message={DISAPPEAR.failed} testID="peer-disappear-error" />
             ) : null}
@@ -1420,15 +1399,8 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
             meUserId={me.userId}
             who={who}
             blockedAt={blockedAt}
+            readOnly={sendsNothing}
           />
-
-          {/* Machines (crew-chat). Between the vault and blocking on purpose:
-              blocking stays the terminal section (the comment above records
-              why), and this section is for a MINORITY of contacts — the app
-              cannot know which, because the server refuses to enumerate a
-              crew even to its owner, so the section says who it is for and
-              lets the server's own refusals answer for everyone else. */}
-          <MachineSection peerId={peerId} closerRef={closeMachineRef} />
 
           {/* Reporting, placed ABOVE blocking and never inside it. The two are
               different remedies and the order says which is which: blocking
@@ -1640,18 +1612,6 @@ function SafetyGrid({
 }
 
 /**
- * The machine actions (adopt into crew / revoke), server-answered.
- *
- * Its own component with its own state, VaultSection-style: the main screen
- * needs to know nothing about crews. Both actions confirm first with three
- * controls (a question with only two answers and no exit is a trap — the
- * blocking section's rule), disable while in flight, and report EXACTLY what
- * the server answered: success copy keeps the server's adopted-or-already
- * collapse, failure copy keeps its refusal collapse, and the network-failure
- * sentence is deliberately identical to what a duress session's transport
- * guard produces.
- */
-/**
  * Reporting.
  *
  * Reports contain an account and category by default. Message text requires
@@ -1724,7 +1684,7 @@ function ReportSection({
   }, [peerId, reason]);
 
   return (
-    <View style={styles.machine} testID="peer-report">
+    <View style={styles.report} testID="peer-report">
       <Text
         accessibilityRole="header"
         style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
@@ -1893,9 +1853,9 @@ function ReportSection({
 }
 
 /**
- * The per-person relay control. Its own component with its own state,
- * MachineSection-style, so the screen's `refresh` — which re-runs on every
- * arriving envelope — has no way to stomp a choice mid-write.
+ * The per-person relay control. Its own component with its own state, so
+ * the screen's `refresh` — which re-runs on every arriving envelope — has no
+ * way to stomp a choice mid-write.
  *
  * READ ONCE PER PEER, for that same reason. Nothing a message can carry
  * changes either value: the memory changes only here, and `hasConnectedCallWith`
@@ -2041,168 +2001,6 @@ function RelaySection({
   );
 }
 
-function MachineSection({
-  peerId,
-  closerRef,
-}: {
-  peerId: string;
-  closerRef: SectionCloser;
-}) {
-  const t = useTheme();
-  const [confirming, setConfirming] = useState<'adopt' | 'revoke' | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
-
-  // Same as ReportSection above: the adopt/revoke question is this
-  // component's state, and the screen's single back handler reaches it
-  // through this closer. Its own Cancel is `disabled={busy}` while the
-  // server call is in flight, so the press is refused there too.
-  closerRef.current = () => {
-    if (confirming === null) return false;
-    if (busy) return true;
-    setConfirming(null);
-    return true;
-  };
-  useEffect(() => {
-    const ref = closerRef;
-    return () => {
-      ref.current = NOTHING_OPEN;
-    };
-  }, [closerRef]);
-
-  const act = useCallback(
-    async (which: 'adopt' | 'revoke') => {
-      setBusy(true);
-      setNote(null);
-      try {
-        const token = await currentToken();
-        if (!token) throw new Error('no session');
-        if (which === 'adopt') await apiCrewAdopt(token, peerId);
-        else await apiIntegrationRevoke(token, peerId);
-        // The one moment the app KNOWS (rule in machine.ts): a 204
-        // from either owner-called route is the server confirming this peer
-        // is a machine this account paired. Revoke additionally records the
-        // retired lifecycle and burns its approval rows in one transaction;
-        // unlike the historical badge hint, that safety fact is not
-        // best-effort. Refusals never reach this line, so they change neither.
-        if (which === 'adopt') {
-          await db.recordMachinePeer(peerId, Date.now()).catch(() => {});
-        } else {
-          await db.recordMachineRevoked(peerId, Date.now());
-        }
-        // Sibling sync 'machines': siblings hear the machine roster moved —
-        // what lets a surviving device name a revoked sibling's agents.
-        void messaging.syncMachinePeers();
-        setNote({ tone: 'ok', text: which === 'adopt' ? MACHINE.adopted : MACHINE.revoked });
-        setConfirming(null);
-      } catch (err) {
-        setNote({ tone: 'err', text: machineFailureCopy(err) });
-      } finally {
-        setBusy(false);
-      }
-    },
-    [peerId],
-  );
-
-  return (
-    <View style={styles.machine} testID="peer-machine">
-      <Text
-        accessibilityRole="header"
-        style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
-      >
-        {MACHINE.title}
-      </Text>
-      {/* Keep both data-sharing disclosures above the actions in the idle
-          and confirmation states so they remain visible throughout adoption.
-          Placing them inside the confirmation branch or below the buttons
-          would let someone begin the action before reading what it shares. */}
-      <Text
-        style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkBody }]}
-        testID="peer-machine-ai"
-      >
-        {MACHINE.agentIsAI}
-      </Text>
-      <Text
-        style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkBody }]}
-        testID="peer-machine-disclosure"
-      >
-        {MACHINE.disclosure}
-      </Text>
-      <InfoDisclosure
-        label={MACHINE.explainLabel}
-        lines={MACHINE.explain}
-        testID="peer-machine-info"
-      />
-      {confirming === null ? (
-        <>
-          <TextAction
-            label={MACHINE.adopt}
-            onPress={() => {
-              setNote(null);
-              setConfirming('adopt');
-            }}
-            disabled={busy}
-            testID="peer-machine-adopt"
-          />
-          <OutlineButton
-            label={MACHINE.revoke}
-            tone="warning"
-            onPress={() => {
-              setNote(null);
-              setConfirming('revoke');
-            }}
-            disabled={busy}
-            testID="peer-machine-revoke"
-            style={styles.action}
-          />
-        </>
-      ) : (
-        <View style={styles.confirm}>
-          <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
-            {confirming === 'adopt' ? MACHINE.adoptConfirmQuestion : MACHINE.revokeConfirmQuestion}
-          </Text>
-          {confirming === 'adopt' ? (
-            <TextAction
-              label={MACHINE.adoptConfirm}
-              onPress={() => void act('adopt')}
-              disabled={busy}
-              testID="peer-machine-adopt-confirm"
-            />
-          ) : (
-            <OutlineButton
-              label={MACHINE.revokeConfirm}
-              tone="warning"
-              onPress={() => void act('revoke')}
-              disabled={busy}
-              testID="peer-machine-revoke-confirm"
-              style={styles.action}
-            />
-          )}
-          <View style={styles.confirmOut}>
-            <TextAction
-              label={MACHINE.cancel}
-              onPress={() => setConfirming(null)}
-              disabled={busy}
-              testID="peer-machine-cancel"
-            />
-          </View>
-        </View>
-      )}
-      {note !== null &&
-        (note.tone === 'err' ? (
-          <InlineError message={note.text} testID="peer-machine-error" />
-        ) : (
-          <Text
-            style={[t.type.compactBody, { color: t.color.inkBody }]}
-            testID="peer-machine-ok"
-          >
-            {note.text}
-          </Text>
-        ))}
-    </View>
-  );
-}
-
 // Shared action components keep button padding and disabled states consistent
 // across screens.
 
@@ -2230,7 +2028,7 @@ const styles = StyleSheet.create({
   blocking: { marginTop: 28 },
   deviceRow: { marginTop: 12 },
   pairActions: { flexDirection: 'row', alignItems: 'center', marginLeft: -8 },
-  machine: { marginTop: 28 },
+  report: { marginTop: 28 },
   statusRow: { flexDirection: 'row', alignItems: 'center', marginTop: 8 },
   statusRule: {
     width: 3,

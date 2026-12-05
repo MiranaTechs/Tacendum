@@ -2,14 +2,14 @@
  * SETTLED AND DISABLED STOP BEING OPACITY.
  *
  * `primitives.tsx:173` states the rule the whole product keeps: "Disabled is
- * a recessed surface, never opacity." `ApprovalCard.tsx:312-318` removed the
- * exact line this lane still carried, measured the settled status line it
- * produced at ≈2.8:1 — under the 4.5:1 AA floor — and named it "the CallTile
- * rule". CallTile still had `settled: { opacity: 0.66 }`; the picker's full
- * rows and the control bar's disabled buttons had the same thing in the
+ * a recessed surface, never opacity." Opacity fails that rule in practice:
+ * at `opacity: 0.66` a settled status line measures about 2.8:1, under the
+ * 4.5:1 AA floor. These tests hold CallTile's settled leg, the picker's full
+ * rows and the control bar's disabled buttons to the rule, whether the style
+ * is written as a plain object or in the
  * ternary form.
  *
- * State recedes here the way it recedes in ApprovalCard: muted INK on the
+ * State recedes here instead of dimming: muted INK on the
  * words, a soft edge on the box, and the status line still saying the word —
  * so the distinction is never colour alone, and dimming never drags a
  * legible pairing under the contrast floor.

@@ -43,7 +43,6 @@ import {
   type SettingsSlot,
 } from '@tacendum/shared/group-fold';
 import {
-  GroupConsentEnvelope,
   GroupDelEnvelope,
   GroupHistoryEnvelope,
   GroupMessageEnvelope,
@@ -52,7 +51,6 @@ import {
   GroupSettingsEnvelope,
   isGroupTcm,
 } from '@tacendum/shared/group-envelope';
-import { roomAiAuthorIds } from './msglog.js';
 import {
   MENTION_NAME_MAX,
   UNSUPPORTED_TEXT,
@@ -64,7 +62,6 @@ import {
 } from './render.js';
 import { FileGroupStore } from './rooms.js';
 import { FileStores } from './stores.js';
-import { readProfile } from './profile.js';
 
 /**
  * Inner kinds that are NOT conversation inside a room, mirrored from the
@@ -135,14 +132,6 @@ export function personLabel(names: MentionNames, id: string): string {
   return clean === '' || /^(you|them)$/i.test(clean) ? id : clean;
 }
 
-/**
- * The §5.3 message-id grammar — 26 characters of Crockford base32, the same
- * alphabet `room-commands.ts:ROOM_REF_RE` reads either half of a room content
- * ref in. Mirrored rather than imported on `ROOM_REF_RE`'s own terms (one
- * shape, two readers, drift made visible by test); `packages/cli/test/
- * gate.rounds.test.ts` compares this source against the shared mirror.
- */
-const ROOM_M_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 
 /**
  * The room label every line leads with: the stored name when the room has
@@ -163,40 +152,6 @@ function parseJson(body: string): unknown {
     return JSON.parse(body) as unknown;
   } catch {
     return undefined;
-  }
-}
-
-/**
- * THE AGENT-SIDE WALL: v1 agents ride ONLY in rooms their owner created —
- * "its CLI must room accept, which only its owner operates" — so a client
- * running AS a bound integration refuses to anchor a room from anyone but
- * that owner. Previously the server enforced this for free (no non-owner
- * frame could reach an agent's inbox at all); a consent edge now opens the
- * inbox, so the wall must be the client's own.
- *
- * The answer is who may anchor: the profile's `ownerUserId` when this
- * client IS an integration (`accountClass`, set at birth and recorded in
- * the profile — profile.ts), `null` for a human client (no wall — humans
- * accept invites from anyone, today's behaviour untouched). FAIL CLOSED
- * for the agent: an integration whose profile names no owner (unbound)
- * anchors NOTHING — an agent with no owner has no rooms. Residual, stated:
- * a profile that cannot be READ answers `null` (no wall) rather than
- * refusing, because the class question is unanswerable without it and
- * refusing would change human-client behaviour on the same failure — the
- * window is a profile that read fine when inbound started and tore before
- * this frame, local corruption the room file shares anyway.
- */
-function roomAnchorAuthority(client: string): string | null | undefined {
-  try {
-    const read = readProfile(client);
-    if (read.kind !== 'ok') return null;
-    const p = read.profile as { accountClass?: unknown; ownerUserId?: unknown };
-    if (p.accountClass !== 'integration') return null;
-    return typeof p.ownerUserId === 'string' && p.ownerUserId !== ''
-      ? p.ownerUserId
-      : undefined;
-  } catch {
-    return null;
   }
 }
 
@@ -275,25 +230,6 @@ function renderGroupBody(
       const parsed = GroupNewEnvelope.safeParse(raw);
       if (!parsed.success) return unsupported(declared);
       const env = parsed.data;
-      // THE AGENT-SIDE WALL (see roomAnchorAuthority): a client running
-      // as a bound integration anchors rooms from its OWNER alone — a
-      // consented stranger's grp.new must not build a room inside the
-      // agent's client (v1: agents ride only in rooms their owner created).
-      // Refused LOUDLY and attributed (the roster arm's declined shape,
-      // never a silent drop): the refusal is the record the operator audits,
-      // it spools nothing (maySpool admits no grp.new text), and it applies
-      // nothing — an unanchored gid stays unanchored, so the sender's
-      // follow-up grp.msg traffic renders as silence, not as a room.
-      const anchorOwner = roomAnchorAuthority(client);
-      if (anchorOwner !== null && from !== anchorOwner) {
-        return {
-          tcm: declared,
-          carrier: false,
-          text:
-            '[tried to start a room on this agent — refused: this agent joins only ' +
-            'rooms its owner starts]',
-        };
-      }
       const store = FileGroupStore.load(client, env.g);
       const result = applyGroupNew(
         store,
@@ -516,12 +452,6 @@ function renderGroupBody(
         // refuses it the label.
         const relayer = personLabel(names, from);
         const whose = relayer === 'you' ? 'your' : `${relayer}’s`;
-        // NO `detail` HERE, deliberately (covers `grp.msg`
-        // only): a relayed entry is an unauthenticated claim about a third
-        // party's words, and this arm answers it with ONE framed sentence
-        // that carries the caveat. A detail is shown on its own, away from
-        // that frame, so relaying one would strip the only thing making the
-        // claim honest — and it would do it to the longest text on the path.
         return {
           tcm: declared,
           carrier: false,
@@ -547,72 +477,10 @@ function renderGroupBody(
       };
     }
     case 'grp.consent': {
-      // The member-consent announcement: a member
-      // narrating their OWN sharing stance toward one agent, so a CLI reader
-      // in a mixed room sees the sentence rather than an unsupported notice.
-      // A SOVEREIGN self-statement — the subject is the authenticated writer,
-      // carried by the caller's [from] prefix (the roster case's rule), never
-      // a payload field. Rendered only where there is a room surface AND the
-      // writer is a current member; a non-member cannot narrate a room they
-      // are not in.
-      const parsed = GroupConsentEnvelope.safeParse(raw);
-      if (!parsed.success) return unsupported(declared);
-      const env = parsed.data;
-      const store = FileGroupStore.load(client, env.g);
-      const owner = store.getOwner();
-      if (owner === undefined || !store.isPresent()) return silent(declared);
-      const fold = foldRoster(owner, store.listSlots(), ownerOnlyPolicy);
-      if (verdictFor(fold, from) !== 'in') return silent(declared);
-      // SUBJECT GATE — parity with the app's handleGroupConsent drop
-      // (app/src/messaging.ts): a stance renders only when
-      // `a` is an AGENT-CLASS member of this room, because a stance about a
-      // non-agent account is meaningless and a spoof vector — a modified
-      // client could otherwise name an arbitrary account and mint a
-      // misleading line ("Mallory isn't sharing with Bob").
-      //
-      // Until the roster-class upgrade the CLI could enforce only co-membership (its
-      // known residual: it held no room-scoped agent-class signal at this
-      // seam, so a stance about a non-agent CO-MEMBER still rendered). The
-      // roster-class upgrade closed that: the signal is now the same
-      // marker-OR-class pair the app reads — the fold's `classes` (the
-      // owner's authoritative roster write) ∨ the spool's AI-marked authors
-      // (`roomAiAuthorIds`, the one reader of the msglog `ai` field).
-      // Membership stays the floor beneath both.
-      //
-      // THE CLASS-LESS FALLBACK: the strict gate
-      // applies only once the fold carries ANY class. In a room with no
-      // class at all — a fresh-CLI or old-build owner who never emitted
-      // `ic`/`c` — the agent pre-consent structurally cannot have spoken to
-      // this client either (the server refuses those legs), so member ∧
-      // (class ∨ marker) would silence EVERY legitimate stance: the consent
-      // deadlock shape again, at the render seam. There the earlier
-      // member-only ceiling stands instead. The tradeoff, plainly: such a
-      // room keeps the old spoof surface (a stance naming a human co-member
-      // renders) in exactly the rooms that always had it, and the first
-      // class write the owner emits closes it for good. Liveness of a
-      // load-bearing fact was ruled to outweigh a spoof the room's own
-      // history already priced in.
-      if (verdictFor(fold, env.a) !== 'in') return silent(declared);
-      const anyClass = Object.values(fold.classes).some(
-        cls => cls === 'integration',
-      );
-      if (
-        anyClass &&
-        fold.classes[env.a] !== 'integration' &&
-        !roomAiAuthorIds(client, env.g).has(env.a)
-      ) {
-        return silent(declared);
-      }
-      const label = roomLabel(store);
-      const agent = personLabel(names, env.a);
-      return {
-        tcm: declared,
-        carrier: false,
-        text:
-          env.s === 'share'
-            ? `[${label}] [is sharing with ${agent}]`
-            : `[${label}] [isn’t sharing with ${agent}]`,
-      };
+      // A member's sharing stance toward an agent, which builds up to 34
+      // still send. This client no longer grants or shows consent: the
+      // frame is acknowledged upstream and changes nothing here.
+      return silent(declared);
     }
     default:
       return unsupported(declared);
@@ -671,29 +539,11 @@ function renderRoomMessage(
     // The inner reply's route survives the wrapper.
     ...(inner.ref ? { ref: inner.ref } : {}),
     ...(inner.ofs ? { ofs: inner.ofs } : {}),
-    //the inner answer's DETAIL rides the wrapper exactly as
-    // its `ref` does, and for the same reason — the wrapper is where a room
-    // message's inner fields go to die if nobody carries them up (the room
-    // reply's accepted ref died here once already). Carried RAW: the room
-    // label prefixes `text` because that is the line a terminal prints, and
-    // prefixing the detail too would put the room's name inside a body that
-    // is shown on its own, under the brief that already names the room.
-    ...(inner.detail ? { detail: inner.detail } : {}),
     // The room trigger metadata: the room id, and the inner
     // mention's structured mentions-self flag riding the wrapper exactly as
     // the inner reply's ref does — this is the ONLY place env.g is in scope
     // at render time, so this is where the spool learns it.
     grp: env.g,
-    //the room message id, the second half of the §5.3
-    // compound row key `${from}.${env.m}`. Here for `grp`'s exact reason —
-    // this is the only place `env.m` is in scope at render time — and
-    // shape-checked HERE as well as at the schema: `GroupMessageEnvelope.m`
-    // is `Ulid`, so this is a belt over the schema's braces, and the belt is
-    // what makes the field's grammar true of the spool even if a future
-    // caller renders a hand-built envelope. A malformed `m` yields no field,
-    // and no field means the rounds composer falls back to bare text
-    // (`ref-unavailable`) rather than composing a guessed ref.
-    ...(ROOM_M_RE.test(env.m) ? { rm: env.m } : {}),
     ...(inner.men ? { men: true } : {}),
     // The Art. 50 marker rides the grp.msg WRAPPER (group-envelope.ts),
     // so an AI-marked wrapper names this author an agent of the room. The

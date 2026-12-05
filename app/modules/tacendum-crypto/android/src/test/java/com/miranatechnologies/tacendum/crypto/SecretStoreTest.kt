@@ -106,6 +106,60 @@ class SecretStoreTest {
     store.delete("never-written")
   }
 
+  // --- delete also removes a copy an interrupted write left staged ---
+
+  @Test
+  fun deleteRemovesAStagedCopy() {
+    // A crash between a write's staged copy and its rename leaves a sealed
+    // value in tmp/. Deleting the key must remove that copy with the value,
+    // or the bytes outlive the delete.
+    val root = tempRoot()
+    val store = freshStore(root)
+    store.set("staged.secret", "value-before-delete")
+    val value = File(File(root, "values"), "staged.secret")
+    val staged = File(File(root, "tmp"), "staged.secret")
+    value.copyTo(staged)
+    store.delete("staged.secret")
+    assertFalse("the value file is gone", value.exists())
+    assertFalse("the staged copy is gone", staged.exists())
+    assertEquals("", store.get("staged.secret"))
+  }
+
+  @Test
+  fun deleteWithOnlyAStagedCopySucceeds() {
+    // The value was never renamed into place: only the staged copy exists.
+    val root = tempRoot()
+    val store = freshStore(root)
+    val tmp = File(root, "tmp")
+    assertTrue(tmp.mkdirs())
+    val staged = File(tmp, "staged.secret")
+    staged.writeBytes(ByteArray(40) { 0x41 })
+    store.delete("staged.secret")
+    assertFalse("the staged copy is gone", staged.exists())
+    assertEquals("", store.get("staged.secret"))
+  }
+
+  @Test
+  fun deleteLeavesOtherKeysReadable() {
+    val root = tempRoot()
+    val store = freshStore(root)
+    store.set("staged.secret", "value-before-delete")
+    store.set("authToken", "bearer-0123456789")
+    store.set("lock.passcode", "482913")
+    val tmp = File(root, "tmp")
+    File(File(root, "values"), "staged.secret").copyTo(File(tmp, "staged.secret"))
+    // Another key's staged copy belongs to that key, not to this delete.
+    val otherStaged = File(tmp, "authToken")
+    File(File(root, "values"), "authToken").copyTo(otherStaged)
+    store.delete("staged.secret")
+    assertEquals("bearer-0123456789", store.get("authToken"))
+    assertEquals("482913", store.get("lock.passcode"))
+    assertTrue("only the deleted key's staged copy is removed", otherStaged.isFile)
+    // The store's key is untouched: a value written after the delete reads back.
+    store.set("staged.secret", "written-again")
+    assertEquals("written-again", store.get("staged.secret"))
+  }
+
   @Test
   fun distinctKeysAreIndependent() {
     val store = freshStore()

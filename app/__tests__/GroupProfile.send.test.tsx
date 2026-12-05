@@ -167,6 +167,16 @@ function bindRealEngine(): void {
 
 const q = (sql: string, ...args: unknown[]): Row[] =>
   engine.prepare(sql).all(...args);
+/** A machine this device recorded (the `machine_peers` row an earlier
+ * build wrote when the server confirmed it), seeded straight into the store:
+ * this build writes that table only when a Disconnect is confirmed. */
+const recordMachine = (id: string, at: number): void => {
+  q(
+    'INSERT INTO machine_peers (peerId, learnedAt) VALUES (?, ?) ON CONFLICT(peerId) DO NOTHING',
+    id,
+    at,
+  );
+};
 
 // --- ids --------------------------------------------------------------------
 
@@ -449,47 +459,55 @@ describe('the sequence lane — the screen reserves the WRITER lane, distinguish
 // ---------------------------------------------------------------------------
 
 describe('the roster-write class through the screen', () => {
-  test('an owner Add of a RECORDED machine: c on the roster write, ic on the invite snapshot, class on the slot', async () => {
+  test('an owner Add never offers an account this phone recorded as a machine', async () => {
     const groupId = await makeRoom([CARA]);
     await db.upsertChat(BEN, 'Claude · laptop');
-    await db.recordMachinePeer(BEN, Date.now());
+    recordMachine(BEN, Date.now());
     const tree = await renderProfile({ groupId });
     await press(tree, 'room-add');
-    await press(tree, `room-add-${BEN}`);
-    await settle(() => composedFor().size >= 2);
-
-    const legs = composedFor();
-    // The brand-new member's own leg is the grp.new snapshot — it carries ic,
-    // so the added agent's own client (and any snapshot-folder) learns too.
-    const invite = legs.get(BEN)!;
-    expect(invite.tcm).toBe('grp.new');
-    expect(invite.ic).toEqual([BEN]);
-    // The standing member's leg is the roster write carrying c.
-    const roster = legs.get(CARA)!;
-    expect(roster.tcm).toBe('grp.roster');
-    expect(roster.c).toBe('integration');
-    // And this phone's own slot is classed.
     expect(
-      q(
-        `SELECT class FROM group_members WHERE groupId = ? AND memberId = ? AND writerId = ?`,
-        groupId,
-        BEN,
-        ME,
-      ),
-    ).toEqual([{ class: 'integration' }]);
+      tree.root.findAll(n => n.props.testID === `room-add-${BEN}`),
+    ).toHaveLength(0);
+    expect(composedFor().size).toBe(0);
+  });
+
+  test('an owner Add never offers an agent the user shares with, nor one a linked device recorded', async () => {
+    const groupId = await makeRoom([CARA]);
+    const SHARED = '01SHARED000000000000000000';
+    const SIBLINGS = '01S1BMACH1NE00000000000000';
+    await db.upsertChat(BEN, 'Ben');
+    await db.upsertChat(SHARED, 'Shared-with agent');
+    await db.upsertChat(SIBLINGS, 'Linked device machine');
+    await db.setAgentConsent(SHARED, 'consented', 1);
+    await db.replaceSiblingMachinePeers('01MYPAD0000000000000000000', [SIBLINGS], 1);
+    const tree = await renderProfile({ groupId });
+    await press(tree, 'room-add');
+    const offered = (id: string) =>
+      tree.root.findAll(n => n.props.testID === `room-add-${id}`).length > 0;
+    expect(offered(BEN)).toBe(true);
+    expect(offered(SHARED)).toBe(false);
+    expect(offered(SIBLINGS)).toBe(false);
   });
 
   test('an owner Add of a HUMAN to a room already holding a classed agent: the newcomer’s snapshot carries the EXISTING class', async () => {
-    // The core bootstrap scenario: the agent is in the room FIRST (classed
-    // at creation), the second human arrives LATER. That human's first fold is
-    // the grp.new snapshot minted here, so the fold's EXISTING classes must
-    // ride its `ic` (the fold-class disjunct of inviteIc) — the added member
-    // is unclassed, so the write's-own-`c` disjunct contributes nothing.
-    // Delete the fold-class disjunct and this reddens.
+    // The agent is in the room FIRST (classed at creation by an earlier
+    // build), the second human arrives LATER. That human's first fold is the
+    // grp.new snapshot minted here, so the fold's EXISTING classes must ride
+    // its `ic`: a newcomer still learns which members are agents.
     await db.upsertChat(BEN, 'Claude · laptop');
-    await db.recordMachinePeer(BEN, Date.now());
+    // Recorded as a machine only after the room holds it: the one way such a
+    // room arises now, since a recorded machine cannot be invited or added.
     const groupId = await makeRoom([BEN]);
-    // Precondition: the creation classed the agent on this phone's own slot.
+    recordMachine(BEN, Date.now());
+    // A room an earlier build created classed the agent on this phone's own
+    // slot; this build no longer classes anyone, so the slot is set here.
+    q(
+      `UPDATE group_members SET class = 'integration'
+       WHERE groupId = ? AND memberId = ? AND writerId = ?`,
+      groupId,
+      BEN,
+      ME,
+    );
     expect(
       q(
         `SELECT class FROM group_members WHERE groupId = ? AND memberId = ? AND writerId = ?`,
@@ -539,7 +557,227 @@ describe('the roster-write class through the screen', () => {
   });
 });
 
-describe('the announcement row — the real seam’s shape, not the old fake’s', () => {
+/**
+ * Who may join is decided when the Add is made, from the records as they
+ * are then: the list the picker drew can be older than a record that makes
+ * someone an AI agent (this phone's or a linked device's machine records,
+ * the room's own member classes, or the AI marker on their messages in this
+ * room). A refusal reserves nothing, applies nothing and sends nothing, and
+ * a record that cannot be read refuses rather than passing for "no agents".
+ */
+describe('who may join is checked when the Add is made', () => {
+  const DAN = pad('DAN');
+  // This file restores no spies on its own; these restore the ones below.
+  const spies: jest.SpyInstance[] = [];
+  const failRead = (
+    read: 'listRoomAgentAuthorIds' | 'listGroupMemberSlots' | 'listRecognisedAgents',
+  ): void => {
+    spies.push(jest.spyOn(db, read).mockRejectedValue(new Error('records unreadable')));
+  };
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+  });
+
+  /** Nothing about the newcomer reached the room: no slot of theirs, no
+   * writer-lane number spent past the room's own grp.new, no leg composed. */
+  function nothingAdded(groupId: string, id: string): void {
+    expect(
+      q(`SELECT memberId FROM group_members WHERE groupId = ? AND memberId = ?`, groupId, id),
+    ).toEqual([]);
+    expect(counters(groupId).writer).toBe(1);
+    expect(composedFor().size).toBe(0);
+    expect(outboxLegs()).toEqual([]);
+  }
+
+  /** The eligible person still joins, through the same picker. */
+  async function addPersonStillWorks(
+    tree: ReactTestRenderer.ReactTestRenderer,
+    groupId: string,
+  ): Promise<void> {
+    await press(tree, 'room-add');
+    await press(tree, `room-add-${EVE}`);
+    await settle(() => composedFor().has(EVE));
+    expect(
+      q(
+        `SELECT state, class FROM group_members WHERE groupId = ? AND memberId = ? AND writerId = ?`,
+        groupId,
+        EVE,
+        ME,
+      ),
+    ).toEqual([{ state: 'in', class: null }]);
+  }
+
+  /** Dan's messages in the room carried the AI label: an agent by the marker
+   * alone. */
+  async function markDan(groupId: string): Promise<void> {
+    await db.insertMessage({
+      msgId: `${DAN}.M1`,
+      peerId: groupId,
+      direction: 'in',
+      body: 'checked the build',
+      ts: Date.now(),
+      status: 'received',
+      authorId: DAN,
+      outsider: 1,
+      ai: 1,
+    });
+  }
+
+  /** A room an earlier build ran classed Dan on the owner's lane, and Dan
+   * has since left on his own: out of the room, an agent by the roster's
+   * class alone. */
+  function classDan(groupId: string): void {
+    q(
+      `INSERT INTO group_members (groupId, memberId, writerId, seq, state, updatedAt, class)
+       VALUES (?, ?, ?, 1, 'in', 1, 'integration')`,
+      groupId,
+      DAN,
+      ME,
+    );
+    q(
+      `INSERT INTO group_members (groupId, memberId, writerId, seq, state, updatedAt)
+       VALUES (?, ?, ?, 1, 'out', 1)`,
+      groupId,
+      DAN,
+      DAN,
+    );
+  }
+
+  const dansSlots = (groupId: string): Row[] =>
+    q(
+      `SELECT writerId, seq, state, class FROM group_members
+       WHERE groupId = ? AND memberId = ? ORDER BY writerId`,
+      groupId,
+      DAN,
+    );
+
+  async function openPicker(groupId: string): Promise<ReactTestRenderer.ReactTestRenderer> {
+    await db.upsertChat(DAN, 'Dan');
+    await db.upsertChat(EVE, 'Eve');
+    const tree = await renderProfile({ groupId });
+    await press(tree, 'room-add');
+    // The picker offered Dan as a person.
+    expect(tree.root.findAll(n => n.props.testID === `room-add-${DAN}`).length).toBeGreaterThan(0);
+    return tree;
+  }
+
+  test('recorded as a machine after the picker drew its list: refused with the reason, nothing reserved or sent, and a person can still be added', async () => {
+    const groupId = await makeRoom([CARA]);
+    const tree = await openPicker(groupId);
+    recordMachine(DAN, Date.now());
+    await press(tree, `room-add-${DAN}`);
+    await settle(errorShown(tree));
+
+    nothingAdded(groupId, DAN);
+    expect(renderedText(tree)).toContain(
+      'Tacendum no longer works with AI agents, so Dan can’t be added to this room.',
+    );
+    await addPersonStillWorks(tree, groupId);
+  });
+
+  test('a marker-only agent: AI-marked messages in this room after the picker drew its list refuse the Add', async () => {
+    const groupId = await makeRoom([CARA]);
+    const tree = await openPicker(groupId);
+    await markDan(groupId);
+    await press(tree, `room-add-${DAN}`);
+    await settle(errorShown(tree));
+
+    nothingAdded(groupId, DAN);
+    expect(renderedText(tree)).toContain(
+      'Tacendum no longer works with AI agents, so Dan can’t be added to this room.',
+    );
+    await addPersonStillWorks(tree, groupId);
+  });
+
+  test('a roster-only agent: a member class the room holds refuses the Add', async () => {
+    const groupId = await makeRoom([CARA]);
+    const tree = await openPicker(groupId);
+    classDan(groupId);
+    await press(tree, `room-add-${DAN}`);
+    await settle(errorShown(tree));
+
+    expect(
+      q(
+        `SELECT seq, state FROM group_members WHERE groupId = ? AND memberId = ? AND writerId = ?`,
+        groupId,
+        DAN,
+        ME,
+      ),
+    ).toEqual([{ seq: 1, state: 'in' }]);
+    expect(counters(groupId).writer).toBe(1);
+    expect(composedFor().size).toBe(0);
+    expect(renderedText(tree)).toContain(
+      'Tacendum no longer works with AI agents, so Dan can’t be added to this room.',
+    );
+  });
+
+  test.each([
+    ['a marker-only agent, with the AI markers on messages here unreadable', 'listRoomAgentAuthorIds', 'marker'],
+    ['a roster-only agent, with the member classes unreadable', 'listGroupMemberSlots', 'class'],
+    ['someone, with the recorded agents unreadable', 'listRecognisedAgents', 'none'],
+  ] as const)(
+    '%s, when Add is pressed: refused, nothing reserved or sent, and the screen says so',
+    async (_label, read, seed) => {
+      const groupId = await makeRoom([CARA]);
+      const tree = await openPicker(groupId);
+      if (seed === 'marker') await markDan(groupId);
+      if (seed === 'class') classDan(groupId);
+      const before = dansSlots(groupId);
+      failRead(read);
+      await press(tree, `room-add-${DAN}`);
+      await settle(errorShown(tree));
+
+      // No unclassed addition: Dan's slots are as they were, no writer-lane
+      // number was spent past the room's own grp.new, and no leg went out.
+      expect(dansSlots(groupId)).toEqual(before);
+      expect(counters(groupId).writer).toBe(1);
+      expect(composedFor().size).toBe(0);
+      expect(outboxLegs()).toEqual([]);
+      expect(renderedText(tree)).toContain(
+        'Tacendum couldn’t check whether Dan can join, so they weren’t added. Try again.',
+      );
+    },
+  );
+
+  test.each([
+    ['the AI markers on messages here', 'listRoomAgentAuthorIds'],
+    ['the recorded agents', 'listRecognisedAgents'],
+  ] as const)(
+    'a read of %s that fails when the picker opens offers nobody, and the screen says so',
+    async (_label, read) => {
+      const groupId = await makeRoom([CARA]);
+      await db.upsertChat(DAN, 'Dan');
+      failRead(read);
+      const tree = await renderProfile({ groupId });
+      await press(tree, 'room-add');
+      await settle(errorShown(tree));
+
+      expect(tree.root.findAll(n => n.props.testID === `room-add-${DAN}`)).toHaveLength(0);
+      expect(renderedText(tree)).toContain('Tacendum couldn’t check who can join this room. Try again.');
+      expect(renderedText(tree)).not.toContain(ROOM_COPY.addNobody);
+    },
+  );
+
+  test('removing a member succeeds even when the room agent records cannot be read', async () => {
+    const groupId = await makeRoom([CARA, BEN]);
+    recordMachine(BEN, Date.now());
+    failRead('listRoomAgentAuthorIds');
+    const tree = await renderProfile({ groupId });
+    await press(tree, `member-remove-${BEN}`);
+    await press(tree, `member-remove-confirm-${BEN}`);
+    await settle(() => composedFor().size > 0);
+    expect(
+      q(
+        `SELECT state FROM group_members WHERE groupId = ? AND memberId = ? AND writerId = ?`,
+        groupId,
+        BEN,
+        ME,
+      ),
+    ).toEqual([{ state: 'out' }]);
+  });
+});
+
+describe('the room announcement row records the author and sequence number', () => {
   test('a screen Remove lands ONE room-parented row carrying authorId and sq, and every leg points back at it', async () => {
     await db.upsertChat(BEN, 'Ben');
     await db.upsertChat(CARA, 'Cara');

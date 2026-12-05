@@ -52,8 +52,8 @@ function pendingRow(requestedAt: number): db.AccountIdentifierRow {
 
 beforeEach(() => {
   jest.useFakeTimers({ now: NOW_MS });
-  // The identifier-route pacing ledger (shared with the email legs since
-  // the gate pass) is module state on a trailing minute: every case starts
+  // The identifier-route pacing ledger (shared with the email legs) is
+  // module state on a trailing minute: every case starts
   // it empty, as it starts the state read's memory.
   accounts.clearIdentifierRoutePacing();
   invalidateIdentifierState();
@@ -64,6 +64,8 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
+// The first test in this file also pays for loading the screen's modules,
+// which on a busy machine can pass jest's default five seconds.
 test('a fresh pending row restores the address, the notice and the code field after a remount', async () => {
   jest.spyOn(db, 'loadAccountIdentifier').mockResolvedValue(pendingRow(NOW_MS - 60_000));
   const tree = await render(<AccountEmailScreen onBack={jest.fn()} />);
@@ -76,7 +78,7 @@ test('a fresh pending row restores the address, the notice and the code field af
   // The prefilled address arms the resend without retyping.
   expect(node(tree, 'account-email-request', 'onPress')!.props.disabled).toBe(false);
   tree.unmount();
-});
+}, 30_000);
 
 test('a pending row older than the code window is expired: no code field, resend still offered', async () => {
   jest.spyOn(db, 'loadAccountIdentifier').mockResolvedValue(
@@ -502,9 +504,9 @@ describe('the linked sibling (D2): the Email screen reads the account, not only 
   });
 });
 
-/* ── the gate pass (2026-10-08) ─────────────────────────────────────── */
+/* ── the account's own facts on the Email screen ───────────────────── */
 
-describe('the gate pass: the Email screen waits for the account, reads a replaced address, keeps its facts offline, checks the address and paces itself', () => {
+describe('the Email screen waits for the account, reads a replaced address, keeps its facts offline, checks the address and paces itself', () => {
   beforeEach(() => {
     invalidateIdentifierState();
   });

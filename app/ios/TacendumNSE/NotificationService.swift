@@ -44,8 +44,21 @@ import UserNotifications
  * — in every case the server's generic body is what appears.
  */
 final class NotificationService: UNNotificationServiceExtension {
+  private let deliveryLock = NSLock()
   private var contentHandler: ((UNNotificationContent) -> Void)?
-  private var fallback: UNMutableNotificationContent?
+  private var fallback: UNNotificationContent?
+  private var noticeStartedAt: Double = 0
+
+  private struct NoticeCoordinates {
+    let conversationId: String
+    let messageId: String
+  }
+
+  private struct PreviewGrant {
+    let lease: String
+    let level: PreviewPolicy.Level
+    let selfId: String
+  }
 
   /// What the server sends outside `aps`, which it cannot read.
   private struct Payload: Decodable {
@@ -60,9 +73,12 @@ final class NotificationService: UNNotificationServiceExtension {
     _ request: UNNotificationRequest,
     withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
   ) {
+    deliveryLock.lock()
     self.contentHandler = contentHandler
+    fallback = request.content
+    noticeStartedAt = Date().timeIntervalSince1970
+    deliveryLock.unlock()
     let mutable = request.content.mutableCopy() as? UNMutableNotificationContent
-    fallback = mutable
 
     // Decoded from the REQUEST's own userInfo, before — and independent of —
     // the copy guard below: the blocked check must not be skippable by a
@@ -99,50 +115,36 @@ final class NotificationService: UNNotificationServiceExtension {
     // receipt.
     if let push, PreviewPolicy.blocked().contains(push.from) {
       let nothing = UNMutableNotificationContent()
+      nothing.userInfo = request.content.userInfo
+      deliveryLock.lock()
       fallback = nothing
-      deliver(nothing)
+      deliveryLock.unlock()
+      deliver()
       return
     }
 
     guard let content = mutable else {
-      deliver(request.content)
+      deliver()
       return
     }
 
-    // THE SOUND, before anything else is decided about this banner and
-    // independent of all of it. The server's alert carries `sound: default`
-    // (packages/server/src/push/apns.ts) and every branch below keeps it —
-    // the generic body while locked, the preview while armed, the fallback
-    // on expiry — unless the owner turned message sounds OFF in Settings
-    // (app/src/messageSound.ts, mirrored to the App Group as `message-sound`
-    // exactly as `preview-level` is). Deliberately NOT behind the armed
-    // lease: a banner that would sound while the phone is locked sounds
-    // because the owner left it on, and stays silent because they turned it
-    // off — the lock and the decoy states gain no new signal either way,
-    // since OFF can only subtract. The blocked drop above delivered empty
-    // content, which has no sound to subtract; the continuation jails below
-    // mute their own banners on their own condition lines. `content` IS the
-    // expiry fallback, so a timeout after this line honours the choice too.
+    // The generic fallback keeps the sound choice and badge, regardless
+    // of whether previews are permitted. Sound Off can only subtract.
     if !PreviewPolicy.messageSound() {
       content.sound = nil
+    }
+    if push != nil, let badge = BadgeCounter.incrementedBadge() {
+      content.badge = NSNumber(value: badge)
+    }
+    if let generic = content.mutableCopy() as? UNMutableNotificationContent {
+      keepFallback(generic)
     }
 
     // A push that carries no readable payload badges nothing and previews
     // nothing — there is no sender to attribute either to.
     guard let push else {
-      deliver(content)
+      deliver()
       return
-    }
-
-    // THE BADGE, before any preview gate, because it is not a preview. Since
-    // the `notify` bit, the server pushes only real messages — carriers queue
-    // silently — so every launch of this extension is one new message, and
-    // arithmetic on two small files replaces the server-side count that was
-    // removed for counting read receipts as mail. Deliberately independent of
-    // `armed` and the level: a locked phone still counts its mail, it just
-    // does not display any of it.
-    if let badge = BadgeCounter.incrementedBadge() {
-      content.badge = NSNumber(value: badge)
     }
 
     // THE CONTINUATION COUNT, beside the badge and in
@@ -167,34 +169,18 @@ final class NotificationService: UNNotificationServiceExtension {
 
     // Step 1 of the PREVIEW decision. Everything below is skipped when the
     // answer is "show nothing", and skipping it is what leaves the ciphertext
-    // intact for the app. `armedAndWritable` is the write gate: a lease that
-    // cannot be rewritten is a lease that can never be revoked, and a
-    // permission that cannot be taken away must not be usable.
+    // intact for the app. A shared-state container that cannot be written
+    // cannot reliably revoke permission either.
     let level = PreviewPolicy.level()
-    guard PreviewPolicy.armedAndWritable(), level != .none else {
-      deliver(content)
-      return
-    }
-
-    guard let selfId = PreviewPolicy.selfUserId() else {
-      deliver(content)
+    guard let lease = PreviewPolicy.liveLease(), PreviewPolicy.armedAndWritable(),
+          PreviewPolicy.liveLease() == lease, level != .none,
+          let selfId = PreviewPolicy.selfUserId() else {
+      deliver()
       return
     }
 
     guard let body = decryptAndSpool(push, selfId: selfId) else {
-      deliver(content)
-      return
-    }
-
-    // Re-checked between the decrypt and the render: a duress entry or a
-    // relock that landed while the ratchet was turning revokes the preview of
-    // the message in flight, not just the next one. The decrypt itself was
-    // correct either way — the plaintext is already spooled for the app, and
-    // only what appears on screen is in question. This narrows the race to
-    // the instructions between here and `deliver`; the platform offers
-    // nothing that closes it.
-    guard PreviewPolicy.armed() else {
-      deliver(content)
+      deliver()
       return
     }
 
@@ -209,36 +195,12 @@ final class NotificationService: UNNotificationServiceExtension {
     // the same entitlement is its own decision, not a side effect to
     // inherit here.
     guard !rendered.silent else {
-      deliver(content)
+      deliver()
       return
     }
 
-    // THE APPROVAL ASK, ahead of the room and 1:1
-    // arms so neither can restyle it and no continuation jail can reword
-    // it. At `.full` — restated on the render's own condition line, the
-    // discipline the jails below established — the banner says WHO (the
-    // mirror's name for the authenticated sender, the same trust class as
-    // every title in this file) and the fixed constant from
-    // `approvalBody()`: never a command byte, never a diff line, and never
-    // the continuation body even when the burst coalesced — an approval
-    // deserves its own words, so this branch returns before both jails and
-    // never consults the counter. Every other level delivers the fallback
-    // untouched, byte-identical to the silence every x.* rendered
-    // yesterday. NEVER a category, NEVER an answer action:
-    // device unlock cannot distinguish the duress passcode from
-    // the real one — that comparison exists only inside app/src/lock.ts —
-    // so the only affordance is the tap, through the app's own
-    // duress-aware unlock, into the thread whose card is the answer
-    // surface.
-    if rendered.approval {
-      if level == .full {
-        content.title = Self.senderTitle(push.from)
-        content.body = Self.approvalBody()
-        content.threadIdentifier = push.from
-      }
-      deliver(content)
-      return
-    }
+    let preview = PreviewGrant(lease: lease, level: level, selfId: selfId)
+    let coordinates = Self.noticeCoordinates(body: body, rendered: rendered, push: push)
 
     // Step 4, a room. The name comes from the app's
     // mirror and NOWHERE else — a `grp.msg` cannot carry one, and nothing
@@ -289,14 +251,14 @@ final class NotificationService: UNNotificationServiceExtension {
         // merge its banners into that peer's 1:1 thread. Not rendered text —
         // the group id itself never appears on screen.
         content.threadIdentifier = "g/\(g)"
-        deliver(content)
+        deliver(content, preview: preview, coordinates: coordinates)
         return
       }
       if level == .sender {
         content.title = Self.senderTitle(push.from)
         content.threadIdentifier = push.from
       }
-      deliver(content)
+      deliver(content, preview: preview, coordinates: coordinates)
       return
     }
 
@@ -306,7 +268,7 @@ final class NotificationService: UNNotificationServiceExtension {
     // prefix this time. The generic banner shows less, the permitted
     // direction.
     if body.hasPrefix("{\"tcm\":\"grp.") {
-      deliver(content)
+      deliver()
       return
     }
 
@@ -324,7 +286,26 @@ final class NotificationService: UNNotificationServiceExtension {
       content.sound = nil
     }
     content.threadIdentifier = push.from
-    deliver(content)
+    deliver(content, preview: preview, coordinates: coordinates)
+  }
+
+  private static func noticeCoordinates(body: String, rendered: Rendered,
+                                        push: Payload) -> NoticeCoordinates? {
+    if let room = rendered.roomId, isNoticeId(room) {
+      if let roomMessageId = rendered.roomMessageId {
+        guard isNoticeId(roomMessageId) else { return nil }
+        return NoticeCoordinates(conversationId: room, messageId: "\(push.from).\(roomMessageId)")
+      }
+      return NoticeCoordinates(conversationId: room, messageId: push.msgId)
+    }
+    // A device leg needs the app's anchor mapping. Leave opaque or
+    // unrecognized wrappers to the app's authenticated link as well.
+    guard !body.hasPrefix("{\"tcm\":") else { return nil }
+    return NoticeCoordinates(conversationId: push.from, messageId: push.msgId)
+  }
+
+  private static func isNoticeId(_ id: String) -> Bool {
+    id.utf8.count == 26 && id.utf8.allSatisfy { "0123456789ABCDEFGHJKMNPQRSTVWXYZ".utf8.contains($0) }
   }
 
   /**
@@ -356,16 +337,6 @@ final class NotificationService: UNNotificationServiceExtension {
    * byte of any payload; the contract test pins this line literally.
    */
   static func continuationBody(_ n: Int) -> String { "\(n) new messages" }
-
-  /**
-   * The approval banner's WHAT: a fixed constant,
-   * full stop. Where `continuationBody` at least takes an Int, this takes
-   * NOTHING — not even a number can ride the line — the one-directional
-   * rule enforced by the emptiest possible signature. The contract test
-   * pins this line literally, and pins the render branch to compose its
-   * body here and nowhere else.
-   */
-  static func approvalBody() -> String { "Approval requested" }
 
   /**
    * Decrypt under the store lock and write the plaintext down before returning.
@@ -432,15 +403,15 @@ final class NotificationService: UNNotificationServiceExtension {
    * `shown` is text that may appear at level `.full` — a plain 1:1 text, or a
    * FIXED constant — and nil means "the generic body". `roomId` is the `g` of
    * a well-shaped `grp.msg`, so the render step can title the banner from the
-   * app's name mirror. `silent` marks transport — a carrier, `call.`, `x.`
-   * (minus the one named carve-out, `approval` below) — which must not
-   * become a banner at all: "silent" renders as the server's fallback
-   * content untouched, with no attribution and no thread — kept distinct
-   * from the blocked branch's empty-content drop on purpose (see the render
-   * step).
+   * app's name mirror. `silent` marks transport — a carrier, `call.`, `x.` —
+   * which must not become a banner at all: "silent" renders as the server's
+   * fallback content untouched, with no attribution and no thread — kept
+   * distinct from the blocked branch's empty-content drop on purpose (see
+   * the render step).
    */
   struct Rendered {
     let roomId: String?
+    let roomMessageId: String?
     let shown: String?
     let silent: Bool
     /// The decrypted body mentions THIS device's owner — a `mention` whose
@@ -449,27 +420,14 @@ final class NotificationService: UNNotificationServiceExtension {
     /// ignores it, because "you were mentioned" is a fact about WHAT was
     /// written and `.sender` promises who, never what.
     let mentioned: Bool
-    /// The decrypted body is a well-shaped `x.approval` ask:
-    /// a bit, never text — the render step composes the fixed
-    /// constant itself via `approvalBody()`, so no classify result can put
-    /// a payload byte on an approval banner. `.sender` and every degraded
-    /// level ignore it exactly as they ignore `mentioned`: a pending
-    /// command ask is a fact about what is happening on the owner's
-    /// machine, which is what those levels promise to withhold.
-    let approval: Bool
 
-    init(
-      roomId: String?,
-      shown: String?,
-      silent: Bool,
-      mentioned: Bool = false,
-      approval: Bool = false
-    ) {
+    init(roomId: String?, shown: String?, silent: Bool, mentioned: Bool = false,
+         roomMessageId: String? = nil) {
       self.roomId = roomId
+      self.roomMessageId = roomMessageId
       self.shown = shown
       self.silent = silent
       self.mentioned = mentioned
-      self.approval = approval
     }
   }
 
@@ -496,7 +454,9 @@ final class NotificationService: UNNotificationServiceExtension {
    * (app/__tests__/nse.preview.contract.test.ts) pins `previewFor` to every
    * constant and classification this switch relies on, so an app-side change
    * that would strand this file is at least named in a failing test; the
-   * Swift half of the agreement is provable only on a device.
+   * Swift half runs on the host (tests/main.swift), which compiles this file
+   * and replays the same transcript and the shared reserved-carrier vectors
+   * through this switch.
    *
    * The cost is that a reply — whose body IS an envelope carrying its text —
    * shows only the sender until this grows a real parser. That is the correct
@@ -519,33 +479,19 @@ final class NotificationService: UNNotificationServiceExtension {
     guard body.hasPrefix("{\"tcm\":") else {
       return Rendered(roomId: nil, shown: body, silent: false)
     }
-    // Transport namespaces are routed ON THE PREFIX, BEFORE parsing, exactly
-    // as `isCarrierEnvelope` routes them: `call.` signalling and the reserved
-    // `x.` namespace stay silent even in a shape this build has never seen —
-    // truncated, oversized, or minted by a future version.
+    // Transport namespaces are routed BEFORE parsing, exactly as
+    // `isCarrierEnvelope` routes them: `call.` signalling stays silent on its
+    // prefix even in a shape this build has never seen — truncated,
+    // oversized, or minted by a future version.
     if body.hasPrefix("{\"tcm\":\"call.") {
       return Rendered(roomId: nil, shown: nil, silent: true)
     }
-    if body.hasPrefix("{\"tcm\":\"x.") {
-      // The ONE x.* kind this build can NAME: an
-      // approval ask, matched by the EXACT JSON discriminator plus the
-      // schema's refusing half — never the prefix — because the app cards
-      // only what `ApprovalRequestEnvelope` parses and drops the rest
-      // invisibly (messaging.ts routes the declared tcm above the generic
-      // x. drop only when the union parses), so a banner that announced a
-      // malformed ask would say MORE than the thread. Everything else in
-      // the namespace — x.typing, x.approval.answer, a future
-      // x.approval.close, shapes this build has never seen — keeps today's
-      // pre-parse silence, byte for byte. Depth 0 only, stated in the
-      // condition like the grp.msg depth guard states its rule twice: the
-      // app has no approval consumer inside a room, so a room banner
-      // naming one would announce a card no thread will render. The
-      // Rendered carries a BIT and no text: the constant lives in
-      // `approvalBody()` alone, whose empty signature keeps every payload
-      // byte out (the `continuationBody` discipline, tightened).
-      if depth == 0, Self.plausibleApproval(body) {
-        return Rendered(roomId: nil, shown: nil, silent: false, approval: true)
-      }
+    // A control signal in the reserved `x.` namespace, however it is written:
+    // spaced after the colon, cut off inside its kind, its kind escaped, or
+    // wrapped in a room message or a device leg. The app drops every such
+    // body before it stores, previews or shares it, so no `x.` body names
+    // anything on the lock screen, with no exception for any kind.
+    if Self.isReservedCarrier(body) {
       return Rendered(roomId: nil, shown: nil, silent: true)
     }
     // The exact JSON discriminator, never a lexical prefix: a prefix test
@@ -576,12 +522,14 @@ final class NotificationService: UNNotificationServiceExtension {
       // The guard approximates the schema's strict
       // half on the mention arm's exact terms: `text` a non-empty
       // non-envelope string within MAX_AGENT_TEXT (20 000, the mirror of
-      // MAX_GROUP_BODY) — an envelope the app's parser refuses renders
-      // "Unsupported message" in the thread, and a banner that showed its
-      // words would say MORE than the app. Depth 0 only: in a room the
-      // fixed-constants rule holds, so a `msg` inside a `grp.msg`
-      // previews as the generic body exactly as bare words in a room do —
-      // the `constant` line below never sees a `shown` from this arm.
+      // MAX_GROUP_BODY) — an envelope the app's parser refuses reads in the
+      // thread and the chat list as the retired-feature line ("This message
+      // came from a feature Tacendum no longer has."), never as its words,
+      // so a banner that showed them would say MORE than the app. Depth 0
+      // only: in a room the fixed-constants rule holds, so a `msg` inside a
+      // `grp.msg` previews as the generic body exactly as bare words in a
+      // room do — the `constant` line below never sees a `shown` from this
+      // arm.
       guard depth == 0,
             let text = map["text"] as? String, !text.isEmpty,
             !text.hasPrefix("{\"tcm\":"),
@@ -636,7 +584,7 @@ final class NotificationService: UNNotificationServiceExtension {
             let g = map["g"] as? String, g.count == 26,
             let b = map["b"] as? String, !b.isEmpty,
             !b.hasPrefix("{\"tcm\":\"grp."),
-            (map["m"] as? String)?.count == 26,
+            let m = map["m"] as? String, m.count == 26,
             b.count <= 20_000,
             Self.plausibleSq(map["sq"])
       else { return Rendered(roomId: nil, shown: nil, silent: false) }
@@ -660,7 +608,8 @@ final class NotificationService: UNNotificationServiceExtension {
       // `mentioned` survives the unwrap: a mention in a room is the shape
       // the feature exists for, and it is still only a bit — the words and
       // the ids stayed behind in the inner classification.
-      return Rendered(roomId: g, shown: constant, silent: false, mentioned: inner.mentioned)
+      return Rendered(roomId: g, shown: constant, silent: false, mentioned: inner.mentioned,
+                      roomMessageId: m)
     // Room ADMINISTRATION is room traffic: an invitation or a
     // membership change titled with the WRITER would dress itself as a 1:1
     // from them — a banner the person taps into an empty thread. The app
@@ -677,6 +626,99 @@ final class NotificationService: UNNotificationServiceExtension {
     }
   }
 
+  // MARK: - The reserved-carrier rule
+
+  /// How many wrappers a body may sit inside: `RESERVED_CARRIER_MAX_WRAPPERS`
+  /// in app/src/envelope.ts. No build nests a wrapper inside another, so a
+  /// wrapper found deeper than this is not conversation and counts as a
+  /// carrier.
+  static let reservedCarrierMaxWrappers = 1
+
+  /// The sentinel, the namespace and the two wrapper kinds, as UTF-16 code
+  /// units: the units the app's own comparisons read.
+  private static let sentinelUnits = Array("{\"tcm\":".utf16)
+  private static let reservedNamespaceUnits = Array("x.".utf16)
+  private static let bodyWrapperKinds = [Array("grp.msg".utf16), Array("dev.msg".utf16)]
+
+  /**
+   * THE RESERVED-CARRIER RULE: whether a decrypted body is a control signal in
+   * the reserved `x.` namespace, or wraps one. This is the extension's reading
+   * of `isReservedCarrierBody` in app/src/envelope.ts, which the app applies
+   * before it stores, previews or shares a body, and a body the app drops
+   * there must never be previewed or attributed here. Both readings are held
+   * to one set of bodies, app/__tests__/fixtures/reserved-carrier-vectors.json,
+   * which the app's tests and this extension's host check (tests/main.swift)
+   * each run.
+   *
+   *  - The kind is read by `readDeclaredKind`: the exact, case-sensitive
+   *    sentinel `{"tcm":`, JSON whitespace allowed after its colon (builds up
+   *    to 34 parsed such a body), and the kind need not arrive whole: a body
+   *    cut off inside `"x.appr` still declares the namespace.
+   *  - Through wrappers: a room message or device leg whose `b` is a reserved
+   *    carrier is one, and so is a wrapper found deeper than
+   *    `reservedCarrierMaxWrappers`. A wrapper whose JSON does not parse
+   *    cannot be looked into, and is decided by its own kind.
+   *
+   * Read as UTF-16 code units, the units JavaScript strings are made of, and
+   * never as Swift Characters: a Character is a grapheme cluster, so `\r\n` is
+   * one Character and a combining mark joins the character before it, and
+   * either would make a prefix test answer differently from the app's.
+   */
+  static func isReservedCarrier(_ body: String) -> Bool {
+    // Most bodies are words, and those are answered without a copy.
+    guard body.utf16.starts(with: sentinelUnits) else { return false }
+    return reservedThroughWrappers(Array(body.utf16), wrappers: 0)
+  }
+
+  private static func reservedThroughWrappers(_ body: [UInt16], wrappers: Int) -> Bool {
+    guard let declared = readDeclaredKind(body) else { return false }
+    if declared.kind.starts(with: reservedNamespaceUnits) { return true }
+    guard bodyWrapperKinds.contains(declared.kind), let inner = declared.b else { return false }
+    if wrappers + 1 > reservedCarrierMaxWrappers { return true }
+    return reservedThroughWrappers(inner, wrappers: wrappers + 1)
+  }
+
+  /// What `readDeclaredKind` found: the kind, and the body a wrapper carries.
+  struct DeclaredKind {
+    let kind: [UInt16]
+    /// The parsed object's `b`, when the whole body parsed and `b` is a string.
+    let b: [UInt16]?
+  }
+
+  /**
+   * The kind a structured body declares, read as `readDeclaredKind` in
+   * app/src/envelope.ts reads it.
+   *
+   *  - When the whole body is one JSON object, the kind is its `tcm` exactly
+   *    as JavaScript's `JSON.parse` reads it: escapes decoded, and the last of
+   *    two equal keys winning. A `tcm` that is not a string declares no kind.
+   *  - Otherwise the kind is whatever arrived of it: the units after its
+   *    opening quote up to the closing quote, a backslash, or the end.
+   *
+   * Nil when the body does not start with the sentinel, any JSON whitespace
+   * and a quote. Deliberately not `JSONSerialization`, which refuses JSON
+   * that `JSON.parse` accepts (a lone surrogate escape, a number beyond a
+   * Double's range) and keeps the first of two equal keys: it would read some
+   * bodies differently from the app.
+   */
+  static func readDeclaredKind(_ body: [UInt16]) -> DeclaredKind? {
+    guard body.starts(with: sentinelUnits) else { return nil }
+    if let members = JSONCodeUnits.objectMembers(body, named: ["tcm", "b"]) {
+      guard case .string(let kind)? = members.value(of: "tcm") else { return nil }
+      if case .string(let inner)? = members.value(of: "b") {
+        return DeclaredKind(kind: kind, b: inner)
+      }
+      return DeclaredKind(kind: kind, b: nil)
+    }
+    var at = sentinelUnits.count
+    while at < body.count, JSONCodeUnits.isWhitespace(body[at]) { at += 1 }
+    guard at < body.count, body[at] == 0x22 else { return nil }
+    at += 1
+    var end = at
+    while end < body.count, body[end] != 0x22, body[end] != 0x5C { end += 1 }
+    return DeclaredKind(kind: Array(body[at..<end]), b: nil)
+  }
+
   /// `sq` as the schema takes it: absent, or a nonnegative integer. A JSON
   /// boolean arrives as an NSNumber too, and zod refuses it, so it is told
   /// apart explicitly.
@@ -687,68 +729,343 @@ final class NotificationService: UNNotificationServiceExtension {
     return sq >= 0 && sq.rounded() == sq
   }
 
-  /**
-   * The schema's refusing half for `x.approval` (@tacendum/shared
-   * approval-envelope.ts), approximated exactly as the `grp.msg` and
-   * `mention` guards approximate theirs: every bound whose failure refuses
-   * the WHOLE envelope at the app's parser is restated here, because an
-   * envelope the app drops invisibly must not earn a banner that says an
-   * approval exists. `k` is deliberately NOT checked — the schema
-   * `.catch`es it to 'other', so no `k` can refuse. `p`'s bound counts
-   * UTF-16 code units, the unit zod's `.max()` counts. Same residual as
-   * the other guards, stated plainly: ULID and hex character classes are
-   * not re-run, so a crafted envelope can pass here and fail there — it
-   * then shows the fixed constant, never a sender byte.
-   */
-  private static func plausibleApproval(_ body: String) -> Bool {
-    guard let data = body.data(using: .utf8),
-          let object = try? JSONSerialization.jsonObject(with: data),
-          let map = object as? [String: Any],
-          map["tcm"] as? String == "x.approval",
-          let q = map["q"] as? String, q.count == 26,
-          let p = map["p"] as? String, !p.isEmpty,
-          p.utf16.count <= 16_384,
-          Self.plausibleInt(map["x"], min: 30, max: 3_600),
-          let verbs = map["a"] as? [String],
-          (1...8).contains(verbs.count),
-          verbs.allSatisfy({ (1...16).contains($0.count) })
-    else { return false }
-    // Optional-but-refusing, both of them: absent is fine, present must
-    // shape (zod's `.optional()` refuses a present-but-wrong member, and
-    // null with it).
-    if let s = map["s"] {
-      guard let tag = s as? String, tag.count == 6, tag.hasPrefix("s-")
-      else { return false }
-    }
-    if let n = map["n"] {
-      guard Self.plausibleInt(n, min: 1, max: 64) else { return false }
-    }
-    return true
+  private func keepFallback(_ content: UNNotificationContent) {
+    deliveryLock.lock()
+    fallback = content
+    deliveryLock.unlock()
   }
 
-  /// A REQUIRED integer member as the schema takes one: an integer in
-  /// [min, max]. A JSON boolean arrives as an NSNumber too, and zod refuses
-  /// it, so it is told apart explicitly — `plausibleSq`'s rule, with bounds
-  /// and without the absent-is-fine clause.
-  private static func plausibleInt(_ value: Any?, min: Double, max: Double) -> Bool {
-    guard let value, !(value is Bool), let number = value as? NSNumber
-    else { return false }
-    let v = number.doubleValue
-    return v >= min && v <= max && v.rounded() == v
-  }
-
-  /// Hand the content over exactly once.
-  private func deliver(_ content: UNNotificationContent) {
-    guard let handler = contentHandler else { return }
+  /// Claim the handler once. Timeout never sees the copy being rendered.
+  private func deliver(_ content: UNMutableNotificationContent? = nil, preview: PreviewGrant? = nil,
+                       coordinates: NoticeCoordinates? = nil) {
+    deliveryLock.lock()
+    guard let handler = contentHandler, let fallback else {
+      deliveryLock.unlock()
+      return
+    }
     contentHandler = nil
-    handler(content)
+    var selected = fallback
+    let index = NoticeDeliveryFence.read()
+    let wire = fallback.userInfo["t"] as? [String: Any]
+    if let senderId = wire?["from"] as? String,
+       let wireMessageId = wire?["msgId"] as? String,
+       NoticeDeliveryFence.hides(index, startedAt: noticeStartedAt,
+                                 senderId: senderId, wireMessageId: wireMessageId,
+                                 conversationId: coordinates?.conversationId, messageId: coordinates?.messageId) {
+      let empty = UNMutableNotificationContent()
+      empty.userInfo = fallback.userInfo
+      selected = empty
+    } else if let index, noticeStartedAt > (index.privateSweptAt ?? 0), let content, let preview {
+      var info = content.userInfo
+      info["tacendum-notice-private"] = content.title != fallback.title || content.body != fallback.body
+      if let coordinates {
+        info["tacendum-notice-conversation"] = coordinates.conversationId
+        info["tacendum-notice-message"] = coordinates.messageId
+      }
+      content.userInfo = info
+      if PreviewPolicy.armedAndWritable(),
+         PreviewPolicy.selfUserId() == preview.selfId,
+         PreviewPolicy.level() == preview.level,
+         PreviewPolicy.liveLease() == preview.lease {
+        selected = content
+      }
+    }
+    deliveryLock.unlock()
+    handler(selected)
   }
 
   override func serviceExtensionTimeWillExpire() {
-    // Out of time. Whatever exists is better than nothing, and `deliver`
-    // guarantees the handler is not called twice — which it now can be, since
-    // decryption made this class capable of taking real time.
-    guard let fallback else { return }
-    deliver(fallback)
+    deliver()
+  }
+}
+
+/// App-written coordinates and removal fences, with no preview content.
+private struct NoticeDeliveryFence: Decodable {
+  struct Entry: Decodable {
+    let senderId: String?
+    let wireMessageId: String?
+    let conversationId: String
+    let messageId: String?
+    let removed: Bool
+    let recordedAt: Double
+  }
+
+  var privateSweptAt: Double? = nil
+  var entries: [Entry] = []
+
+  static func read() -> NoticeDeliveryFence? {
+    guard let root = SharedContainer.sharedStateRoot() else { return nil }
+    do {
+      let data = try Data(contentsOf: root.appendingPathComponent("message-notice-index"))
+      return try JSONDecoder().decode(NoticeDeliveryFence.self, from: data)
+    } catch CocoaError.fileReadNoSuchFile {
+      return NoticeDeliveryFence()
+    } catch {
+      return nil
+    }
+  }
+
+  static func hides(_ index: NoticeDeliveryFence?, startedAt: Double,
+                    senderId: String, wireMessageId: String,
+                    conversationId: String?, messageId: String?) -> Bool {
+    if let root = SharedContainer.root(),
+       let raw = try? String(contentsOf: root.appendingPathComponent("message-notice-sweep"),
+                            encoding: .utf8),
+       let sweptAt = Double(raw), startedAt <= sweptAt { return true }
+    guard let index else { return false }
+    let oldest = Date().timeIntervalSince1970 - 7 * 24 * 3600
+    let linked = index.entries.first {
+      $0.recordedAt >= oldest && $0.senderId == senderId && $0.wireMessageId == wireMessageId
+    }
+    if linked?.removed == true { return true }
+    let conversation: String
+    let message: String
+    if let linked, let linkedMessageId = linked.messageId {
+      conversation = linked.conversationId
+      message = linkedMessageId
+    } else if let conversationId, let messageId {
+      conversation = conversationId
+      message = messageId
+    } else {
+      return false
+    }
+    return index.entries.contains { entry in
+      entry.removed && entry.recordedAt >= oldest && entry.conversationId == conversation &&
+        (entry.messageId == message || (entry.messageId == nil && startedAt <= entry.recordedAt))
+    }
+  }
+}
+
+/**
+ * JSON text read the way JavaScript's `JSON.parse` reads it, over UTF-16 code
+ * units, for the one question the reserved-carrier rule asks of a whole body:
+ * the last value of a named key of the object the text holds.
+ *
+ * The same grammar (RFC 8259, nothing added and nothing missing), the last of
+ * two equal keys winning, and escapes decoded to code units with a lone
+ * surrogate kept as itself, as a JavaScript string keeps it. Nesting depth is
+ * limited only by the text, never by the call stack: the text is a sender's,
+ * and a recursive reader would let a deep enough body end this process.
+ */
+enum JSONCodeUnits {
+  enum Member {
+    case string([UInt16])
+    /// A value of any other type: a key whose last value is not a string.
+    case other
+  }
+
+  struct Members {
+    fileprivate var values: [[UInt16]: Member] = [:]
+
+    func value(of name: String) -> Member? { values[Array(name.utf16)] }
+  }
+
+  /// JSON's whitespace: space, tab, line feed and carriage return, and
+  /// nothing else.
+  static func isWhitespace(_ unit: UInt16) -> Bool {
+    unit == 0x20 || unit == 0x09 || unit == 0x0A || unit == 0x0D
+  }
+
+  /// The last value of each named key of the object `text` holds, or nil when
+  /// `text` is not exactly one JSON object.
+  static func objectMembers(_ text: [UInt16], named names: Set<String>) -> Members? {
+    let wanted = Set(names.map { Array($0.utf16) })
+    var reader = Reader(units: text)
+    reader.skipWhitespace()
+    guard reader.take(0x7B) else { return nil }
+    var members = Members()
+    reader.skipWhitespace()
+    if !reader.take(0x7D) {
+      while true {
+        reader.skipWhitespace()
+        guard let key = reader.string(keep: true) else { return nil }
+        reader.skipWhitespace()
+        guard reader.take(0x3A) else { return nil }
+        reader.skipWhitespace()
+        if wanted.contains(key) {
+          if reader.peek == 0x22 {
+            guard let value = reader.string(keep: true) else { return nil }
+            members.values[key] = .string(value)
+          } else {
+            guard reader.skipValue() else { return nil }
+            members.values[key] = .other
+          }
+        } else {
+          guard reader.skipValue() else { return nil }
+        }
+        reader.skipWhitespace()
+        if reader.take(0x2C) { continue }
+        guard reader.take(0x7D) else { return nil }
+        break
+      }
+    }
+    reader.skipWhitespace()
+    return reader.atEnd ? members : nil
+  }
+
+  struct Reader {
+    let units: [UInt16]
+    var at = 0
+
+    init(units: [UInt16]) { self.units = units }
+
+    var atEnd: Bool { at >= units.count }
+    var peek: UInt16? { at < units.count ? units[at] : nil }
+
+    mutating func take(_ unit: UInt16) -> Bool {
+      guard peek == unit else { return false }
+      at += 1
+      return true
+    }
+
+    mutating func skipWhitespace() {
+      while let unit = peek, JSONCodeUnits.isWhitespace(unit) { at += 1 }
+    }
+
+    /// The string at the cursor, its escapes decoded when `keep` is set (an
+    /// empty array otherwise); nil when the text there is not a string.
+    mutating func string(keep: Bool) -> [UInt16]? {
+      guard take(0x22) else { return nil }
+      var out: [UInt16] = []
+      while let unit = peek {
+        at += 1
+        switch unit {
+        case 0x22:
+          return out
+        case 0x5C:
+          guard let escape = peek else { return nil }
+          at += 1
+          let decoded: UInt16
+          switch escape {
+          case 0x22, 0x5C, 0x2F: decoded = escape
+          case 0x62: decoded = 0x08
+          case 0x66: decoded = 0x0C
+          case 0x6E: decoded = 0x0A
+          case 0x72: decoded = 0x0D
+          case 0x74: decoded = 0x09
+          case 0x75:
+            var value: UInt16 = 0
+            for _ in 0..<4 {
+              guard let digit = peek.flatMap(Self.hexValue) else { return nil }
+              value = value << 4 | digit
+              at += 1
+            }
+            decoded = value
+          default:
+            return nil
+          }
+          if keep { out.append(decoded) }
+        default:
+          // A control character must arrive escaped.
+          guard unit >= 0x20 else { return nil }
+          if keep { out.append(unit) }
+        }
+      }
+      return nil
+    }
+
+    static func hexValue(_ unit: UInt16) -> UInt16? {
+      switch unit {
+      case 0x30...0x39: return unit - 0x30
+      case 0x41...0x46: return unit - 0x41 + 10
+      case 0x61...0x66: return unit - 0x61 + 10
+      default: return nil
+      }
+    }
+
+    mutating func digits() -> Bool {
+      guard let unit = peek, (0x30...0x39).contains(unit) else { return false }
+      while let unit = peek, (0x30...0x39).contains(unit) { at += 1 }
+      return true
+    }
+
+    /// A number in JSON's grammar; its value is never needed, so any magnitude
+    /// is accepted, as `JSON.parse` accepts it.
+    mutating func number() -> Bool {
+      _ = take(0x2D)
+      if take(0x30) {
+        // A leading zero stands alone.
+      } else if let unit = peek, (0x31...0x39).contains(unit) {
+        _ = digits()
+      } else {
+        return false
+      }
+      if take(0x2E) {
+        guard digits() else { return false }
+      }
+      if take(0x65) || take(0x45) {
+        if !take(0x2B) { _ = take(0x2D) }
+        guard digits() else { return false }
+      }
+      return true
+    }
+
+    mutating func word(_ text: String) -> Bool {
+      for unit in text.utf16 {
+        guard take(unit) else { return false }
+      }
+      return true
+    }
+
+    /// One whole JSON value at the cursor, at any depth, read without
+    /// recursion: the open containers are a stack of flags.
+    mutating func skipValue() -> Bool {
+      var open: [Bool] = []  // true for an object, false for an array
+      while true {
+        skipWhitespace()
+        guard let unit = peek else { return false }
+        var complete = true
+        switch unit {
+        case 0x7B:
+          at += 1
+          skipWhitespace()
+          if !take(0x7D) {
+            guard string(keep: false) != nil else { return false }
+            skipWhitespace()
+            guard take(0x3A) else { return false }
+            open.append(true)
+            complete = false
+          }
+        case 0x5B:
+          at += 1
+          skipWhitespace()
+          if !take(0x5D) {
+            open.append(false)
+            complete = false
+          }
+        case 0x22:
+          guard string(keep: false) != nil else { return false }
+        case 0x74:
+          guard word("true") else { return false }
+        case 0x66:
+          guard word("false") else { return false }
+        case 0x6E:
+          guard word("null") else { return false }
+        case 0x2D, 0x30...0x39:
+          guard number() else { return false }
+        default:
+          return false
+        }
+        // A value just ended: close every container it completes, and stop
+        // at the next one that holds another value.
+        while complete {
+          guard let isObject = open.last else { return true }
+          skipWhitespace()
+          if take(0x2C) {
+            if isObject {
+              skipWhitespace()
+              guard string(keep: false) != nil else { return false }
+              skipWhitespace()
+              guard take(0x3A) else { return false }
+            }
+            complete = false
+          } else if take(isObject ? 0x7D : 0x5D) {
+            open.removeLast()
+          } else {
+            return false
+          }
+        }
+      }
+    }
   }
 }

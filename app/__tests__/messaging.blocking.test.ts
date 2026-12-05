@@ -131,8 +131,10 @@ jest.mock('../src/db', () => ({
 }));
 
 import type { CallEnvelope, GroupCallEnvelope } from '@tacendum/shared';
+import { AppState } from 'react-native';
 import type { AttachmentRow, MessageRow, OutboxRow, ProfileRow } from '../src/db';
 import { BlockedPeerError, messaging } from '../src/messaging';
+import { clearFocusedConversation, setFocusedConversation } from '../src/messageSound';
 import { BLOCKED_FILE } from '../src/nse';
 import { session } from '../src/session';
 
@@ -310,6 +312,7 @@ function resetDb(): void {
     ['tombstoneMessage', true],
     ['saveMyProfileCard', MY_PROFILE],
     ['getGroup', null],
+    ['putAttachment', true],
   ];
   const writes = [
     'insertMessage',
@@ -322,7 +325,6 @@ function resetDb(): void {
     'bumpOutboxAttempt',
     'deleteOutboxEnvelope',
     'markOutgoingError',
-    'putAttachment',
     'setReaction',
     'holdRevision',
     'dropHeldRevision',
@@ -533,9 +535,14 @@ describe('nothing this app can put on the wire reaches a blocked peer', () => {
             certsJson: '',
           },
         ]);
+        const prior = AppState.currentState;
+        AppState.currentState = 'active';
+        setFocusedConversation(FRIEND);
         try {
           await messaging.syncThreadRead(FRIEND);
         } finally {
+          clearFocusedConversation(FRIEND);
+          AppState.currentState = prior;
           db.listLinkedDevices!.mockImplementation(async () => []);
         }
       },
@@ -1056,11 +1063,9 @@ describe('no fetch a blocked peer can trigger, however delayed', () => {
     );
     // Left 'pending', never moved to 'failed': a state change is a visible
     // difference, and unblocking re-runs reconcile to resume it.
-    expect(db.putAttachment).not.toHaveBeenCalledWith(
-      '01Q3',
-      'in',
-      'failed',
-    );
+    expect(db.putAttachment!.mock.calls.some(([id, direction, state]) =>
+      id === '01Q3' && direction === 'in' && state === 'failed',
+    )).toBe(false);
   });
 
   test('an avatar download already queued when the block lands never reaches the network', async () => {

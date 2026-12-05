@@ -54,7 +54,9 @@ jest.mock('../src/decoy', () => ({
 jest.mock('../src/db', () => ({
   armExpiry: jest.fn(async () => undefined),
   sweepExpired: jest.fn(async () => 0),
+  nextExpiryAt: jest.fn(async () => null),
   getChat: jest.fn(async () => null),
+  getGroup: jest.fn(async () => null),
   listLinkedDevices: jest.fn(async () => []),
   listPeerDevices: jest.fn(async () => []),
   listBlockedPeers: jest.fn(async () => []),
@@ -63,12 +65,15 @@ jest.mock('../src/db', () => ({
   loadProfile: jest.fn(async () => null),
 }));
 
+import { AppState } from 'react-native';
 import { messaging } from '../src/messaging';
+import { clearFocusedConversation, setFocusedConversation } from '../src/messageSound';
 
 type Mocks = Record<string, jest.Mock>;
 const db = jest.requireMock('../src/db') as Mocks;
 
 const PEER = '01FRIENDZ3NDEKTSV4RRFFQ69G';
+const initialAppState = AppState.currentState;
 
 /** Five minutes and four weeks, the two ends of the shipped 1:1 list. */
 const FIVE_MINUTES = 5 * 60;
@@ -91,13 +96,24 @@ async function advance(ms: number): Promise<void> {
 beforeEach(() => {
   messaging.stop();
   jest.useFakeTimers();
+  AppState.currentState = 'active';
+  setFocusedConversation(PEER);
+  let expiry: number | null = null;
   db.getChat!.mockReset().mockResolvedValue(null);
-  db.armExpiry!.mockReset().mockResolvedValue(undefined);
-  db.sweepExpired!.mockReset().mockResolvedValue(0);
+  db.armExpiry!.mockReset().mockImplementation(async (_peer, seconds, now) => {
+    expiry = Math.min(expiry ?? Infinity, now + seconds * 1000);
+  });
+  db.sweepExpired!.mockReset().mockImplementation(async now => {
+    if (expiry !== null && expiry <= now) expiry = null;
+    return 0;
+  });
+  db.nextExpiryAt!.mockImplementation(async () => expiry);
 });
 
 afterEach(() => {
   messaging.stop();
+  clearFocusedConversation(PEER);
+  AppState.currentState = initialAppState;
   jest.useRealTimers();
 });
 

@@ -22,15 +22,15 @@ import {
 import { DISAPPEAR, DISAPPEAR_OPTIONS_ROOM, disappearLabel } from '../blocking';
 import * as db from '../db';
 import { DEVICE_NOUN } from '../deviceNoun';
-import { messaging } from '../messaging';
-import { personName, sanitizeDisplayName, shortId } from '../person';
+import { messaging, type RoomMemberRefusedError } from '../messaging';
+import { personName, sanitizeDisplayName } from '../person';
 import {
   SAFETY_COPY,
   SAFETY_STATUS,
   safetyStateFor,
   type SafetyState,
 } from '../safety';
-import { AGENT_COPY, AI_DISCLOSURE_SENTENCE } from '../machine';
+import { AGENT_TAG } from '../agentTag';
 import { useTheme } from '../theme';
 import { AgentBadge } from '../ui/AgentBadge';
 import { Avatar } from '../ui/Avatar';
@@ -108,7 +108,17 @@ export const ROOM_SAFETY_SUMMARY: Record<SafetyState, string> = {
 export const ROOM_COPY = {
   title: 'Group',
   people: (n: number) => (n === 1 ? 'Just you' : `${n} people`),
+  /** Appended to `people` when the room holds members as AI agents: they
+   * are counted apart from the people. */
+  agents: (n: number) => (n === 1 ? ' · 1 AI agent' : ` · ${n} AI agents`),
   runBy: (name: string) => `${name} runs this room.`,
+  /** In place of `runBy` when the owner is a machine one of this user's
+   * devices recorded. Only the owner's roster changes count, and an earlier
+   * version of that machine's software can still send one, which this phone
+   * applies; nobody else can change who is here. Never shown on the strength
+   * of a tag or a sharing grant, which can name a person. */
+  machineOwns:
+    'Only the machine account that owns this room can change its membership. You can leave or start a new room.',
   youRunIt: 'You run this room.',
   ownerBadge: 'Runs this room',
   youBadge: 'You',
@@ -202,6 +212,16 @@ export const ROOM_COPY = {
     'A block can’t make you invisible in a shared room. Other people quote you and react to you, and they read their copies.',
 
   failed: 'Tacendum couldn’t do that. Try again.',
+  /** An Add refused because the app recognizes the person as an AI agent.
+   * Nothing is sent, but a sequence number may already be reserved. */
+  addAgentRefused: (name: string) =>
+    `Tacendum no longer works with AI agents, so ${name} can’t be added to this room.`,
+  /** The records that decide it could not be read when the Add was made. */
+  addMemberUnchecked: (name: string) =>
+    `Tacendum couldn’t check whether ${name} can join, so they weren’t added. Try again.`,
+  /** The same records could not be read when the Add list was drawn, so
+   * nobody is offered on a guess. */
+  addUnchecked: 'Tacendum couldn’t check who can join this room. Try again.',
   /** The apply stood, the fan-out did not (a relock or a database refusal
    * between them). "Couldn't do that" would be a lie — it DID happen on this
    * device — so this says what is true and how to repair it: redoing the
@@ -212,55 +232,6 @@ export const ROOM_COPY = {
    * cannot be recomposed. Best-effort was already the button's promise. */
   deleteSendFailed: `The room is gone from this ${DEVICE_NOUN}, but the delete couldn’t be sent — other people’s devices keep the room.`,
 
-  /** The member-consent surface. Teaching sits
-   * behind the ⓘ; the honest limits are load-bearing and stated plainly, not
-   * paraphrased — "refusal gates delivery, not display" and "the room is
-   * told" are the two facts the rule turns on. */
-  consentTitle: 'Sharing with agents',
-  consentLead:
-    'An agent in a group only hears the people who choose to share with it. This is your choice, and every person here can see it.',
-  /** The disclosure sentence, QUOTED — the surface this
-   * screen gained. The original wording assumed adoption was the only permission-first moment;
-   * a non-owner human never adopts anything, so THIS is theirs: the instant
-   * they decide to let someone else's agent hear them. Rendered above the
-   * Share action, never beside the outcome. */
-  consentDisclosure: AI_DISCLOSURE_SENTENCE,
-  consentInfoLabel: 'What sharing does',
-  consentInfo: [
-    'Sharing lets this agent send and receive your messages in this room. Not sharing means it never hears you and you never see its messages here — the server enforces that, it isn’t just hidden on your screen.',
-    'Every person in the room is told your choice, because whether the agent can hear you is something they deserve to know before they type. When you stop sharing, the agent itself learns when the server refuses its next frame.',
-    'You can change your mind any time. Changing it here tells the room again.',
-    // The limit the disclosure sentence would otherwise imply away:
-    // the provider side belongs to whoever runs
-    // the agent, and this screen must not characterise it.
-    'Once your words reach that machine, what happens to them is between whoever runs the agent and their AI provider. We don’t see that and can’t speak for it.',
-  ],
-  consentShared:
-    'You’re sharing. This agent can send and receive your messages here.',
-  consentRefused:
-    'You’re not sharing. This agent can’t hear you, and you won’t see its messages here.',
-  consentUndecided:
-    'You haven’t chosen yet. Until you share, this agent can’t hear you and you won’t see its messages here.',
-  consentShare: 'Share',
-  consentStopSharing: 'Don’t share',
-  /** Surfaced from THIS device's own count of what it has shared, never from
-   * the server (the route answers the same whether an edge stored or was
-   * dropped over the cap, and there is no route to ask). Hedged on purpose. */
-  consentCap:
-    'You may have reached your sharing limit — your newest choice might not have taken. Stop sharing with an agent you no longer need, then try again.',
-  /** The edge stood and this device recorded it; only the room wasn’t told
-   * (a blocked member makes a room read-only, or a leg didn’t send). */
-  consentNotAnnounced: `Saved on this ${DEVICE_NOUN}. The room couldn’t be told just now — make the change again so everyone sees it.`,
-  /** Revoke-first fork: the edge is already gone and local state is refused;
-   * only the best-effort human announcement failed. */
-  consentHoldNotAnnounced:
-    'Sharing stopped, but the people in the room couldn’t be told. Try again so they see it.',
-  /** The DELETE itself failed. Revoke-first means no local refusal and no
-   * announcement happened. The prior state may be consented OR undecided,
-   * so this must not claim either that the room was told or that sharing was
-   * known to be active. */
-  consentHoldFailed:
-    'That sharing change didn’t take. Nothing changed or was announced. Try again.',
 } as const;
 
 /** Which inline question is open. Remove carries the member it is about, so
@@ -307,29 +278,19 @@ export function GroupProfileScreen({
   const [slots, setSlots] = useState<db.GroupMemberSlotRow[]>([]);
   const [settings, setSettings] = useState<db.GroupSettingsSlotRow[]>([]);
   const [chats, setChats] = useState<Map<string, db.ChatRow>>(new Map());
-  /** The machine record: members the server confirmed as this
-   * account's machines, for the roster attribution. */
-  const [machines, setMachines] = useState<ReadonlySet<string>>(
+  /** The members this room holds as AI agents (messaging.roomAgentIdsFor:
+   * a recorded machine, the room's own member list, or the marker their
+   * messages here carried). They wear the AI agent tag and are counted
+   * apart; nothing else about them changes here. */
+  const [roomAgents, setRoomAgents] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  /** The marker half of "the roster signal the badge uses":
-   * room members from whom this phone has received an AI-marked
-   * message. This is how a NON-owner — whose `machines` never names someone
-   * else's agent — still learns a member is an agent once it has spoken, so
-   * the consent choice can be offered to the very person it is for. Local and
-   * marker-derived: it never asks the server anything. */
-  const [markerAgents, setMarkerAgents] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  /** This user's own consent decision per agent member — 'undecided' until made. */
-  const [consentStates, setConsentStates] = useState<
-    Map<string, db.AgentConsentState>
-  >(new Map());
-  /** The agent whose consent write is in flight, so its buttons disable. */
-  const [consentBusy, setConsentBusy] = useState<string | null>(null);
-  /** The one advisory line after a decision — the cap surface (from local
-   * count alone) or the room-not-told note. Never an error the decision took. */
-  const [consentNote, setConsentNote] = useState<string | null>(null);
+  /** Machines one of this user's own devices recorded after the server
+   * confirmed them: this device's machine record and a linked device's
+   * machine list. The only signal that may say an AI agent ran the room. */
+  const [confirmedMachines, setConfirmedMachines] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
   /** memberId -> safety number, null while none exists. */
   const [numbers, setNumbers] = useState<Map<string, string | null>>(new Map());
   const [confirming, setConfirming] = useState<Confirming>('none');
@@ -391,29 +352,29 @@ export function GroupProfileScreen({
 
   const refresh = useCallback(() => {
     void (async () => {
-      const [g, c, s, cfg, all, machineIds, markerIds] = await Promise.all([
+      const [g, c, s, cfg, all, agentIds, recognised] = await Promise.all([
         db.getGroup(groupId),
         db.getChat(groupId),
         db.listGroupMemberSlots(groupId),
         db.listGroupSettingsSlots(groupId),
         db.listChats(),
-        // The machine record: which members are this account's
-        // machines, for the roster attribution. Server-confirmed answers
-        // only — see machine.ts for the rule.
-        db.listMachinePeers(),
-        // The marker-derived agent authors in THIS room: who has sent
-        // an AI-marked message here. Lifts "marker-OR-record" to the roster
-        // so a second human can be offered the consent choice about an agent they
-        // do not own. Local — never a server query.
-        db.listRoomAgentAuthorIds(groupId),
+        // Local reads only; nothing here asks the server.
+        messaging.roomAgentIdsFor(groupId).catch(() => new Set<string>()),
+        db.listRecognisedAgents().catch(() => []),
       ]);
       setGroup(g);
       setChat(c);
       setSlots(s);
       setSettings(cfg);
       setChats(new Map(all.map(row => [row.peerId, row])));
-      setMachines(new Set(machineIds));
-      setMarkerAgents(new Set(markerIds));
+      setRoomAgents(agentIds);
+      setConfirmedMachines(
+        new Set(
+          recognised
+            .filter(agent => agent.source !== 'grant')
+            .map(agent => agent.peerId),
+        ),
+      );
     })().catch(() => {});
   }, [groupId]);
 
@@ -429,38 +390,15 @@ export function GroupProfileScreen({
   const isOwner = group !== null && group.ownerId === me.userId;
   const amIn = fold !== null && verdictFor(fold, me.userId) === 'in';
   const others = members.filter(id => id !== me.userId);
-  /** The ROSTER-WRITE class: the room owner's
-   * authoritative slot named this member a machine. The third signal beside
-   * `machines` and `markerAgents`, and the one that reaches a stranger's
-   * phone BEFORE the agent has ever spoken — the consent-bootstrap fix. */
-  const rosterAgent = (id: string): boolean =>
-    fold?.classes[id] === 'integration';
-  /** The attribution for an agent row — each form says only what its signal
-   * can honestly carry:
-   *  - machine_peers → second person ("your AI agent"), the covered case;
-   *  - ROSTER-CLASSED → owner-named ("Claude — Ana's AI agent"): the class is
-   *    the OWNER's claim (the fold's authority writer), so the owner is named
-   *    as the claimant. When that claimant is this account, second person
-   *    again — "You’s AI agent" is a sentence nobody wrote — and a peer
-   *    display-named "You"/"them" cannot forge the self signal in the
-   *    possessive (ChatThreadScreen's nameFor rule): the short id takes the
-   *    slot instead;
-   *  - MARKER-only → neutral ("AI agent (self-labeled)"): the set admitted it
-   *    from its OWN marked speech; the owner claimed nothing, so nobody
-   *    else is named. */
-  const agentAttributed = (id: string, name: string): string => {
-    if (machines.has(id)) return AGENT_COPY.attributed(name);
-    if (group !== null && rosterAgent(id)) {
-      if (group.ownerId === me.userId) return AGENT_COPY.attributed(name);
-      const label = nameFor(group.ownerId);
-      const owner = /^(you|them)$/i.test(label.trim())
-        ? shortId(group.ownerId)
-        : label;
-      return AGENT_COPY.foreignAttributed(name, owner);
-    }
-    return AGENT_COPY.selfLabeled(name);
-  };
-
+  /** Whether a member wears the AI agent tag. Self never does. */
+  const isAgent = (id: string): boolean =>
+    id !== me.userId && roomAgents.has(id);
+  const agentCount = members.filter(isAgent).length;
+  /** The owner is a machine a device of this user recorded. */
+  const ownerIsMachine =
+    group !== null &&
+    group.ownerId !== me.userId &&
+    confirmedMachines.has(group.ownerId);
   // Per-member safety numbers, so `none` versus `unchecked` is honest. Keyed
   // on the joined ids so a roster change reloads exactly once.
   const othersKey = others.join(',');
@@ -480,90 +418,6 @@ export function GroupProfileScreen({
       live = false;
     };
   }, [othersKey]);
-
-  // The agent members this consent surface offers a CHOICE about: an agent this
-  // phone can NAME — the roster class (`rosterAgent`, the owner's
-  // authoritative write) OR the marker (`markerAgents` —
-  // it has sent an AI-marked message here) — that this account does NOT own
-  // (`!machines`). The class half is THE consent-bootstrap fix: a runtime
-  // test proved the marker alone could never reach a second human (the
-  // agent's pre-consent frames are refused, correctly, so no ai row can
-  // exist), leaving this surface unreachable for its entire intended
-  // audience. The choice now appears the moment the stranger opens the room,
-  // BEFORE the agent speaks. This account's OWN agent (`machines` — the
-  // machine_peers this phone paired) is admitted by the owner clause
-  // unconditionally and needs no edge, so offering it a share /
-  // don't-share choice would be a lie: "Share" burns a cap slot on a row no
-  // predicate reads, and "Don't share" announces a hold the delivery never
-  // honours. `machines` still feeds row attribution/badges below — just never
-  // the choice. Self is never an agent.
-  const agentMembers = members.filter(
-    id =>
-      id !== me.userId &&
-      (rosterAgent(id) || markerAgents.has(id)) &&
-      !machines.has(id),
-  );
-
-  // This user's own decision per agent member, reloaded when the set changes.
-  const agentKey = agentMembers.join(',');
-  useEffect(() => {
-    let live = true;
-    void (async () => {
-      const next = new Map<string, db.AgentConsentState>();
-      for (const id of agentKey === '' ? [] : agentKey.split(',')) {
-        next.set(id, await db.getAgentConsent(id).catch(() => 'undecided' as const));
-      }
-      if (live) setConsentStates(next);
-    })();
-    return () => {
-      live = false;
-    };
-  }, [agentKey]);
-
-  /**
-   * Make (or change) the consent decision about one agent. `messaging.setRoomConsent`
-   * writes the global edge (share) or deletes it (hold), records this client's
-   * own act locally, and announces the state into the room — see its doc
-   * comment for the ruled order. The busy row covers the whole call. There is
-   * deliberately no UI-only deadline: setRoomConsent's REST/prekey work is
-   * not cancellable, so Promise.race would re-enable the actions while an
-   * abandoned privacy mutation could still finish and race the retry. A real
-   * bound requires abort + generation ownership inside messaging/API; until
-   * then a stalled dependency can keep this row busy. Outcomes stay exact:
-   * DELETE failure means nothing changed; announcement failure after DELETE
-   * means sharing stopped but the humans were not told.
-   */
-  const decideConsent = (agentId: string, share: boolean) => {
-    setConsentBusy(agentId);
-    setConsentNote(null);
-    void (async () => {
-      try {
-        const { atCap, announced } = await messaging.setRoomConsent(
-          groupId,
-          agentId,
-          share,
-        );
-        if (share && atCap) setConsentNote(ROOM_COPY.consentCap);
-        else if (!announced) {
-          setConsentNote(
-            share
-              ? ROOM_COPY.consentNotAnnounced
-              : ROOM_COPY.consentHoldNotAnnounced,
-          );
-        }
-      } catch {
-        setConsentNote(share ? ROOM_COPY.failed : ROOM_COPY.consentHoldFailed);
-      } finally {
-        setConsentBusy(null);
-        // Reload this agent's decision without waiting on the set-keyed effect
-        // (the member set has not changed, so that effect will not re-run).
-        void db
-          .getAgentConsent(agentId)
-          .then(s => setConsentStates(prev => new Map(prev).set(agentId, s)))
-          .catch(() => {});
-      }
-    })();
-  };
 
   const nameFor = useCallback(
     (id: string): string => {
@@ -622,19 +476,14 @@ export function GroupProfileScreen({
    * announcement row — direction 'out', MY authenticated id as authorId —
    * together with one outbox leg per folded member in ONE transaction. A
    * declined or stale apply returns false and nothing is announced or sent
-   * (messaging:2370's rule, unchanged).
+   * by this operation.
    *
    * WHEN THE APPLY SUCCEEDS AND THE SEND STILL FAILS, the user is told, in
    * two different shapes because the truths differ:
-   *  - a PER-MEMBER failure never throws — it settles as a failed ledger
-   *    leg behind the announcement row, and the thread screen renders the
-   *    ledger's "Not delivered to N of M" line for BOTH row shapes: under
-   *    a room out-bubble, and as the compact danger line inside the
-   *    announcement's own event row (the batched `listFanoutFailures`
-   *    read — this prose twice claimed a surface before it existed;
-   *    a roster announcement is an EVENT row, and the event-row branch now
-   *    renders the notice, testID `fanout-notice-*`). An identity-change
-   *    skip raises the room banner naming them;
+   *  - a per-member failure settles as a failed ledger leg. The thread
+   *    shows "Not delivered to N of M" under an outgoing room message or
+   *    inside the announcement's own event row. An identity-change skip
+   *    raises the room banner naming the affected members.
    *  - the whole enqueue failing (a relock mid-action, a database refusal)
    *    throws AFTER the local change stood, so the generic "couldn't do
    *    that" would be a lie — ROOM_COPY.sendFailed says exactly what
@@ -642,26 +491,22 @@ export function GroupProfileScreen({
    *    seq in the same lane: it applies and fans again).
    */
   const writeRoster = async (memberId: string, state: 'in' | 'out') => {
+    // Someone joining is checked against the records as they are now, before
+    // anything is reserved: the Add list can be older than a record that
+    // makes them an AI agent. Removing someone, leaving and my own rejoin
+    // are never checked, so all three keep working whatever the records say.
+    if (state === 'in' && memberId !== me.userId) {
+      await messaging.checkNewRoomMembers(groupId, [memberId]);
+    }
     const seq = await db.reserveGroupSeq(groupId, 'writer');
-    // THE CLASS CLAIM, owner-only: an OWNER's add of a
-    // member their own machine record names carries `c: 'integration'`, so
-    // the other members' devices — a future stranger's included — can offer
-    // the consent choice before the agent ever speaks. Never emitted by a
-    // non-owner (their lane never counts, and the class is the owner's
-    // statement or nobody's); never guessed — machine_peers is the server's
-    // own answers, and a member it cannot name simply gets no field.
-    const classed =
-      isOwner &&
-      state === 'in' &&
-      (await db.listMachinePeers().catch(() => [] as string[])).includes(
-        memberId,
-      );
-    const cls = classed ? { c: 'integration' as const } : {};
+    // No roster write from this app classes a member as an AI agent. Claims
+    // the room already holds are kept (fanOutMembership carries them to a
+    // newcomer), but a member added here is never classed.
     let appliedLocally = false;
     try {
       await messaging.fanOutMembership(
         groupId,
-        { tcm: 'grp.roster', g: groupId, m: memberId, s: state, n: seq, ...cls },
+        { tcm: 'grp.roster', g: groupId, m: memberId, s: state, n: seq },
         {
           apply: async () => {
             const store = await db.loadGroupStore(groupId);
@@ -673,7 +518,6 @@ export function GroupProfileScreen({
                 memberId,
                 seq,
                 state,
-                ...(classed ? { class: 'integration' as const } : {}),
               },
               ownerOnlyPolicy,
             );
@@ -717,7 +561,22 @@ export function GroupProfileScreen({
         setFailed(ROOM_COPY.addFull(GROUP_MAX_MEMBERS));
         return;
       }
-      await writeRoster(memberId, 'in');
+      try {
+        await writeRoster(memberId, 'in');
+      } catch (err) {
+        if ((err as { name?: string } | null)?.name !== 'RoomMemberRefusedError') {
+          throw err;
+        }
+        // Nothing was sent, but the final check may follow sequence reservation.
+        // Closing the Add list makes it reread the records when reopened.
+        setAdding(false);
+        setFailed(
+          (err as RoomMemberRefusedError).reason === 'ai_agent'
+            ? ROOM_COPY.addAgentRefused(nameFor(memberId))
+            : ROOM_COPY.addMemberUnchecked(nameFor(memberId)),
+        );
+        return;
+      }
       setAdding(false);
       // Only AFTER the add lands, so the offer never implies a membership
       // write that failed.
@@ -752,10 +611,25 @@ export function GroupProfileScreen({
   const openAdd = () =>
     run(async () => {
       const all = await db.listChats();
+      // AI agents are never offered: neither the accounts this user's devices
+      // recorded as agents, nor anyone this room holds as an agent — an agent
+      // re-added here would arrive as an unclassed member. A read that fails
+      // offers nobody: it is not "no agents here".
+      let agents: Set<string>;
+      try {
+        agents = new Set<string>([
+          ...(await db.listRecognisedAgents()).map(a => a.peerId),
+          ...(await messaging.roomAgentIdsFor(groupId)),
+        ]);
+      } catch {
+        setFailed(ROOM_COPY.addUnchecked);
+        return;
+      }
       const ids: string[] = [];
       for (const row of all) {
         if (row.peerId === groupId) continue;
         if (members.includes(row.peerId)) continue;
+        if (agents.has(row.peerId)) continue;
         // A person, not a room: rooms have an anchor, people never do.
         if ((await db.getGroup(row.peerId)) !== null) continue;
         ids.push(row.peerId);
@@ -916,8 +790,10 @@ export function GroupProfileScreen({
             </Text>
             <Text
               style={[t.type.compactBody, styles.heroLine, { color: t.color.inkMuted }]}
+              testID="room-people-line"
             >
-              {ROOM_COPY.people(members.length)}
+              {ROOM_COPY.people(members.length - agentCount) +
+                (agentCount > 0 ? ROOM_COPY.agents(agentCount) : '')}
             </Text>
             {group ? (
               <Text
@@ -928,7 +804,11 @@ export function GroupProfileScreen({
                 ]}
                 testID="room-owner-line"
               >
-                {isOwner ? ROOM_COPY.youRunIt : ROOM_COPY.runBy(ownerName)}
+                {isOwner
+                  ? ROOM_COPY.youRunIt
+                  : ownerIsMachine
+                    ? ROOM_COPY.machineOwns
+                    : ROOM_COPY.runBy(ownerName)}
               </Text>
             ) : null}
           </View>
@@ -988,14 +868,11 @@ export function GroupProfileScreen({
                       isMe
                         ? 'You'
                         : ROOM_COPY.memberRowLabel(
-                            // The attribution rides the spoken name:
-                            // "Claude · laptop — your AI agent. Not checked
-                            // yet" — derived from the id in the machine
-                            // record OR the fold's roster class (owner-named
-                            // for a foreign agent),
-                            // never from the name's own shape.
-                            machines.has(id) || rosterAgent(id)
-                              ? agentAttributed(id, nameFor(id))
+                            // The tag rides the spoken name ("Ana, AI agent.
+                            // Not checked yet"), from the member's id alone,
+                            // never from the shape of its name.
+                            isAgent(id)
+                              ? `${nameFor(id)}, ${AGENT_TAG.spokenClause}`
                               : nameFor(id),
                             stateLabel,
                           )
@@ -1042,21 +919,13 @@ export function GroupProfileScreen({
                             {ROOM_COPY.ownerBadge}
                           </Text>
                         ) : null}
-                        {machines.has(id) || rosterAgent(id) ? (
-                          // The roster attribution (widened by the
-                          // roster-class rule): the stored name
-                          // stays the name; the tag says what it is. From
-                          // the machine record OR the fold's authority-lane
-                          // class and the id alone — a member whose DISPLAY
-                          // NAME merely looks agent-shaped gets no tag. The
-                          // second-person label stays reserved for machines
-                          // this account itself paired.
+                        {isAgent(id) ? (
+                          // The stored name stays the name; the tag says
+                          // what it is. From the member's id alone: a member
+                          // whose display name merely looks like an agent's
+                          // gets no tag.
                           <AgentBadge
-                            label={
-                              machines.has(id)
-                                ? AGENT_COPY.rosterBadge
-                                : AGENT_COPY.foreignRosterBadge
-                            }
+                            label={AGENT_TAG.rosterBadge}
                             testID={`agent-badge-${id}`}
                           />
                         ) : null}
@@ -1231,16 +1100,9 @@ export function GroupProfileScreen({
               lines={[
                 ROOM_COPY.honestLimit,
                 ROOM_COPY.honestLimitInfo,
-                // Teaching copy for the AI tag, only when the roster
-                // actually wears one — the ⓘ teaches what is on screen. The
-                // foreign variant teaches the
-                // owner-added tag with the sanctioned consent sentence.
-                ...(members.some(id => machines.has(id))
-                  ? [AGENT_COPY.rosterInfo]
-                  : []),
-                ...(members.some(id => !machines.has(id) && rosterAgent(id))
-                  ? [AGENT_COPY.foreignRosterInfo]
-                  : []),
+                // Teaching copy for the AI agent tag, only when the roster
+                // actually wears one — the ⓘ teaches what is on screen.
+                ...(agentCount > 0 ? [AGENT_TAG.rosterInfo] : []),
               ]}
               testID="room-roster-info"
             />
@@ -1255,101 +1117,6 @@ export function GroupProfileScreen({
               {ROOM_COPY.noReadReceipts}
             </Text>
           </View>
-
-          {/* The member-consent surface. Shown ONLY when
-              the room actually contains an agent this phone can name — the
-              choice is meaningless otherwise, and the teaching ⓘ would be
-              teaching about nothing. Each agent gets its own decision: share
-              (write the global edge, let it hear you) or don't (delete it).
-              The choice is announced to the room by messaging.setRoomConsent. */}
-          {agentMembers.length > 0 ? (
-            <View style={styles.section} testID="room-consent-section">
-              <Text
-                accessibilityRole="header"
-                style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
-              >
-                {ROOM_COPY.consentTitle}
-              </Text>
-              <Text
-                style={[t.type.compactBody, styles.sectionLine, { color: t.color.inkBody }]}
-              >
-                {ROOM_COPY.consentLead}
-              </Text>
-              {/* The 5.1.2(i) sentence, above every Share button in the
-                  section — permission first, for the human who never adopted
-                  anything and for whom this is the only such moment. */}
-              <Text
-                style={[t.type.compactBody, styles.sectionLine, { color: t.color.inkBody }]}
-                testID="room-consent-disclosure"
-              >
-                {ROOM_COPY.consentDisclosure}
-              </Text>
-              <InfoDisclosure
-                label={ROOM_COPY.consentInfoLabel}
-                lines={[...ROOM_COPY.consentInfo]}
-                testID="room-consent-info"
-              />
-              {agentMembers.map(id => {
-                const state = consentStates.get(id) ?? 'undecided';
-                const stateLine =
-                  state === 'consented'
-                    ? ROOM_COPY.consentShared
-                    : state === 'refused'
-                      ? ROOM_COPY.consentRefused
-                      : ROOM_COPY.consentUndecided;
-                const rowBusy = consentBusy === id;
-                return (
-                  <View key={id} style={styles.consentRow} testID={`consent-${id}`}>
-                    <Text
-                      numberOfLines={1}
-                      style={[t.type.rowTitle, { color: t.color.inkStrong }]}
-                    >
-                      {/* Every row here is an agent by construction (the
-                          choice-set), so the title always carries the
-                          attribution — owner-named for the foreign case the
-                          surface exists for, never an
-                          anonymous ULID. */}
-                      {agentAttributed(id, nameFor(id))}
-                    </Text>
-                    <Text
-                      style={[t.type.compactBody, styles.sectionLine, { color: t.color.inkBody }]}
-                      testID={`consent-state-${id}`}
-                    >
-                      {stateLine}
-                    </Text>
-                    <View style={styles.confirmRow}>
-                      {/* undecided shows both; consented shows only "Don't
-                          share"; refused shows only "Share". */}
-                      {state !== 'consented' ? (
-                        <TextAction
-                          label={ROOM_COPY.consentShare}
-                          onPress={() => decideConsent(id, true)}
-                          disabled={rowBusy}
-                          testID={`consent-share-${id}`}
-                        />
-                      ) : null}
-                      {state !== 'refused' ? (
-                        <TextAction
-                          label={ROOM_COPY.consentStopSharing}
-                          onPress={() => decideConsent(id, false)}
-                          disabled={rowBusy}
-                          testID={`consent-stop-${id}`}
-                        />
-                      ) : null}
-                    </View>
-                  </View>
-                );
-              })}
-              {consentNote !== null ? (
-                <Text
-                  style={[t.type.compactBody, styles.sectionLine, { color: t.color.warningInk }]}
-                  testID="room-consent-note"
-                >
-                  {consentNote}
-                </Text>
-              ) : null}
-            </View>
-          ) : null}
 
           {/* The timer: MY slot is the control, the MINIMUM is the room. */}
           <View style={styles.section}>
@@ -1657,7 +1424,6 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
   },
   addList: { marginTop: 4 },
-  consentRow: { marginTop: 16 },
 
   timerRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12 },
   timerChip: {

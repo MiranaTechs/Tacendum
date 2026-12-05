@@ -148,6 +148,14 @@ test('an attachment download in flight across a relock writes nothing into the d
   crypto.blobDecrypt.mockResolvedValue('UkVBTF9JTUFHRQ==');
 
   await db.initDb();
+  const real = sqlite.instances.get('tacendum.sqlite')!;
+  const execute = real.execute.getMockImplementation()!;
+  real.execute.mockImplementation((sql, ...args) => {
+    if (String(sql).startsWith('INSERT INTO attachments')) {
+      return { rows: [], rowsAffected: 1 };
+    }
+    return execute(sql, ...args);
+  });
   await messaging.start('me-user');
   await flush();
 

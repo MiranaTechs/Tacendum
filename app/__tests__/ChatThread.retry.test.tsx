@@ -9,12 +9,27 @@
  * Harness follows ChatThread.blocking.test.tsx.
  */
 
+
+jest.mock('../src/ws', () => ({
+  WsClient: class {
+    onFrame() {}
+    onState() {}
+    start() {}
+    stop() {}
+    get isOpen() { return false; }
+  },
+}));
+
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import { AccessibilityInfo, Text } from 'react-native';
+import { previewFile } from 'tacendum-attach';
+import { blobEncrypt, encryptText, hasSession, setSecret } from 'tacendum-crypto';
+import * as api from '../src/api';
 import * as db from '../src/db';
-import { messaging } from '../src/messaging';
+import { AUTH_TOKEN_KEY, messaging } from '../src/messaging';
 import { ChatThreadScreen } from '../src/screens/ChatThreadScreen';
+import { session } from '../src/session';
 
 interface FakeDb {
   name: string;
@@ -146,12 +161,12 @@ afterEach(async () => {
   jest.restoreAllMocks();
 });
 
-async function renderThread(): Promise<ReactTestRenderer.ReactTestRenderer> {
+async function renderThread(peerId = PEER): Promise<ReactTestRenderer.ReactTestRenderer> {
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(() => {
     tree = ReactTestRenderer.create(
       <ChatThreadScreen
-        peerId={PEER}
+        peerId={peerId}
         onBack={jest.fn()}
         onOpenPeerProfile={jest.fn()}
         onOpenPhoto={jest.fn()}
@@ -201,7 +216,129 @@ function spyAnnounce(): jest.SpyInstance {
   return spy;
 }
 
+
+test('a document read that finishes after the workspace changes does not open a preview', async () => {
+  const file = { tcm: 'file', att: 'blob-1', key: 'a2V5', name: 'notes.pdf', size: 5, mime: 'application/pdf' };
+  rowsNow = [{ ...THEIRS, body: JSON.stringify(file) }];
+  attachmentsNow = [{ msgId: THEIRS.msgId, direction: 'in', state: 'ready', dataB64: 'UExBSU4=' }];
+  const tree = await renderThread();
+  let release!: (row: Awaited<ReturnType<typeof db.getAttachment>>) => void;
+  const read = jest.spyOn(db, 'getAttachment').mockImplementationOnce(() =>
+    new Promise(resolve => { release = resolve; }),
+  );
+  const preview = jest.mocked(previewFile).mockClear();
+  try {
+    const control = tree.root.findAll(node =>
+      node.props.accessibilityLabel?.startsWith('Document, notes.pdf') && node.props.onPress,
+    )[0];
+    await ReactTestRenderer.act(async () => { control.props.onPress(); });
+    expect(read).toHaveBeenCalledWith(THEIRS.msgId, 'in');
+    session.advanceEpoch();
+    await ReactTestRenderer.act(async () => {
+      release({ ...attachmentsNow[0] } as unknown as NonNullable<Awaited<ReturnType<typeof db.getAttachment>>>);
+    });
+    expect(preview).not.toHaveBeenCalled();
+  } finally {
+    await ReactTestRenderer.act(() => tree.unmount());
+  }
+});
+
 describe('chat thread — tap to retry', () => {
+
+  test.each([
+    { tcm: 'image', att: 'blob-1', key: 'a2V5', w: 120, h: 90 },
+    { tcm: 'file', att: 'blob-1', key: 'a2V5', name: 'notes.pdf', size: 5, mime: 'application/pdf' },
+    { tcm: 'voice', att: 'blob-1', key: 'a2V5', dur: 2 },
+  ])('a $tcm retry cannot echo into a different workspace', async envelope => {
+    rowsNow = [{ ...PHOTO_FAILED, body: JSON.stringify(envelope) }];
+    attachmentsNow = [{ msgId: '01PHOTO', direction: 'out', state: 'ready', dataB64: 'UExBSU4=', w: 120, h: 90 }];
+    const tree = await renderThread();
+    let release!: (row: Awaited<ReturnType<typeof db.getAttachment>>) => void;
+    const original = await db.getAttachment('01PHOTO', 'out');
+    const read = jest.spyOn(db, 'getAttachment').mockImplementationOnce(() =>
+      new Promise(resolve => { release = resolve; }),
+    );
+    const echo = jest.spyOn(db, 'insertMessage');
+    const remove = jest.spyOn(db, 'deleteMessage');
+
+    try {
+      await ReactTestRenderer.act(async () => { byId(tree, 'retry-01PHOTO')[0].props.onPress(); });
+      expect(read).toHaveBeenCalledWith('01PHOTO', 'out');
+      session.advanceEpoch();
+      session.setMode('duress');
+      await ReactTestRenderer.act(async () => { release(original); });
+      expect(echo).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+    } finally {
+      session.setMode('real');
+      await ReactTestRenderer.act(() => tree.unmount());
+    }
+  });
+
+  test('Room text cannot echo after its mention lookup crosses into a different workspace', async () => {
+    const who = '01HQBBBB00000000000000000A';
+    let release!: (chat: Awaited<ReturnType<typeof db.getChat>>) => void;
+    const read = jest.spyOn(db, 'getChat').mockImplementationOnce(() =>
+      new Promise(resolve => { release = resolve; }),
+    );
+    const echo = jest.spyOn(db, 'insertMessage');
+    const send = messaging.fanOut('room', JSON.stringify({
+      tcm: 'mention', text: '@Someone hello', who: [who],
+    })).catch(() => undefined);
+    expect(read).toHaveBeenCalledWith(who);
+
+    try {
+      session.advanceEpoch();
+      session.setMode('duress');
+      release(null);
+      await send;
+      expect(echo).not.toHaveBeenCalled();
+    } finally {
+      session.setMode('real');
+    }
+  });
+
+  test.each([MINE_FAILED, REPLY_FAILED])('a failed Room message ($msgId) retries its stored body through Room delivery', async row => {
+    const roomId = 'room-picnic';
+    rowsNow = [{ ...row, peerId: roomId }];
+    jest.spyOn(db, 'getGroup').mockResolvedValue({
+      groupId: roomId,
+      ownerId: 'account-alice',
+      name: 'Picnic',
+    });
+    const sendText = jest.spyOn(messaging, 'sendText').mockRejectedValue(new Error('not a peer'));
+    const fanOut = jest.spyOn(messaging, 'fanOut').mockResolvedValue({
+      localMsgId: 'replacement-message',
+      skipped: [],
+    });
+    const remove = jest.spyOn(messaging, 'deleteForMe').mockResolvedValue(undefined);
+    const tree = await renderThread(roomId);
+
+    await ReactTestRenderer.act(async () => {
+      byId(tree, `retry-${row.msgId}`)[0].props.onPress();
+    });
+
+    expect(fanOut).toHaveBeenCalledWith(roomId, row.body);
+    expect(sendText).not.toHaveBeenCalled();
+    expect(remove).toHaveBeenCalledWith(row.msgId, 'out');
+  });
+
+  test('an unreadable conversation type does not fall through to direct delivery', async () => {
+    jest.spyOn(db, 'getGroup').mockRejectedValue(new Error('connection closed'));
+    const sendText = jest.spyOn(messaging, 'sendText').mockResolvedValue(undefined);
+    const fanOut = jest.spyOn(messaging, 'fanOut');
+    const remove = jest.spyOn(messaging, 'deleteForMe');
+    const tree = await renderThread();
+
+    await ReactTestRenderer.act(async () => {
+      byId(tree, 'retry-01MINE')[0].props.onPress();
+    });
+
+    expect(sendText).not.toHaveBeenCalled();
+    expect(fanOut).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
   test('Try again replaces the failed row with a fresh send, never a second copy', async () => {
     const announce = spyAnnounce();
     // What the real sendText does from the thread's seat: a new pending row
@@ -451,32 +588,52 @@ describe('chat thread — tap to retry', () => {
     await ReactTestRenderer.act(() => readyTree.unmount());
   });
 
-  test('a photo retry re-runs the whole pipeline from the stored bytes', async () => {
+  test('a photo retry uploads the saved bytes and enqueues a new pointer for its recipient', async () => {
     rowsNow = [THEIRS, { ...PHOTO_FAILED }];
     attachmentsNow = [
       { msgId: '01PHOTO', direction: 'out', state: 'ready', dataB64: 'UExBSU4=', w: 120, h: 90 },
     ];
-    const sendImage = jest
-      .spyOn(messaging, 'sendImage')
-      .mockResolvedValue(undefined as never);
-    const remove = jest
-      .spyOn(db, 'deleteMessage')
-      .mockImplementation(async (msgId: string) => {
-        rowsNow = rowsNow.filter(r => r.msgId !== msgId);
-      });
+    const createAttachment = jest.spyOn(api, 'apiCreateAttachment').mockResolvedValue({
+      attachmentId: 'fresh-blob',
+      uploadUrl: 'https://blobs.invalid/upload',
+    });
+    const upload = jest.spyOn(api, 'uploadBlob').mockResolvedValue(undefined);
+    const encryptBlob = jest.mocked(blobEncrypt);
+    const encryptMessage = jest.mocked(encryptText);
+    jest.mocked(hasSession).mockResolvedValueOnce(true);
+    await setSecret(AUTH_TOKEN_KEY, 'token-for-this-test');
+    await messaging.start('account-alice');
+
+    const enqueue = jest.spyOn(db, 'enqueueOutgoing');
+    const putAttachment = jest.spyOn(db, 'putAttachment');
+    const remove = jest.spyOn(db, 'deleteMessage').mockImplementation(async msgId => {
+      rowsNow = rowsNow.filter(r => r.msgId !== msgId);
+    });
 
     const tree = await renderThread();
-    await ReactTestRenderer.act(async () => {
-      byId(tree, 'retry-01PHOTO')[0].props.onPress();
-    });
-    await settle();
+    try {
+      await ReactTestRenderer.act(async () => {
+        byId(tree, 'retry-01PHOTO')[0].props.onPress();
+      });
+      await settle();
 
-    // Fresh blobEncrypt + upload + pointer — the old presigned blob may be
-    // gone, so the pointer in the failed row is never trusted.
-    expect(sendImage).toHaveBeenCalledWith(PEER, 'UExBSU4=', 120, 90);
-    expect(remove).toHaveBeenCalledWith('01PHOTO', 'out');
-
-    await ReactTestRenderer.act(() => tree.unmount());
+      const ciphertext = 'YmxvYg==';
+      expect(encryptBlob).toHaveBeenCalledWith('UExBSU4=');
+      expect(createAttachment).toHaveBeenCalledWith('token-for-this-test', ciphertext.length);
+      expect(upload).toHaveBeenCalledWith('https://blobs.invalid/upload', ciphertext);
+      const freshBody = JSON.stringify({ tcm: 'image', att: 'fresh-blob', key: 'a2V5', w: 120, h: 90 });
+      expect(encryptMessage).toHaveBeenCalledWith('account-alice', PEER, freshBody);
+      expect(enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({ peerId: PEER, direction: 'out', body: freshBody }),
+        expect.objectContaining({ msgType: 'ciphertext', payload: 'AAAA' }),
+      );
+      expect(putAttachment).toHaveBeenCalledWith(enqueue.mock.calls[0][0].msgId, 'out', 'ready', 'UExBSU4=', 120, 90);
+      expect(remove).toHaveBeenCalledWith('01PHOTO', 'out');
+      expect(remove.mock.invocationCallOrder[0]).toBeGreaterThan(putAttachment.mock.invocationCallOrder[0]);
+    } finally {
+      messaging.stop();
+      await ReactTestRenderer.act(() => tree.unmount());
+    }
   });
 
   test('exhaustion arriving over the notify path is announced once, and only once', async () => {

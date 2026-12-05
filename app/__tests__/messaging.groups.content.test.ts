@@ -111,6 +111,7 @@ jest.mock('../src/db', () => ({
   listGroupSettingsSlots: jest.fn(),
   // The marker-OR-record agent set fanOut prunes non-mention legs by.
   listMachinePeers: jest.fn(),
+  listRecognisedAgents: jest.fn(),
   listRoomAgentAuthorIds: jest.fn(),
   reserveGroupSeq: jest.fn(),
   enqueueOutgoingFanout: jest.fn(),
@@ -246,6 +247,7 @@ function resetDb(): void {
     // No agents in this room by default, so fanOut prunes nobody and
     // the compose-once-fan-out-N properties below read the full roster.
     ['listMachinePeers', []],
+    ['listRecognisedAgents', []],
     ['listRoomAgentAuthorIds', []],
     ['listGroupSettingsSlots', []],
     ['reserveGroupSeq', 7],
@@ -561,7 +563,7 @@ describe('duress: one decoy row, ZERO frames, ZERO uploads', () => {
       },
     ],
   ] as const)(
-    'a duress %s writes ONE decoy row and touches neither the wire, nor the blob store, nor the room anchor',
+    'a duress %s reads the local Room settings and writes only a local row',
     async (_kind, send, checkBody) => {
       session.setMode('duress');
       await send();
@@ -573,15 +575,14 @@ describe('duress: one decoy row, ZERO frames, ZERO uploads', () => {
       expect(echoed.status).toBe('sent');
       checkBody(echoed.body);
 
-      // ZERO frames, ZERO uploads, ZERO crypto — and the anchor was never
-      // read: a duress session must not consult room state to fake a send.
       expect(ws.calls.send).not.toHaveBeenCalled();
       expect(crypto.blobEncrypt).not.toHaveBeenCalled();
       expect(api.apiCreateAttachment).not.toHaveBeenCalled();
       expect(api.uploadBlob).not.toHaveBeenCalled();
       expect(crypto.encryptText).not.toHaveBeenCalled();
       expect(db.enqueueOutgoingFanout).not.toHaveBeenCalled();
-      expect(db.getGroup).not.toHaveBeenCalled();
+      expect(db.getGroup).toHaveBeenCalledWith(ROOM);
+      expect(db.listGroupSettingsSlots).toHaveBeenCalledWith(ROOM);
     },
   );
 
@@ -721,18 +722,22 @@ describe('reply, edit, retract and react — the same branches as 1:1', () => {
 // ---------------------------------------------------------------------------
 
 /**
- * A room CONTENT message reaches an AGENT member only when it
- * @mentions that agent. The sender excludes the
- * unmentioned agent's leg BY DEFAULT — a clean non-send, never a failed leg —
- * while a HUMAN leg always sends. Membership events still fan to the whole
- * roster except for the ruled `grp.consent/hold`: that courtesy event
- * reaches humans after revocation and intentionally omits its subject agent.
- * `share` still reaches the whole roster. The mutation that reverts the
- * content exclusion turns each of the first three red.
+ * A room CONTENT message reaches no AI agent of the room. Every kind a person
+ * composes — text, a mention of the agent, a reply to the agent's row, an
+ * edit, a reaction, a screenshot notice — reaches every human member and no
+ * agent, whichever record makes the member an agent here. The one exception
+ * is a RETRACTION: a tombstone carries an id and no words, so it still
+ * reaches the agents that may hold the words it takes back (the agents the
+ * target row mentioned; every agent when the target is not here or its ref
+ * cannot be split), exactly as builds up to 34 decided it. Membership events
+ * keep their roster-wide audience.
  */
-describe('a room message reaches an agent only when it names the agent', () => {
+describe('a room message reaches no AI agent; a retraction still reaches the agents that may hold its words', () => {
   const HUMAN = member(0);
   const AGENT = member(1);
+  const AGENT_ROW = `${AGENT}.01TGT0000000000000000000AA`;
+  const HUMAN_ROW = `${HUMAN}.01TGT0000000000000000000AA`;
+  const MY_ROW = `${ME}.01MINE000000000000000000AA`;
 
   /** A structured mention envelope: one U+FFFC mark per named id, exactly the
    * shape envelope.ts refuses unless mentionMarkCount === who.length. */
@@ -758,81 +763,172 @@ describe('a room message reaches an agent only when it names the agent', () => {
     return ids;
   }
 
+  /** The records builds up to 34 already read as "an agent of this room",
+   * one at a time. A retraction is decided with these alone. */
+  const EARLIER_SOURCES: Array<[string, () => void]> = [
+    ['a machine this phone recorded', () => {
+      db.listMachinePeers!.mockResolvedValue([AGENT]);
+    }],
+    ["the owner's roster class", () => {
+      db.listGroupMemberSlots!.mockResolvedValue([
+        ...rosterSlots([ME, HUMAN]),
+        { memberId: AGENT, writerId: ME, seq: 3, state: 'in' as const, class: 'integration' as const },
+      ]);
+    }],
+    ['the AI marker on its own messages here', () => {
+      db.listRoomAgentAuthorIds!.mockResolvedValue([AGENT]);
+    }],
+  ];
+  /** The records only this build reads: to builds up to 34 such an account
+   * was a person and received every message, retractions included. */
+  const RECOGNISED_ONLY_SOURCES: Array<[string, () => void]> = [
+    ["a machine this account's linked device recorded", () => {
+      db.listRecognisedAgents!.mockResolvedValue([{ peerId: AGENT, source: 'sibling' }]);
+    }],
+    ['an agent the user shares with', () => {
+      db.listRecognisedAgents!.mockResolvedValue([{ peerId: AGENT, source: 'grant' }]);
+    }],
+  ];
+  /** Every record that makes AGENT an agent of this room, one at a time. */
+  const SOURCES: Array<[string, () => void]> = [
+    ...EARLIER_SOURCES,
+    ...RECOGNISED_ONLY_SOURCES,
+  ];
+
   beforeEach(() => {
-    // A three-seat room: the owner (ME), one human, one of the owner's agents.
+    // A three-seat room: the owner (ME), one human, one agent — and, until a
+    // case says otherwise, no record that makes anyone an agent.
     db.listGroupMemberSlots!.mockResolvedValue(rosterSlots([ME, HUMAN, AGENT]));
-    // The owner's own client knows its agent from the adopted-machine record,
-    // before the agent has even spoken (the app's marker-OR-record set).
-    db.listMachinePeers!.mockResolvedValue([AGENT]);
+    db.listMachinePeers!.mockResolvedValue([]);
+    db.listRecognisedAgents!.mockResolvedValue([]);
     db.listRoomAgentAuthorIds!.mockResolvedValue([]);
   });
 
-  it('a NON-mention grp.msg excludes the agent leg, keeps the human, and marks NO leg failed', async () => {
+  it.each(SOURCES)(
+    '%s: text, a mention of it, a reply to its row, an edit, a reaction and a screenshot notice reach the human and not the agent',
+    async (_label, record) => {
+      record();
+      await startMessaging();
+      const sends: Array<() => Promise<unknown>> = [
+        () => messaging.fanOut(ROOM, 'anyone around?'),
+        () => messaging.fanOut(ROOM, mention('ping', [AGENT])),
+        () => messaging.sendReply(ROOM, AGENT_ROW, 'in', 'keep going'),
+        async () => {
+          db.getMessage!.mockResolvedValue({ body: mention('ping', [AGENT]), authorId: ME });
+          await messaging.sendEdit(ROOM, MY_ROW, 'better ping');
+        },
+        async () => {
+          db.getMessage!.mockResolvedValue({ body: 'plain words', authorId: AGENT });
+          await messaging.sendReaction(ROOM, AGENT_ROW, 'in', '❤️');
+        },
+        () => messaging.sendScreenshotNotice(ROOM),
+      ];
+      for (const send of sends) {
+        crypto.encryptText!.mockClear();
+        await send();
+        const seen = recipientsOfKind('grp.msg');
+        expect(seen.has(HUMAN)).toBe(true);
+        expect(seen.has(AGENT)).toBe(false);
+      }
+    },
+  );
+
+  it.each(SOURCES)(
+    '%s: a retraction of a row that mentioned the agent reaches it, and the human',
+    async (_label, record) => {
+      record();
+      db.getMessage!.mockResolvedValue({ body: mention('ping', [AGENT]), authorId: ME });
+      await startMessaging();
+      await messaging.sendDelete(ROOM, MY_ROW);
+
+      const seen = recipientsOfKind('grp.msg');
+      expect(seen.has(AGENT)).toBe(true);
+      expect(seen.has(HUMAN)).toBe(true);
+    },
+  );
+
+  it.each(EARLIER_SOURCES)(
+    '%s: a retraction of a row that did not mention the agent reaches only the human',
+    async (_label, record) => {
+      record();
+      db.getMessage!.mockResolvedValue({ body: 'plain words', authorId: ME });
+      await startMessaging();
+      await messaging.sendDelete(ROOM, MY_ROW);
+
+      const seen = recipientsOfKind('grp.msg');
+      expect(seen.has(AGENT)).toBe(false);
+      expect(seen.has(HUMAN)).toBe(true);
+    },
+  );
+
+  it.each(RECOGNISED_ONLY_SOURCES)(
+    '%s: a retraction of a row that did not mention the agent reaches the agent and the human, as it did when it was sent every message',
+    async (_label, record) => {
+      record();
+      db.getMessage!.mockResolvedValue({ body: 'plain words', authorId: ME });
+      await startMessaging();
+      await messaging.sendDelete(ROOM, MY_ROW);
+
+      const seen = recipientsOfKind('grp.msg');
+      expect(seen.has(AGENT)).toBe(true);
+      expect(seen.has(HUMAN)).toBe(true);
+    },
+  );
+
+  it.each(SOURCES)(
+    '%s: a retraction whose target is not here reaches every agent — a tombstone carries no words',
+    async (_label, record) => {
+      record();
+      db.getMessage!.mockResolvedValue(null);
+      await startMessaging();
+      await messaging.sendDelete(ROOM, HUMAN_ROW);
+
+      const seen = recipientsOfKind('grp.msg');
+      expect(seen.has(AGENT)).toBe(true);
+      expect(seen.has(HUMAN)).toBe(true);
+    },
+  );
+
+  it('a member with no such record is a person: every kind reaches it', async () => {
+    await startMessaging();
+    await messaging.fanOut(ROOM, 'anyone around?');
+    const seen = recipientsOfKind('grp.msg');
+    expect(seen.has(AGENT)).toBe(true);
+    expect(seen.has(HUMAN)).toBe(true);
+  });
+
+  it('the agent’s exclusion is a clean non-send: it is absent from the enqueued legs and no leg is marked failed', async () => {
+    db.listMachinePeers!.mockResolvedValue([AGENT]);
     await startMessaging();
     await messaging.fanOut(ROOM, 'anyone around?');
 
-    const seen = recipientsOfKind('grp.msg');
-    expect(seen.has(HUMAN)).toBe(true);
-    expect(seen.has(AGENT)).toBe(false);
-
-    // Clean exclusion, NOT the consent-refused leg: the agent is absent from the
-    // enqueued legs entirely (not a failed entry), and nothing was marked
-    // failed. The two cases are kept distinct.
     const [, legs] = enqueuedFanouts()[0];
     expect(legs.map(l => l.peerId)).toEqual([HUMAN]);
     expect(legs.some(l => l.failed === true)).toBe(false);
     expect(db.markLegFailed).not.toHaveBeenCalled();
   });
 
-  it('a grp.msg that @mentions the agent DELIVERS to it (and to the human)', async () => {
-    await startMessaging();
-    await messaging.fanOut(ROOM, mention('ping', [AGENT]));
+  it.each(SOURCES)(
+    '%s: a hold about another agent reaches the human and not this agent',
+    async (_label, record) => {
+      record();
+      await startMessaging();
+      await messaging.fanOutMembership(ROOM, {
+        tcm: 'grp.consent',
+        g: ROOM,
+        a: member(7),
+        s: 'hold',
+        n: 9,
+      });
 
-    const seen = recipientsOfKind('grp.msg');
-    expect(seen.has(AGENT)).toBe(true);
-    expect(seen.has(HUMAN)).toBe(true);
-  });
-
-  it('the marker-record path excludes an agent a co-member has only HEARD (no machine_peers)', async () => {
-    // A non-owner co-member holds no machine record; its ONLY agent signal is
-    // the AI-marked author it has heard in the room. Same exclusion result.
-    db.listMachinePeers!.mockResolvedValue([]);
-    db.listRoomAgentAuthorIds!.mockResolvedValue([AGENT]);
-    await startMessaging();
-    await messaging.fanOut(ROOM, 'anyone around?');
-
-    const seen = recipientsOfKind('grp.msg');
-    expect(seen.has(AGENT)).toBe(false);
-    expect(seen.has(HUMAN)).toBe(true);
-  });
-
-  it('the ROSTER-CLASS path excludes an agent the owner’s write classed — before it has EVER spoken', async () => {
-    // The stranger's phone: no machine record, no ai rows — the ONLY agent
-    // signal is the class on the owner's authoritative roster slot. The
-    // exclusion no longer waits for the agent to have spoken (and a human,
-    // never classed, is never touched).
-    db.listMachinePeers!.mockResolvedValue([]);
-    db.listRoomAgentAuthorIds!.mockResolvedValue([]);
-    db.listGroupMemberSlots!.mockResolvedValue([
-      ...rosterSlots([ME, HUMAN]),
-      { memberId: AGENT, writerId: ME, seq: 3, state: 'in' as const, class: 'integration' as const },
-    ]);
-    await startMessaging();
-    await messaging.fanOut(ROOM, 'anyone around?');
-
-    const seen = recipientsOfKind('grp.msg');
-    expect(seen.has(AGENT)).toBe(false);
-    expect(seen.has(HUMAN)).toBe(true);
-
-    // …and an @mention still reaches it: the class informs, it never silences.
-    crypto.encryptText!.mockClear();
-    await messaging.fanOut(ROOM, mention('ping', [AGENT]));
-    const mentioned = recipientsOfKind('grp.msg');
-    expect(mentioned.has(AGENT)).toBe(true);
-    expect(mentioned.has(HUMAN)).toBe(true);
-  });
+      const holdRecipients = recipientsOfKind('grp.consent');
+      expect(holdRecipients.has(AGENT)).toBe(false);
+      expect(holdRecipients.has(HUMAN)).toBe(true);
+    },
+  );
 
   it('grp.consent is direction-aware: hold tells humans only; share still tells the full roster including the agent', async () => {
+    db.listMachinePeers!.mockResolvedValue([AGENT]);
     await startMessaging();
     // A revoked subject learns from its next
     // server-refused frame, not a courtesy leg through the closed channel.
@@ -848,8 +944,9 @@ describe('a room message reaches an agent only when it names the agent', () => {
     expect(holdRecipients.has(AGENT)).toBe(false);
     expect(holdRecipients.has(HUMAN)).toBe(true);
 
-    // Share is unchanged: the freshly written edge admits the agent's own
-    // stance leg, and all other members receive it too.
+    // A share announcement handed straight to the membership fan-out keeps
+    // the roster-wide audience membership events have. (Nothing in this
+    // build composes one.)
     crypto.encryptText!.mockClear();
     await messaging.fanOutMembership(ROOM, {
       tcm: 'grp.consent',
@@ -861,90 +958,5 @@ describe('a room message reaches an agent only when it names the agent', () => {
     const shareRecipients = recipientsOfKind('grp.consent');
     expect(shareRecipients.has(AGENT)).toBe(true);
     expect(shareRecipients.has(HUMAN)).toBe(true);
-  });
-
-  // -- The "addressed-or-owned" rule ---------------------
-  // The pure @mention test was TOO NARROW. An agent ALSO keeps its content
-  // leg on a REPLY-TO-CONTINUE (a reply to a row IT authored) and on a
-  // LIFECYCLE carrier (edit/del/react) whose TARGET it already received.
-  // Ordinary non-mention chatter is still excluded; a human never is.
-  const AGENT_ROW = `${AGENT}.01TGT0000000000000000000AA`;
-  const HUMAN_ROW = `${HUMAN}.01TGT0000000000000000000AA`;
-  const MY_ROW = `${ME}.01MINE000000000000000000AA`;
-
-  it('reply-to-continue: a reply to the AGENT’s own row reaches the agent (the demo-critical leg) and the human — no @mention anywhere', async () => {
-    await startMessaging();
-    await messaging.sendReply(ROOM, AGENT_ROW, 'in', 'keep going');
-
-    const seen = recipientsOfKind('grp.msg');
-    expect(seen.has(AGENT)).toBe(true); // reddens if the reply branch reverts
-    expect(seen.has(HUMAN)).toBe(true);
-  });
-
-  it('reply-to-continue does NOT reach an agent when the reply targets a HUMAN’s row', async () => {
-    await startMessaging();
-    await messaging.sendReply(ROOM, HUMAN_ROW, 'in', 'ok');
-
-    const seen = recipientsOfKind('grp.msg');
-    expect(seen.has(AGENT)).toBe(false);
-    expect(seen.has(HUMAN)).toBe(true);
-  });
-
-  it('edit of a row that MENTIONED the agent reaches it (lifecycle #3)', async () => {
-    // The target — my own earlier row — mentioned the agent, so the agent
-    // received it and must receive the rewrite.
-    db.getMessage!.mockResolvedValue({ body: mention('ping', [AGENT]), authorId: ME });
-    await startMessaging();
-    await messaging.sendEdit(ROOM, MY_ROW, 'better ping');
-
-    const seen = recipientsOfKind('grp.msg');
-    expect(seen.has(AGENT)).toBe(true);
-    expect(seen.has(HUMAN)).toBe(true);
-  });
-
-  it('delete of a row that MENTIONED the agent reaches it (lifecycle #3)', async () => {
-    db.getMessage!.mockResolvedValue({ body: mention('ping', [AGENT]), authorId: ME });
-    await startMessaging();
-    await messaging.sendDelete(ROOM, MY_ROW);
-
-    const seen = recipientsOfKind('grp.msg');
-    expect(seen.has(AGENT)).toBe(true);
-    expect(seen.has(HUMAN)).toBe(true);
-  });
-
-  it('EDIT whose target the agent never received stays EXCLUDED — the NEW body never leaks', async () => {
-    // Target not in this phone's store (getMessage → null). An edit carries a
-    // new body, so the undeterminable default MUST exclude the agent.
-    db.getMessage!.mockResolvedValue(null);
-    await startMessaging();
-    await messaging.sendEdit(ROOM, MY_ROW, 'secret new words');
-
-    const seen = recipientsOfKind('grp.msg');
-    expect(seen.has(AGENT)).toBe(false); // reddens if edit default-includes
-    expect(seen.has(HUMAN)).toBe(true);
-  });
-
-  it('DELETE whose target the agent never received still INCLUDES the agent — a tombstone carries no body (the safe-default asymmetry vs edit)', async () => {
-    db.getMessage!.mockResolvedValue(null);
-    await startMessaging();
-    await messaging.sendDelete(ROOM, MY_ROW);
-
-    const seen = recipientsOfKind('grp.msg');
-    expect(seen.has(AGENT)).toBe(true);
-    expect(seen.has(HUMAN)).toBe(true);
-  });
-
-  it('REACTION to the agent’s OWN row reaches it; a reaction with an unresolvable target does not', async () => {
-    // Authored-by-agent target: included even with no mention.
-    db.getMessage!.mockResolvedValue({ body: 'plain words', authorId: AGENT });
-    await startMessaging();
-    await messaging.sendReaction(ROOM, AGENT_ROW, 'in', '❤️');
-    expect(recipientsOfKind('grp.msg').has(AGENT)).toBe(true);
-
-    // Undeterminable target (null): EXCLUDE.
-    db.getMessage!.mockResolvedValue(null);
-    crypto.encryptText!.mockClear();
-    await messaging.sendReaction(ROOM, HUMAN_ROW, 'in', '❤️');
-    expect(recipientsOfKind('grp.msg').has(AGENT)).toBe(false);
   });
 });

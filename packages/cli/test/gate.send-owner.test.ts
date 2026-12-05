@@ -115,21 +115,10 @@ type Primitive = (typeof RATCHET_PRIMITIVES)[number];
  * same invariant locally (assertSocketOpen before any ratchet work).
  * messaging.ts DEFINES the primitives and imports nothing from itself, so it
  * does not appear here.
- *
- * attend.ts (`realTypingChannel`) is the second exemption,
- * for `encryptText` ONLY — typing never bootstraps X3DH, so it has no claim
- * on `establishSession` and gets none. The argument, to the bar above:
- * typing chatter leaves as the relay-only `typing` frame — no msgId, no
- * receipt, no queue row — on one 'send'-role socket held for the turn, so it
- * cannot route through send.ts's one-shot receipt-waiting dial; the call
- * site names send.ts as the rule's owner, dials BEFORE any ratchet work and
- * enforces `ws.isOpen()` on the reuse path before each advance; and the
- * dead-transport tests in attend.typing.test.ts prove a dead socket costs
- * zero advances (gate.call-socket-liveness.test.ts's shape).
  */
 const ALLOWED_IMPORTERS: Record<Primitive, string[]> = {
   establishSession: ['call-session.ts', 'send.ts'],
-  encryptText: ['attend.ts', 'call-session.ts', 'send.ts'],
+  encryptText: ['call-session.ts', 'send.ts'],
 };
 
 /**

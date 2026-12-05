@@ -17,10 +17,28 @@ export interface LockUiOverride {
   autolockSec?: number;
 }
 
+let epoch = 0;
+let accountId: string | null = null;
 let mode: SessionMode = 'real';
 let lockUi: LockUiOverride = {};
 
 export const session = {
+  get epoch(): number {
+    return epoch;
+  },
+  advanceEpoch(): void {
+    epoch++;
+  },
+  setAccountId(next: string | null): void {
+    accountId = next;
+  },
+  /** A synchronous check for work that spans reads or native calls. */
+  captureIdentity(): () => boolean {
+    const startedEpoch = epoch;
+    const startedAccount = accountId;
+    const startedMode = mode;
+    return () => epoch === startedEpoch && accountId === startedAccount && mode === startedMode;
+  },
   get mode(): SessionMode {
     return mode;
   },

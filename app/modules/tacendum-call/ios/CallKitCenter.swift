@@ -400,21 +400,53 @@ public final class CallKitCenter: NSObject {
    * Nil before the first unlock after a reboot (file protection), in duress
    * (the app deletes the mirror), and for unknown callers. Every nil shows
    * the placeholder — never the raw ULID, which means nothing to anyone.
+   *
+   * The mirror counts only while a missed-call notice for this caller could
+   * be named: the stored preview level is `sender` or `full`, the preview
+   * lease is live and the account's own id is published. That permission is
+   * read before and after the mirror and must be the same both times. Relock
+   * and duress withdraw the lease before the app deletes the mirror, so a
+   * mirror write that was already in flight and lands after the deletion is
+   * not shown; previews set to None, and Field Mode, give the placeholder.
    */
-  // Internal, not private: the missed-call notice (`TacendumCallImpl
-  // .postMissedCall`) reads the same mirror when the JS side knows no name —
-  // the locked phone's case, the one a missed call most often lands on.
   func mirroredName(for peerId: String) -> String? {
     guard !peerId.isEmpty,
-          let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "group.com.miranatechnologies.tacendum"),
-          let data = try? Data(contentsOf: container
-            .appendingPathComponent("tacendum-shared", isDirectory: true)
-            .appendingPathComponent("peer-names")),
+          let permission = TacendumCallImpl.missedCallPreviewPermission(),
+          let root = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: "group.com.miranatechnologies.tacendum")?
+            .appendingPathComponent("tacendum-shared", isDirectory: true),
+          let data = try? Data(contentsOf: root.appendingPathComponent("peer-names")),
           let map = (try? JSONSerialization.jsonObject(with: data)) as? [String: String],
-          let name = map[peerId], !name.isEmpty
+          let name = map[peerId], !name.isEmpty,
+          TacendumCallImpl.missedCallPreviewPermission() == permission
     else { return nil }
     return name
+  }
+
+  /**
+   * The preview lease's bytes while it is live, or nil.
+   *
+   * The same rule as the notification extension's reader
+   * (`PreviewPolicy.leaseDeadline`): `{"v":2,"deadline":<ms>}` with both
+   * values numbers and not booleans, a deadline still ahead, and no further
+   * ahead than any renewal could have written it. Anything else, including a
+   * missing or unreadable file, reads as no lease.
+   */
+  static func livePreviewLease(in root: URL) -> String? {
+    guard let text = try? String(
+            contentsOf: root.appendingPathComponent("previews-armed"), encoding: .utf8),
+          let data = text.data(using: .utf8),
+          let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let version = fields["v"] as? NSNumber,
+          CFGetTypeID(version) != CFBooleanGetTypeID(),
+          version.doubleValue == 2,
+          let number = fields["deadline"] as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID()
+    else { return nil }
+    let deadline = number.doubleValue
+    let now = Date().timeIntervalSince1970 * 1000
+    guard now < deadline, deadline < now + 8.0 * 24 * 3600 * 1000 else { return nil }
+    return text
   }
 
   /**
@@ -833,7 +865,7 @@ public final class CallKitCenter: NSObject {
     lock.unlock()
     controller.request(CXTransaction(action: CXAnswerCallAction(call: id))) { [weak self] error in
       guard error != nil else { return }
-      // No cid, no interpolated error text (addendum 8): the code is enough
+      // No cid, no interpolated error text: the code is enough
       // to know the transaction was refused, and refusal leaves behaviour
       // exactly as it was before this method existed.
       NSLog("[call] in-app answer transaction refused")
@@ -892,7 +924,7 @@ public final class CallKitCenter: NSObject {
     controller.request(CXTransaction(action: action)) { [weak self] error in
       guard error != nil else { return }
       // The caller-side mirror of the in-app answer refusal above. No cid, no
-      // interpolated error text (addendum 8): the constant is enough to know
+      // interpolated error text: the constant is enough to know
       // the start transaction was refused. No retry loop either.
       NSLog("[call] outgoing start transaction refused")
       // And HANDLED, the way the answer leg restores its state on refusal:
@@ -1625,9 +1657,10 @@ extension CallKitCenter: PKPushRegistryDelegate {
       return
     }
 
-    // The mirror gives the ring its real name on the FIRST paint. Fall back
-    // to the placeholder, never the raw ULID — an opaque id on a full-screen
-    // call is worse than saying nothing.
+    // The mirror gives the ring its real name on the FIRST paint, when a
+    // missed-call notice could name this caller now. Fall back to the
+    // placeholder, never the raw ULID — an opaque id on a full-screen call is
+    // worse than saying nothing.
     let name = mirroredName(for: from) ?? "Incoming call"
     // THE BLOCKED-CALLER GATE — the VoIP half of the check the notification
     // extension already makes for alert pushes (NotificationService.swift).

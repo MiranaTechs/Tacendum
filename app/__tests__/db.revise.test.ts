@@ -133,7 +133,7 @@ describe('tombstoneMessage', () => {
 // db.sibling.purge.test.ts harness), because every claim is SQL behaviour.
 // ---------------------------------------------------------------------------
 
-describe('holdRevision carries its per-conversation cap', () => {
+describe('holdRevision carries its per-writer cap', () => {
   test('the INSERT is guarded by the peer’s held count, with the same-slot exemption, params by position', async () => {
     await db.holdRevision({
       peerId: 'peer-1',
@@ -150,20 +150,19 @@ describe('holdRevision carries its per-conversation cap', () => {
     // The bound, IN the statement (a read beside it would let a burst of
     // concurrent frames overshoot it), with the cap read off the constant.
     expect(sql).toContain(
-      `(SELECT COUNT(*) FROM pending_revisions WHERE peerId = ?) < ${db.HELD_REVISIONS_PER_PEER_CAP}`,
+      `(SELECT COUNT(*) FROM pending_revisions WHERE peerId = ? AND writerId = ?) < ${db.HELD_REVISIONS_PER_PEER_CAP}`,
     );
     // A slot that already exists is always eligible for its newest-wins
     // update: the cap is on creation, not on revising one's own claim.
     expect(sql).toMatch(
       /OR EXISTS \(SELECT 1 FROM pending_revisions\s+WHERE targetMsgId = \? AND targetDirection = \? AND writerId = \?\)/,
     );
-    // The upsert's own arbitration is untouched.
     expect(sql).toContain('ON CONFLICT(targetMsgId, targetDirection, writerId) DO UPDATE SET');
-    expect(sql).toContain('WHERE excluded.ts > pending_revisions.ts');
+    expect(sql).toContain("WHERE pending_revisions.kind <> 'del'");
     expect(call[1]).toEqual([
       'peer-1', '01TARGET', 'in', 'peer-1', 'edit', 'later', 5000,
-      // the count's peer, then the exemption's slot
-      'peer-1', '01TARGET', 'in', 'peer-1',
+      // The count's conversation and writer, then the exemption's slot.
+      'peer-1', 'peer-1', '01TARGET', 'in', 'peer-1',
     ]);
   });
 });
@@ -215,7 +214,7 @@ describe('peer-writable growth on the real engine', () => {
   const heldFor = (peerId: string) =>
     q(`SELECT COUNT(*) AS n FROM pending_revisions WHERE peerId = ?`, peerId)[0]!.n;
 
-  test('the 201st distinct hold for one conversation is refused; an existing slot still takes the newest-wins update; another conversation is untouched', async () => {
+  test('the 201st distinct hold for one writer is refused; an existing slot still takes the newest-wins update; another conversation is untouched', async () => {
     for (let n = 1; n <= db.HELD_REVISIONS_PER_PEER_CAP; n++) {
       expect(await hold(PEER, n)).toBe(true);
     }
@@ -229,8 +228,35 @@ describe('peer-writable growth on the real engine', () => {
     // …and an OLDER claim on it still loses, exactly as before the cap.
     expect(await hold(PEER, 1, AT, 'stale')).toBe(false);
     expect(await db.takeHeldRevision(PEER, target(1), 'in', PEER)).toMatchObject({ text: 'newer' });
-    // The cap is per conversation.
+    // The cap is also scoped to the conversation.
     expect(await hold(OTHER, 1)).toBe(true);
+  });
+
+  test('a held retraction wins against a later-dated edit in either arrival order', async () => {
+    const del = (n: number) => db.holdRevision({
+      peerId: PEER, targetMsgId: target(n), targetDirection: 'in',
+      writerId: PEER, kind: 'del', text: '', ts: AT,
+    });
+    await del(1);
+    await hold(PEER, 1, AT + 1);
+    await hold(PEER, 2, AT + 1);
+    await del(2);
+    for (const n of [1, 2]) {
+      expect(await db.takeHeldRevision(PEER, target(n), 'in', PEER))
+        .toEqual({ kind: 'del', text: '', ts: AT });
+    }
+  });
+
+  test('one writer at the cap cannot crowd out another writer in the same conversation', async () => {
+    for (let n = 1; n <= db.HELD_REVISIONS_PER_PEER_CAP; n++) {
+      await hold(PEER, n);
+    }
+    expect(await db.holdRevision({
+      peerId: PEER, targetMsgId: target(1), targetDirection: 'in',
+      writerId: OTHER, kind: 'del', text: '', ts: AT,
+    })).toBe(true);
+    expect(await db.takeHeldRevision(PEER, target(1), 'in', OTHER))
+      .toEqual({ kind: 'del', text: '', ts: AT });
   });
 
   test('the sweep reaps a held revision older than the queue TTL and keeps a younger one — with no message due', async () => {
@@ -271,17 +297,34 @@ describe('peer-writable growth on the real engine', () => {
     expect(await db.mergeVaultSlot({ ...slot(db.VAULT_SLOTS_PER_WRITER_CAP + 1), writerId: OTHER })).toBe(true);
   });
 
-  test('the 101st live pending approval is refused by the guarded insert; lapsed-in-fact asks stop counting', async () => {
-    const ask = (n: number, arrivedAt = AT) => ({
-      peerId: PEER, q: `01Q${String(n).padStart(23, '0')}`, wireMsgId: target(n), kind: 'exec' as const,
-      payload: 'ls', ttlSec: 600, sessionTag: null, verbs: ['approve', 'deny'], ts: arrivedAt, arrivedAt,
-    });
-    for (let n = 1; n <= db.PENDING_APPROVALS_PER_PEER_CAP; n++) {
-      expect(await db.insertApproval(ask(n))).toBe(true);
-    }
-    expect(await db.insertApproval(ask(999))).toBe(false);
-    expect(q(`SELECT COUNT(*) AS n FROM approvals`)[0]!.n).toBe(db.PENDING_APPROVALS_PER_PEER_CAP);
-    // Past every deadline, with nobody having opened the thread: live again.
-    expect(await db.insertApproval(ask(999, AT + 600_001))).toBe(true);
+  /** An approval row as an earlier build stored it. Nothing in this build
+   * writes the table, so the test writes it straight. */
+  const storeApproval = (peerId: string, n: number) =>
+    q(
+      `INSERT INTO approvals
+         (peerId, q, wireMsgId, kind, payload, payloadBytes, ttlSec,
+          sessionTag, verbs, ts, arrivedAt)
+       VALUES (?, ?, ?, 'exec', 'ls', 2, 600, NULL, '["approve","deny"]', ?, ?)`,
+      peerId, `01Q${String(n).padStart(23, '0')}`, target(n), AT, AT,
+    );
+
+  test('the sweep ages out an approval row an earlier build stored, at the retention age and not before', async () => {
+    // A thread never opened must not keep a machine's command lines.
+    storeApproval(PEER, 1);
+    await db.sweepExpired(AT + db.APPROVAL_RETAIN_MS - 1);
+    expect(q(`SELECT COUNT(*) AS n FROM approvals`)[0]!.n).toBe(1);
+    await db.sweepExpired(AT + db.APPROVAL_RETAIN_MS);
+    expect(q(`SELECT COUNT(*) AS n FROM approvals`)[0]!.n).toBe(0);
+  });
+
+  test('deleting a conversation removes the approval rows an earlier build stored for it, and only those', async () => {
+    storeApproval(PEER, 1);
+    storeApproval(OTHER, 2);
+    await db.deleteChat(PEER);
+    expect(q(`SELECT peerId FROM approvals`)).toEqual([{ peerId: OTHER }]);
+  });
+
+  test('approvals stays in the wipe list: sign-out clears it and the decoy never inherits a machine\'s command lines', () => {
+    expect(db.DB_TABLES).toContain('approvals');
   });
 });

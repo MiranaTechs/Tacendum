@@ -34,6 +34,7 @@ import { VAULT_BODY_MAX, VAULT_TITLE_MAX } from '../src/envelope';
 import { VaultItemRefusedError, messaging } from '../src/messaging';
 import { PASTEBOARD_TTL_MS, cancelPasteboardExpiry } from '../src/pasteboard';
 import { PeerProfileScreen } from '../src/screens/PeerProfileScreen';
+import { DISAPPEAR } from '../src/blocking';
 import { MASKED_VALUE, VAULT, VAULT_LIMITS, vaultRefusal } from '../src/vault';
 
 interface FakeDb {
@@ -1075,6 +1076,105 @@ describe('the vault section — the rest of the surface', () => {
     expect(texts(tree)).toContain(VAULT.failed);
     // An internal message is never rendered raw.
     expect(onScreen(tree)).not.toContain('the disk fell off');
+
+    await ReactTestRenderer.act(() => tree.unmount());
+  });
+});
+
+/**
+ * A CONVERSATION THAT SENDS NOTHING NEW: the account is recorded as an AI
+ * agent (a machine this device recorded, one a linked device recorded, or an
+ * agent the user shares with). Neither control here may promise a send. The
+ * vault offers no save — what an earlier build stored stays readable and can
+ * be removed, from this device only — and the timer does not claim to change
+ * for both people.
+ */
+describe.each(['machine', 'sibling', 'grant'] as const)(
+  'a conversation with an account recorded as an AI agent (%s)',
+  source => {
+    beforeEach(() => {
+      jest
+        .spyOn(messaging, 'recognisedAgentSource')
+        .mockImplementation(id => (id === PEER ? source : undefined));
+    });
+
+    test('the vault lists what is stored and offers no save: no Add, no Edit', async () => {
+      slots = [slot()];
+      const tree = await render();
+
+      expect(has(tree, `peer-vault-item-${ITEM}`)).toBe(true);
+      expect(has(tree, `peer-vault-reveal-${ITEM}`)).toBe(true);
+      expect(has(tree, `peer-vault-copy-${ITEM}`)).toBe(true);
+      expect(has(tree, `peer-vault-remove-${ITEM}`)).toBe(true);
+      expect(has(tree, 'peer-vault-add')).toBe(false);
+      expect(has(tree, `peer-vault-edit-${ITEM}`)).toBe(false);
+      expect(has(tree, 'peer-vault-composer')).toBe(false);
+      expect(texts(tree)).not.toContain(VAULT.add);
+      expect(texts(tree)).not.toContain(VAULT.addFirst);
+
+      await ReactTestRenderer.act(() => tree.unmount());
+    });
+
+    test('a removal says it happens on this device only, and goes through', async () => {
+      const remove = jest
+        .spyOn(messaging, 'deleteVaultItem')
+        .mockResolvedValue(undefined);
+      slots = [slot()];
+      const tree = await render();
+
+      await press(tree, `peer-vault-remove-${ITEM}`);
+      const shown = texts(tree);
+      expect(shown).toContain(VAULT.removeQuestion('Wi-Fi'));
+      expect(shown).toContain(VAULT.removeBodyHereOnly);
+      expect(shown).not.toContain(VAULT.removeBody);
+      expect(shown).not.toContain(VAULT.removeConfirm);
+      expect(labelOf(tree, `peer-vault-remove-confirm-${ITEM}`)).toBe(VAULT.remove);
+
+      await press(tree, `peer-vault-remove-confirm-${ITEM}`);
+      expect(remove).toHaveBeenCalledWith(PEER, ITEM);
+      expect(texts(tree)).not.toContain(VAULT.removeFailed);
+
+      await ReactTestRenderer.act(() => tree.unmount());
+    });
+
+    test('with nothing stored, the vault section is not shown', async () => {
+      const tree = await render();
+
+      expect(has(tree, 'peer-vault')).toBe(false);
+      expect(has(tree, 'peer-vault-invite')).toBe(false);
+      expect(has(tree, 'peer-vault-add')).toBe(false);
+      expect(texts(tree)).not.toContain(VAULT.title);
+
+      await ReactTestRenderer.act(() => tree.unmount());
+    });
+
+    test('the timer says it changes on this device only, never that it changes for both', async () => {
+      const tree = await render();
+
+      const shown = texts(tree);
+      expect(shown).toContain(DISAPPEAR.thisDeviceOnly);
+      expect(shown).not.toContain(DISAPPEAR.shared);
+      expect(shown).not.toContain(DISAPPEAR.limit);
+      // The control itself is still there: a timer an earlier build left on
+      // can still be turned off.
+      expect(has(tree, 'peer-disappear-0')).toBe(true);
+
+      await ReactTestRenderer.act(() => tree.unmount());
+    });
+  },
+);
+
+describe('the same surfaces for a person', () => {
+  test('the vault offers Add and the timer says it changes for both', async () => {
+    jest.spyOn(messaging, 'recognisedAgentSource').mockReturnValue(undefined);
+    const tree = await render();
+
+    expect(has(tree, 'peer-vault')).toBe(true);
+    expect(has(tree, 'peer-vault-add')).toBe(true);
+    const shown = texts(tree);
+    expect(shown).toContain(DISAPPEAR.shared);
+    expect(shown).toContain(DISAPPEAR.limit);
+    expect(shown).not.toContain(DISAPPEAR.thisDeviceOnly);
 
     await ReactTestRenderer.act(() => tree.unmount());
   });

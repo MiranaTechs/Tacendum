@@ -105,7 +105,7 @@ function family(): (base: string) => string {
  * suite's block by construction (the collision lesson).
  *
  * The base is a random draw, NOT the clock (the accounts-phone.test.ts
- * lesson): `RUN.slice(-5)` was only Date.now mod 1 000 beside the fixed
+ * lesson): `RUN.slice(-5)` was only Date.now() mod 1 000 beside the fixed
  * '76' — a one-second cycle — while the `phonehash#` claim rows the
  * DynamoDB Local half mints persist for as long as the container lives, so
  * a later run landing on the same clock digits met a PERSISTED claim at a

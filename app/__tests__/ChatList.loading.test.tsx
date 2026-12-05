@@ -9,9 +9,8 @@
  * highest-frequency friction in the app: it happens on every navigation, to
  * everyone.
  *
- * The fix is the one the thread already ships: a `loaded` flag set on the first `listChats` resolve, with
- * `ListEmptyComponent` rendering nothing until then. No skeleton, no shimmer,
- * no spinner.
+ * Before the first answer there is no placeholder. Only a successful empty
+ * read shows the invitation, and a failed read keeps the last good list.
  *
  * Harness: ChatListScreen.test.tsx's. The `listChats` read alone is parked,
  * so "before the list answers" is a state this file can actually hold.
@@ -21,6 +20,7 @@ import React from 'react';
 import { Text, StyleSheet } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
+import { messaging } from '../src/messaging';
 import { ChatListScreen } from '../src/screens/ChatListScreen';
 import { themeTokens } from '../src/theme';
 
@@ -110,9 +110,7 @@ afterEach(async () => {
   await db.close();
 });
 
-async function mount(
-  onOpenAttention?: () => void,
-): Promise<ReactTestRenderer.ReactTestRenderer> {
+async function mount(): Promise<ReactTestRenderer.ReactTestRenderer> {
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(() => {
     tree = ReactTestRenderer.create(
@@ -122,7 +120,6 @@ async function mount(
         onOpenProfile={jest.fn()}
         onStartChat={jest.fn()}
         onStartRoom={jest.fn()}
-        onOpenAttention={onOpenAttention}
       />,
     );
   });
@@ -151,15 +148,6 @@ async function answer(rows: ChatRows): Promise<void> {
 }
 
 describe('the chat list before its first answer', () => {
-  test('the attention door remains discoverable even with no chat row to render', async () => {
-    const onOpen = jest.fn();
-    const tree = await mount(onOpen);
-
-    const door = tree.root.findByProps({ testID: 'open-attention' });
-    await ReactTestRenderer.act(async () => door.props.onPress());
-    expect(onOpen).toHaveBeenCalledTimes(1);
-  });
-
   test('nothing is painted where the empty state goes — no title, no steps', async () => {
     const tree = await mount();
     expect(reads.length).toBe(1); // the read is genuinely still in flight
@@ -199,22 +187,60 @@ describe('the chat list before its first answer', () => {
     await ReactTestRenderer.act(() => tree.unmount());
   });
 
-  test('a read that FAILS opens the gate too, rather than a blank screen forever', async () => {
-    // A closed connection during a workspace switch or a relock is the
-    // realistic case. `loaded` exists to stop the empty state flashing
-    // before the answer, not to withhold the screen forever: with no
-    // rejection arm the gate never lifted, and the person was left with a
-    // header, a + and nothing else, with no way back but a remount. The
-    // empty state is the WRONG answer here, but it is a screen that offers a
-    // way out of itself.
+  test('a failed read offers Retry without showing the first-run invitation', async () => {
     const tree = await mount();
     await ReactTestRenderer.act(async () => {
       reads[reads.length - 1]!.reject(new Error('connection closed'));
     });
 
-    expect(texts(tree)).toContain('Nobody else is here yet');
-    expect(has(tree, 'empty-copy-id')).toBe(true);
+    expect(texts(tree)).not.toContain('Nobody else is here yet');
+    expect(has(tree, 'empty-copy-id')).toBe(false);
+    expect(texts(tree)).toContain('Your Rooms couldn’t load.');
 
+    await ReactTestRenderer.act(async () => {
+      tree.root.findAll(n => n.props.testID === 'rooms-load-retry')[0].props.onPress();
+    });
+    expect(reads).toHaveLength(2);
+    expect(texts(tree)).not.toContain('Nobody else is here yet');
+    await answer([chatRow(SAM)]);
+    expect(has(tree, `chat-${SAM}`)).toBe(true);
+    expect(has(tree, 'rooms-load-retry')).toBe(false);
+    expect(texts(tree)).not.toContain('Nobody else is here yet');
+
+    await ReactTestRenderer.act(() => tree.unmount());
+  });
+
+  test('a failed refresh keeps the previous Rooms and offers Retry', async () => {
+    const subscribe = jest.spyOn(messaging, 'subscribe');
+    const anchors = jest.spyOn(db, 'listGroups').mockResolvedValue([
+      { groupId: SAM, ownerId: PROFILE.userId, name: 'Picnic' },
+    ]);
+    const tree = await mount();
+    await answer([chatRow(SAM)]);
+    expect(texts(tree)).toContain('Picnic');
+
+    await ReactTestRenderer.act(async () => {
+      subscribe.mock.calls[0]![0]();
+      await new Promise<void>(resolve => setTimeout(resolve, 150));
+    });
+    expect(reads).toHaveLength(2);
+    await ReactTestRenderer.act(async () => {
+      reads[1]!.reject(new Error('connection closed'));
+    });
+
+    expect(has(tree, `chat-${SAM}`)).toBe(true);
+    expect(texts(tree)).toContain('Picnic');
+    expect(has(tree, 'rooms-load-retry')).toBe(true);
+    expect(texts(tree)).not.toContain('Nobody else is here yet');
+
+    // Without the anchors, an empty rows answer still isn't a usable snapshot.
+    anchors.mockRejectedValueOnce(new Error('connection closed'));
+    await ReactTestRenderer.act(async () => {
+      tree.root.findAll(n => n.props.testID === 'rooms-load-retry')[0].props.onPress();
+    });
+    await answer([]);
+    expect(texts(tree)).toContain('Picnic');
+    expect(texts(tree)).not.toContain('Nobody else is here yet');
     await ReactTestRenderer.act(() => tree.unmount());
   });
 
@@ -250,13 +276,12 @@ describe('the chat list before its first answer', () => {
 });
 
 
-test('zero pending requests keeps a compact AI entry without an empty attention card', async () => {
-  jest.spyOn(db, 'listPendingApprovalSummaries').mockResolvedValue([]);
-  const tree = await mount(jest.fn());
-  const door = tree.root.findByProps({ testID: 'open-attention' });
-  expect(door.props.accessibilityLabel).toBe('AI activity and setup');
-  expect(texts(tree)).toContain('AI activity and setup');
+test('the Rooms list has no AI entry and no Needs attention door', async () => {
+  const tree = await mount();
+  await answer([chatRow(SAM)]);
+  expect(has(tree, `chat-${SAM}`)).toBe(true);
+  expect(has(tree, 'open-attention')).toBe(false);
+  expect(texts(tree)).not.toContain('AI activity and setup');
   expect(texts(tree)).not.toContain('Needs attention');
-  expect(StyleSheet.flatten(door.props.style({ pressed: false })).minHeight).toBe(44);
   await ReactTestRenderer.act(() => tree.unmount());
 });

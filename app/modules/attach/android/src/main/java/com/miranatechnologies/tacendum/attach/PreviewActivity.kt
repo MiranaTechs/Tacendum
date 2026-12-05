@@ -1,16 +1,12 @@
 package com.miranatechnologies.tacendum.attach
 
 import android.app.Activity
-import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
-import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.text.TextUtils
 import android.util.TypedValue
@@ -24,7 +20,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import java.io.File
 import kotlin.math.max
 
@@ -46,17 +41,14 @@ import kotlin.math.max
  *
  *  - `FLAG_SECURE` before the first frame, so the preview inherits the app's
  *    blocked-not-disclosed posture rather than being the one window in
- *    the app a screenshot can reach.
- *  - `excludeFromRecents` (manifest), so no thumbnail of the plaintext lands
- *    in the recents snapshot store.
- *  - The temp directory is deleted in [onDestroy] the moment this activity is
- *    finishing — belt to the module's own delete-on-result braces, because a
- *    preview that is swiped away must not depend on a callback reaching a JS
- *    runtime that may already be gone.
+ *    the app a screenshot can reach, and its recents thumbnail stays blank.
+ *    The activity is not excluded from the recents list.
+ *  - Stopping clears the view and closes the renderer. The module worker
+ *    removes only the stopped preview's directory.
  */
 class PreviewActivity : Activity() {
 
-  private var previewFile: File? = null
+  private var previewToken: String = ""
   private var displayName: String = ""
   private var mimeType: String = DEFAULT_MIME
 
@@ -71,21 +63,25 @@ class PreviewActivity : Activity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     // BEFORE the first frame, exactly as MainActivity does.
     window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
-    super.onCreate(savedInstanceState)
-
-    val path = intent?.getStringExtra(EXTRA_PATH)
+    // A restored activity does not own the plaintext from the previous window.
+    super.onCreate(null)
+    if (savedInstanceState != null) {
+      finish()
+      return
+    }
+    previewToken = intent?.getStringExtra(EXTRA_PREVIEW).orEmpty()
     displayName = intent?.getStringExtra(EXTRA_NAME).orEmpty().ifEmpty { SafeName.FALLBACK }
     mimeType = intent?.getStringExtra(EXTRA_MIME).orEmpty().ifEmpty { DEFAULT_MIME }
-    val file = path?.let { File(it) }
-    if (file == null || !file.isFile) {
+    val file = AttachModule.claimPreview(previewToken, this)
+    if (file == null) {
       // Nothing to show and nothing to contain: leave without drawing.
       setResult(RESULT_CANCELED)
       finish()
       return
     }
-    previewFile = file
     palette = Palette.forNightMode(isNightMode())
     setContentView(buildRoot(file))
+    AttachModule.previewShown(previewToken, this)
   }
 
   // MARK: - layout
@@ -434,70 +430,36 @@ class PreviewActivity : Activity() {
   }
 
   private fun startExport() {
-    val intent =
-        Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-          addCategory(Intent.CATEGORY_OPENABLE)
-          type = mimeType
-          putExtra(Intent.EXTRA_TITLE, displayName)
-        }
-    runCatching { startActivityForResult(intent, REQUEST_EXPORT) }
-        .onFailure { toast("No app on this phone can save a file.") }
+    AttachModule.startExport(previewToken, this, mimeType, displayName)
   }
-
-  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-    super.onActivityResult(requestCode, resultCode, data)
-    if (requestCode != REQUEST_EXPORT) return
-    val target = data?.data
-    if (resultCode != RESULT_OK || target == null) return
-    val source = previewFile ?: return
-    val handler = Handler(Looper.getMainLooper())
-    Thread {
-          val ok = copyOut(source, target)
-          handler.post {
-            toast(
-                if (ok) "Saved out of Tacendum. This app no longer protects that copy."
-                else "The copy could not be saved."
-            )
-          }
-        }
-        .start()
-  }
-
-  private fun copyOut(source: File, target: Uri): Boolean =
-      runCatching {
-            contentResolver.openOutputStream(target)?.use { out ->
-              source.inputStream().use { input -> input.copyTo(out) }
-            } != null
-          }
-          .getOrDefault(false)
 
   // MARK: - lifecycle
 
-  /**
-   * The plaintext leaves the disk with the presentation.
-   *
-   * Guarded on [isFinishing] so a configuration change — which destroys and
-   * recreates the activity — does not delete the file out from under the
-   * recreated one. The manifest keeps the common rotations out of that path
-   * anyway; this is the case that survives the ones it does not.
-   */
+  override fun onStop() {
+    AttachModule.endPreview(previewToken, this)
+    closePreview()
+    super.onStop()
+  }
+
   override fun onDestroy() {
+    AttachModule.endPreview(previewToken, this)
+    closeRenderer()
+    super.onDestroy()
+  }
+
+  internal fun closePreview() {
+    closeRenderer()
+    window.decorView.findViewById<ViewGroup>(android.R.id.content)?.removeAllViews()
+    if (!isFinishing) finish()
+  }
+
+  private fun closeRenderer() {
     runCatching { pdfRenderer?.close() }
     runCatching { pdfDescriptor?.close() }
     pdfRenderer = null
     pdfDescriptor = null
-    if (isFinishing) previewFile?.parentFile?.deleteRecursively()
-    super.onDestroy()
-  }
-
-  /**
-   * Every exit — the Close button, the back gesture, a `finish()` from
-   * anywhere — carries a result, because the result is how the module learns
-   * the presentation is over and releases its one-at-a-time guard.
-   */
-  override fun finish() {
-    setResult(RESULT_OK)
-    super.finish()
+    pdfPageView = null
+    pdfPageLabel = null
   }
 
   // MARK: - plumbing
@@ -577,18 +539,12 @@ class PreviewActivity : Activity() {
 
   private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-  private fun toast(message: String) {
-    runCatching { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
-  }
-
   companion object {
-    const val EXTRA_PATH = "com.miranatechnologies.tacendum.attach.PATH"
+    const val EXTRA_PREVIEW = "com.miranatechnologies.tacendum.attach.PREVIEW"
     const val EXTRA_NAME = "com.miranatechnologies.tacendum.attach.NAME"
     const val EXTRA_MIME = "com.miranatechnologies.tacendum.attach.MIME"
 
     const val DEFAULT_MIME = "application/octet-stream"
-
-    private const val REQUEST_EXPORT = 0x7B10
 
     /** Bounded so a decompression bomb cannot OOM the process mid-preview. */
     private const val MAX_IMAGE_EDGE_PX = 4_096

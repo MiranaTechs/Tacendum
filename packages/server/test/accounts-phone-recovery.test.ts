@@ -73,7 +73,7 @@ function uid(): string {
 }
 /** Per-run NANP numbers in this file's own `+1444` band (inside the
  * allowlist). The base is a random draw, NOT the clock (the
- * accounts-phone.test.ts lesson): `RUN.slice(-6)` was only Date.now mod
+ * accounts-phone.test.ts lesson): `RUN.slice(-6)` was only Date.now() mod
  * 10 000 beside the fixed '72' — a 10-second cycle — while the `phonehash#`
  * claim rows this suite mints persist in DynamoDB Local for as long as the
  * container lives, so a later run landing on the same clock digits met a

@@ -90,7 +90,7 @@ interface LinkStanding {
  *    person told it was changed or removed from another device;
  *  - a row here + the group holds a name WRITTEN AFTER this row (the state
  *    route's `usernameSince` is later than the row's `claimedAt`, beyond a
- *    clock-skew allowance — the gate pass, 2026-10-08): a sibling RENAMED
+ *    clock-skew allowance): a sibling RENAMED
  *    the account, and this row is the same phantom — cleared, said, and the
  *    held-elsewhere state follows (the switch would have moved the
  *    sibling's name, and Remove would have deleted it under the old one);
@@ -306,7 +306,7 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
   // holds — a linked sibling removed it (`holdsUsername === false`) — or a
   // name the group has since REPLACED: a sibling renamed the account, and
   // the live row's birth (`usernameSince`) is later than this row's
-  // `claimedAt` beyond the skew allowance (the gate pass, 2026-10-08).
+  // `claimedAt` beyond the skew allowance.
   // Only a DEFINITE answer clears it: a fact from the state route itself.
   // The legacy path and a refused or failed read leave the facts unknown
   // (null), and an unknown never erases what this device recorded. This
@@ -368,7 +368,7 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
     void db.saveUsernameIdentifier(next).catch(() => undefined);
   }, [loaded, identifier, state, checking]);
 
-  // THE WINDOW ROW FOLLOWS THE SERVER (the gate pass, 2026-10-08): where the
+  // THE WINDOW ROW FOLLOWS THE SERVER: where the
   // state route answered, its window is recorded as this device's memory —
   // the end the server holds, not one this clock guessed after a verb —
   // and a memory the server contradicts (no window) is cleared. The offline
@@ -541,7 +541,7 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
           setPhantomCleared(null);
           // The group holds the name this device just sent — said now, so
           // the layout does not wait on the re-read — AND the row this
-          // device just wrote, in the SAME batch (the gate pass: the fact
+          // device just wrote, in the SAME batch (the fact
           // alone, with the row still on its way from the database, drew
           // the held-elsewhere sentence over the device that just claimed).
           // The live row's stamp is UNKNOWN until the re-read lands (the
@@ -644,7 +644,7 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
       const at = Date.now();
       setUnlinked({ username: letGo ?? '', unlinkedAt: at });
       setCooldown({ until: at + accountsUsername.USERNAME_COOLDOWN_MS });
-      // The row goes in the SAME batch as the fact (the gate pass): the
+      // The row goes in the SAME batch as the fact: the
       // fact alone, beside a row still on its way out of the database, read
       // as a sibling's removal and raised the phantom notice over this
       // device's own Remove.
@@ -880,7 +880,7 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
           onPress={() => {
             // A rename's box starts at the CURRENT findability: a change of
             // name must never flip consent on its own — from this device's
-            // row, or (a sibling, the gate pass) from the bit the state route
+            // row, or (a sibling) from the bit the state route
             // carries; only where neither is known does it start at the
             // claim default, the box in plain view.
             setConsent(identifier?.discoverable ?? state?.usernameFindable ?? true);

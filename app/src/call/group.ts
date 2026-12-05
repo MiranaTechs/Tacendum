@@ -21,8 +21,16 @@ import {
   type StoredGroupOffer,
 } from '@tacendum/shared/call-session';
 import { CallService, type CallLogRow, type CallMetricSink, type CallNative } from './service';
-import type { CallPermission, GroupRouter } from './controller';
+import type {
+  CallEligibility,
+  CallEligibilityMoment,
+  CallPermission,
+  GroupRouter,
+  RequestAnswerPermissions,
+} from './controller';
 import { shortId } from '../person';
+import { withIncomingRingName } from './incomingRingName';
+import { captureOutgoingCallAttempt } from './outgoingAttempt';
 
 /**
  * THE SMALL-GROUP CALL COORDINATOR.
@@ -309,6 +317,24 @@ export interface GroupCallDeps {
    * no room to consult; a session with a null `roomId` never asks.
    */
   roomMembers?(roomId: string): Promise<readonly string[] | null>;
+  /**
+   * Whether a call with this person may carry media now — the 1:1
+   * controller's dep of the same name (`CallEligibility`), wired to the same
+   * function, because who counts as an AI agent is a fact about a person and
+   * not about a call shape.
+   *
+   * Asked of the people THIS device reaches out to and of the person reaching
+   * it: everyone an ad-hoc Start or an Add would dial, the inviter before a
+   * session rings, and the starter before a session is answered or restored
+   * after the app was killed (the restore asks with `restore`, which reads the
+   * store it is serviced from). NOT asked of the other members of a roster a
+   * remote starter asserted: their legs are dialled and answered as they
+   * always were, and messaging refuses the send to any of them it must.
+   *
+   * Optional: absent ⇒ exactly today's behaviour.
+   */
+  callEligibility?(peerId: string, moment: CallEligibilityMoment): Promise<CallEligibility>;
+  requestAnswerPermissions?: RequestAnswerPermissions;
   /** A duress session is network-silent and calls are the
    * loudest thing this app does. Refused before the first effect. */
   inDuress?(): boolean;
@@ -487,6 +513,8 @@ export interface GroupCallView {
   roomId: string | null;
   roster: readonly string[];
   video: boolean;
+  /** False when this device joined a video session without a camera grant. */
+  localVideoAvailable?: boolean;
   phase: GroupSessionState['phase'];
   legs: GroupLegView[];
   startedAt: number;
@@ -512,7 +540,10 @@ export interface GroupCallView {
 }
 
 /** Thrown by `startGroupCall` when the call may not begin, and by
- * `addParticipant` when the room no longer holds the person being added. */
+ * `addParticipant` when the room no longer holds the person being added.
+ * `not_member` also covers a room's AI agents, which are never members as
+ * far as a call is concerned; `ai_agent` is an account this user's devices
+ * recorded as an AI agent, named for a call that has no room. */
 export class GroupCallRefusedError extends Error {
   constructor(
     readonly reason:
@@ -521,7 +552,8 @@ export class GroupCallRefusedError extends Error {
       | 'busy'
       | 'credentials'
       | 'not_registered'
-      | 'not_member',
+      | 'not_member'
+      | 'ai_agent',
   ) {
     super(reason);
     this.name = 'GroupCallRefusedError';
@@ -676,6 +708,7 @@ export class GroupCallCoordinator implements GroupRouter {
    * possible contribution is a new way to fail.
    */
   private cameraOff = false;
+  private localVideoAllowed = true;
   /**
    * THE OUTPUT ROUTE THIS DEVICE CHOSE — local, and the only piece of media
    * state on this object that is not a report on a fan-out.
@@ -966,6 +999,7 @@ export class GroupCallCoordinator implements GroupRouter {
       roomId: s.roomId,
       roster: s.roster,
       video: s.video,
+      ...(s.video && !this.localVideoAllowed ? { localVideoAvailable: false } : {}),
       phase: s.phase,
       legs: s.roster
         .filter(id => id !== s.selfId)
@@ -1017,6 +1051,10 @@ export class GroupCallCoordinator implements GroupRouter {
 
   liveSessionBusy(): boolean {
     return this.state !== null;
+  }
+
+  ownsSystemConnection(cid: string): boolean {
+    return this.state?.sid === cid;
   }
 
   async handle(
@@ -1302,6 +1340,22 @@ export class GroupCallCoordinator implements GroupRouter {
         await this.honourPushDecline(from, invite);
         return;
       }
+      // THE INVITER, ASKED ABOUT ONCE MORE BEFORE THE RING. Messaging declines
+      // a call frame from an account recorded as an AI agent on arrival, but
+      // the awaits above — the ring verdict, the relay decision, a credential
+      // fetch — leave room for a linked device's machine list or a Disconnect
+      // to record the inviter as one. Such an invite is declined the way
+      // messaging declines it: no ring, no row, nothing sent back; the
+      // placeholder its push may have rung is dismissed. An invite into the
+      // live session is a leg of a call already answered and is not asked.
+      if (reaching() && this.deps.callEligibility) {
+        const refused = await this.refusedMedia(from);
+        if (this.stale(gen)) return;
+        if (refused && reaching()) {
+          await this.dismissPlaceholder(from, 'declined');
+          return;
+        }
+      }
     } else if (this.state === null) {
       // An invite past its life never rings, and the person still deserves to
       // see that a call happened — the reducer refuses it before any state
@@ -1416,8 +1470,13 @@ export class GroupCallCoordinator implements GroupRouter {
     others: readonly string[],
     video: boolean,
     roomId: string | null = null,
+    current = captureOutgoingCallAttempt(),
   ): Promise<string> {
     const gen = this.generation;
+    const check = () => {
+      if (!current() || this.stale(gen)) throw new GroupCallRefusedError('not_registered');
+    };
+    check();
     const selfId = this.deps.selfId();
     if (!selfId) throw new GroupCallRefusedError('not_registered');
     if (this.deps.inDuress?.()) throw new GroupCallRefusedError('duress');
@@ -1429,6 +1488,12 @@ export class GroupCallCoordinator implements GroupRouter {
         throw new GroupCallRefusedError('blocked');
       }
     }
+    // WHO MAY BE DIALLED, judged now and not by the list a screen drew: a
+    // room's current members less its AI agents, or, for a call with no
+    // room, nobody recorded as an AI agent. Before the relay decision and the
+    // credential fetch, so a call that may not happen spends nothing.
+    await this.admitCallees(others, roomId, selfId);
+    check();
     // THE WHOLE ROSTER AT ONCE, and BEFORE the credential fetch so the
     // refresh below configures with the decided policy the first time
     // (`placeCall`'s ordering, and its reason). Every leg of this session is a
@@ -1442,12 +1507,13 @@ export class GroupCallCoordinator implements GroupRouter {
     await this.deps.applyRelayPolicy?.(others.filter(id => id !== selfId));
     // The decision reads the call log and the per-peer memory, so a relock can
     // land in it exactly as it can in the fetch below.
-    if (this.stale(gen)) throw new GroupCallRefusedError('not_registered');
+    check();
     try {
       await this.deps.ensureCredentials();
     } catch {
       throw new GroupCallRefusedError('credentials');
     }
+    check();
 
     // ORDERED, self first: the roster's order is the offer rule, and the
     // starter is index 0 by construction on the device that starts.
@@ -1463,30 +1529,156 @@ export class GroupCallCoordinator implements GroupRouter {
     // routinely. Starting the session now would ring N people from a
     // workspace that has already been torn down — the refusal is the honest
     // one, because a disposed coordinator has no account to call from.
-    if (this.stale(gen)) throw new GroupCallRefusedError('not_registered');
-    await this.dispatch({ type: 'start', sid, selfId, roster, video, roomId, cids, reportId });
+    check();
+    // …AND THE SAME JUDGEMENT AGAIN, immediately before the first dial: the
+    // credential fetch can take seconds, and inside it a linked device's
+    // machine list, a Disconnect or a roster change can make one of these
+    // people an AI agent, or take them out of the room.
+    await this.admitCallees(others, roomId, selfId);
+    check();
+    const started = await this.dispatch(
+      { type: 'start', sid, selfId, roster, video, roomId, cids, reportId },
+      { startCurrent: current },
+    );
+    if (!started) throw new GroupCallRefusedError('not_registered');
     return sid;
+  }
+
+  /**
+   * Refuse a Start whose callees this device may not dial — thrown, before
+   * the first effect, like every other refusal of a Start.
+   *
+   * A ROOM CALL dials only the room's current members, less its AI agents:
+   * `roomMembers` folds the roster and reads who in it is an agent in one
+   * go, and a room it cannot read answers null, which refuses
+   * (`not_member`) — a failed read is never a room that said yes. A CALL
+   * WITH NO ROOM asks the same question a person at a time
+   * (`callEligibility`) and refuses an account recorded as an AI agent
+   * (`ai_agent`). Either way nobody is dropped quietly: the Start either
+   * dials exactly whom it was asked to, or nobody.
+   */
+  private async admitCallees(
+    others: readonly string[],
+    roomId: string | null,
+    selfId: string,
+  ): Promise<void> {
+    const callees = others.filter(id => id !== selfId);
+    if (roomId !== null && this.deps.roomMembers) {
+      const members = await this.deps.roomMembers(roomId).catch(() => null);
+      if (members === null || callees.some(id => !members.includes(id))) {
+        throw new GroupCallRefusedError('not_member');
+      }
+      return;
+    }
+    if (!this.deps.callEligibility) return;
+    for (const id of callees) {
+      if (await this.refusedMedia(id)) throw new GroupCallRefusedError('ai_agent');
+    }
+  }
+
+  /**
+   * Whether a call with `peerId` is refused media right now: only a definite
+   * `refused` refuses, because a failed read never makes anyone an agent —
+   * the 1:1 controller's rule. Callers test `this.deps.callEligibility`
+   * first, so a coordinator built without the dep keeps every await it had.
+   */
+  private async refusedMedia(
+    peerId: string,
+    moment: CallEligibilityMoment = 'live',
+  ): Promise<boolean> {
+    const check = this.deps.callEligibility;
+    if (!check) return false;
+    try {
+      return (await check(peerId, moment)) === 'refused';
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * THE ANSWER-TIME GATE, for a session: the starter is asked about once
+   * more, immediately before the answer is dispatched, because the session
+   * rang while they were an ordinary account and a linked device's machine
+   * list or a Disconnect can record them as an AI agent while it rings.
+   * Answering would build an answer to them, open legs to the rest of the
+   * roster and announce this device as joined.
+   *
+   * A refused session is ended instead, and WITHOUT a word to the starter,
+   * to whom nothing new is sent: the starter's ringing leg is ended as if
+   * they had ended it, and the session collapses the way a ring does when
+   * its starter goes — anyone whose offer was held is told, the session's
+   * one CallKit call is released by its own sid, and a row says it happened.
+   * If no ringing leg exists to end, the session is declined, and messaging
+   * refuses that decline's frame to the starter.
+   *
+   * `proceed` lets the press answer; `refused` means it was ended here;
+   * `moved` means the session the press was made in is no longer the one on
+   * the screen, and the caller's own fence applies.
+   */
+  private async starterAnswerVerdict(
+    tok: string | null,
+    gen: number,
+  ): Promise<'proceed' | 'refused' | 'moved'> {
+    const s = this.state;
+    if (!s || s.phase !== 'ringing' || s.starterId === s.selfId) return 'proceed';
+    const refused = await this.refusedMedia(s.starterId);
+    if (this.stale(gen) || this.sessionSid() !== tok || this.answerWorkspaceClosed()) return 'moved';
+    if (!refused) return 'proceed';
+    // Another press settled this ring while the records were read; whatever
+    // it did owns the session now, and this one does nothing more.
+    if (this.state?.phase !== 'ringing') return 'moved';
+    const offer = this.state?.starterOffer ?? null;
+    const leg = this.legs.get(s.starterId);
+    if (offer && leg && leg.current.name === 'incoming_ringing' &&
+        leg.current.call?.cid === offer.invite.cid) {
+      await leg.dispatch({ type: 'endReceived', cid: offer.invite.cid, reason: 'decline' });
+    } else {
+      await this.dispatchIfSession({ type: 'localDecline' }, tok);
+    }
+    return 'refused';
   }
 
   /** The human answered in-app. */
   async answer(): Promise<void> {
-    const gen = this.generation;
-    // THE SESSION THE PRESS WAS MADE IN (see `sessionSid`). Every cid crosses
-    // the native bridge for entropy, and a session can end — the starter
-    // leaves, glare is lost — inside any of those mints, under an unmoved
-    // generation. `localAnswer` names no session at all, so a press that
-    // resumed one session later answers whatever is ringing NOW: `createAnswer`
-    // opens the microphone and the camera into a call the human never saw,
-    // let alone consented to.
-    const tok = this.sessionSid();
+    await this.answerRingingSession(this.sessionSid(), this.generation);
+  }
+
+  private answerWorkspaceClosed(): boolean {
+    // An Android permission request can outlast the workspace that opened
+    // it. The iOS system answer instead uses the existing stored-offer path.
+    return this.deps.requestAnswerPermissions !== undefined && this.deps.inDuress?.() === true;
+  }
+
+  private async answerRingingSession(
+    tok: string | null,
+    gen: number,
+    systemSid?: string,
+  ): Promise<boolean> {
+    const stillRinging = () => !this.stale(gen) && this.sessionSid() === tok &&
+      this.state?.phase === 'ringing' && !this.answerWorkspaceClosed();
+    if (!stillRinging()) return false;
+
+    const ask = this.deps.requestAnswerPermissions;
+    const permission = ask ? await ask(this.state?.video === true, stillRinging) : undefined;
+    if (!stillRinging() || permission === null) return false;
+    if (permission?.ok === false) {
+      return this.dispatch({ type: 'localDecline' }, { tok, ringing: {} });
+    }
+
     const cids = await this.answerCids();
-    if (this.stale(gen)) return;
-    if (this.sessionSid() !== tok) return;
-    // FENCED IN THE SLOT AS WELL AS HERE. The check above is made at ENQUEUE
-    // time, and the queue is as wide as its longest effect: an input already
-    // sitting in it can install a different session between this line and the
-    // moment `localAnswer` — which names no session — actually runs.
-    await this.dispatchIfSession({ type: 'localAnswer', cids }, tok);
+    if (!stillRinging()) return false;
+    // The starter, asked about once more before anything is answered.
+    if (this.deps.callEligibility) {
+      const verdict = await this.starterAnswerVerdict(tok, gen);
+      if (verdict !== 'proceed') return verdict === 'refused';
+    }
+    if (!stillRinging()) return false;
+    // Check again in the queue slot. A remotely minted sid can be reused,
+    // so neither the sid nor permission alone can authorize the transition.
+    return this.dispatch(
+      systemSid === undefined ? { type: 'localAnswer', cids } : { type: 'callKitAnswered', sid: systemSid, cids },
+      { tok, ringing: { videoAllowed: permission?.video } },
+    );
   }
 
   /** The human refused in-app. */
@@ -1688,25 +1880,7 @@ export class GroupCallCoordinator implements GroupRouter {
     // then answer the session that arrived AFTER it — the microphone opened
     // into a call by a button pressed before that call existed.
     const tok = press.sessionToken ?? this.sessionSid();
-    const cids = await this.answerCids();
-    if (this.stale(gen)) {
-      // Restore work is already CLAIMED; otherwise disposal made a captured
-      // group answer STALE, while a non-owner remains 1:1.
-      if (restoreClaimed) return 'claimed';
-      if (groupOwnedPress) return 'stale';
-      return 'not-ours';
-    }
-    if (this.sessionSid() !== tok) {
-      // The mint crossed an incarnation boundary. An owned green button is
-      // STALE there; only an unowned ticket may reach 1:1.
-      if (restoreClaimed) return 'claimed';
-      if (groupOwnedPress) return 'stale';
-      return 'not-ours';
-    }
-    // …and fenced in the slot too, for `answer()`'s reason: the sid the input
-    // carries is no fence (a remote mints it), so the queue's width has to be
-    // covered by the incarnation or by nothing.
-    const acted = await this.dispatchIfSession({ type: 'callKitAnswered', sid, cids }, tok);
+    const acted = await this.answerRingingSession(tok, gen, sid);
     // A reducer action or prior restore work CLAIMS the press. A refused
     // group-owned input is STALE; only a never-owned id falls through.
     if (acted || restoreClaimed) return 'claimed';
@@ -1936,6 +2110,17 @@ export class GroupCallCoordinator implements GroupRouter {
     // The mint crosses the native bridge for entropy — the same window one
     // await later, and the ad-hoc path's only one.
     if (this.sessionSid() !== sid) return;
+    // THE PERSON, ASKED ABOUT IMMEDIATELY BEFORE THE DIAL IS QUEUED: an
+    // account recorded as an AI agent is never dialled from here, with or
+    // without a room — and the record can land after the room was read
+    // above, or in a call that has no room to read. Refused out loud, like
+    // a non-member.
+    if (this.deps.callEligibility) {
+      const refused = await this.refusedMedia(peerId);
+      if (this.stale(gen)) return;
+      if (this.sessionSid() !== sid) return;
+      if (refused) throw new GroupCallRefusedError(roomId !== null ? 'not_member' : 'ai_agent');
+    }
     // In the slot as well, and for the identical reason: this
     // check is made at enqueue time, and an input already in the queue can
     // install a different call before the Add reaches its own turn.
@@ -2105,6 +2290,22 @@ export class GroupCallCoordinator implements GroupRouter {
       await this.deps.store.deleteSession(row.sid).catch(() => undefined);
       return { restored: false, claimed: true, subject: row.sid };
     }
+    // THE STARTER, ASKED ABOUT BEFORE ANYTHING IS SPENT ON THEM — for an
+    // answer only; the END path restores to decline, and opens no media. The
+    // session was stored when it rang, and storing it decided nothing about
+    // who started it now: a starter this device has since recorded as an AI
+    // agent gets no relay credential spent on them, no ringing leg, no answer
+    // and no legs to the rest of the roster. The session's own CallKit call
+    // is released by its sid, and its row goes; its offers were taken above.
+    if (ring && this.deps.callEligibility) {
+      const refused = await this.refusedMedia(row.starterId, 'restore');
+      if (this.stale(gen)) return { restored: false, claimed: true, subject: row.sid };
+      if (refused) {
+        await this.deps.native.endCall(row.sid, 'decline').catch(() => undefined);
+        await this.deps.store.deleteSession(row.sid).catch(() => undefined);
+        return { restored: false, claimed: true, subject: row.sid };
+      }
+    }
     // THE VERDICT, ON THE COLD PATH. This IS the answering side after a kill — the
     // whole call, from a ring restored out of SQLite to `createAnswer` and the answer-time
     // offers, happens on the far side of this function — so a verdict decided
@@ -2246,6 +2447,7 @@ export class GroupCallCoordinator implements GroupRouter {
   }
 
   async setVideoEnabled(on: boolean): Promise<LegFanOutcome[]> {
+    if (!this.localVideoAllowed) return [];
     this.cameraOff = !on;
     return this.fanTrack('video', on);
   }
@@ -2460,7 +2662,8 @@ export class GroupCallCoordinator implements GroupRouter {
 
   private dispatch(
     input: GroupSessionInput,
-    fence?: { tok: string | null },
+    fence?: { tok: string | null; ringing?: { videoAllowed?: boolean } } |
+      { startCurrent: () => boolean },
   ): Promise<boolean> {
     // Captured at ENQUEUE time, not at execution time: an input queued before
     // a relock must not run after it. `messaging.ts` captures at the same
@@ -2470,7 +2673,14 @@ export class GroupCallCoordinator implements GroupRouter {
       if (this.stale(gen)) return false;
       // …and the SESSION fence the other way round: captured at the press and
       // read here, in the slot (see `dispatchIfSession`).
-      if (fence && this.sessionSid() !== fence.tok) return false;
+      if (fence && 'startCurrent' in fence && !fence.startCurrent()) return false;
+      if (fence && 'tok' in fence && this.sessionSid() !== fence.tok) return false;
+      if (fence && 'ringing' in fence && fence.ringing) {
+        if (this.state?.phase !== 'ringing' || this.answerWorkspaceClosed()) return false;
+        if (fence.ringing.videoAllowed !== undefined) {
+          this.localVideoAllowed = fence.ringing.videoAllowed;
+        }
+      }
       await this.step(input, gen);
       return true;
     }).catch((err: unknown) => {
@@ -2821,7 +3031,7 @@ export class GroupCallCoordinator implements GroupRouter {
         }
         // THE one effect that reaches `createAnswer`, and it is emitted only
         // after the human answered the session.
-        await service.dispatch({ type: 'localAccept', video: this.state?.video ?? false });
+        await service.dispatch({ type: 'localAccept', video: this.state?.video === true && this.localVideoAllowed });
         if (this.stale(gen)) return;
         // `createAnswer` is where this leg's media comes into existence, so
         // this is the first moment its tracks can be bound to a mute the
@@ -2839,7 +3049,16 @@ export class GroupCallCoordinator implements GroupRouter {
       case 'sendRosterDelta':
         for (const to of effect.to) {
           if (this.stale(gen)) return;
-          await this.send(to, effect.env, effect.urgent);
+          // A roster someone else asserted can name an account this phone
+          // recorded as an AI agent, and nothing new is sent to one. That
+          // refusal skips its leg only: the people after it in the roster
+          // still learn this phone joined or left. Any other failure stops
+          // the loop as before.
+          try {
+            await this.send(to, effect.env, effect.urgent);
+          } catch (err) {
+            if ((err as { name?: string } | null)?.name !== 'MachinePeerError') throw err;
+          }
         }
         break;
 
@@ -2851,41 +3070,21 @@ export class GroupCallCoordinator implements GroupRouter {
         break;
 
       case 'reportGroupIncoming': {
-        // The CXCall is keyed by `sid` (departure 8): `CallKitCenter.uuidByCid`
-        // maps an arbitrary STRING to a UUID, so the session reports itself
-        // and no native mapping change is needed. The name crosses this seam
-        // only when the database knows one — an empty string means "you
-        // decide", and the native side keeps its honest placeholder rather
-        // than announcing a raw ULID. `displayNameFor` never returns '' on
-        // success — its fallback IS the shortened ULID — so the promise above
-        // needs the 1:1 seam's known-name filter (service.ts's `known`
-        // check), or the ID it promises never to announce is exactly what
-        // rings full-screen for a starter with no stored name.
-        const resolved = await this.deps.displayNameFor(effect.starterId).catch(() => '');
-        const name = resolved !== shortId(effect.starterId) ? resolved : '';
-        // A name read is a database read, and a relock closes the database.
-        // Reporting here after disposal is a full-screen incoming call on a
-        // phone that has already locked.
-        if (this.stale(gen)) return;
-        // CLAIMED BEFORE THE BRIDGE CALL, not after: a `dispose()` landing
-        // inside the report must find a sid to release, and bridge calls
-        // reach the native side in issue order, so the release it fires
-        // arrives behind the report it is releasing.
-        this.cxCallSid = effect.sid;
-        // AND THE RING IS ATTRIBUTED TO THE SESSION THAT IS RINGING (see
-        // `reportedRingToken`). Taken here rather than at emission because
-        // `step` installs the state before it runs a single effect, so this
-        // is already the ringing session's token — and taken after the fence
-        // above, because a ring that was never reported is not a ring a press
-        // may be about.
-        this.reportedRingToken = this.sessionSid();
-        await this.deps.native.reportIncomingCall(
-          effect.sid,
-          effect.starterId,
-          name,
-          name,
-          effect.hasVideo,
-        );
+        await withIncomingRingName(effect.starterId, this.deps.displayNameFor, name => {
+          // Name and permission reads can outlive this session.
+          if (this.stale(gen)) return;
+          // Claim the report before issuing it so disposal can release it
+          // and an answer can be attributed to this session's ring.
+          this.cxCallSid = effect.sid;
+          this.reportedRingToken = this.sessionSid();
+          return this.deps.native.reportIncomingCall(
+            effect.sid,
+            effect.starterId,
+            name,
+            name,
+            effect.hasVideo,
+          );
+        });
         break;
       }
 
@@ -3287,7 +3486,14 @@ export class GroupCallCoordinator implements GroupRouter {
     // boundary `this.state` is already the winner while the row is the loser's.
     const legSession = this.state ? { sid: this.state.sid, roomId: this.state.roomId } : null;
     const service = new CallService({
-      native: this.deps.native,
+      native: {
+        ...this.deps.native,
+        // The session keeps its advertised video kind, but this device may
+        // only open a camera on a leg if this answer received a camera grant.
+        createOffer: (cid, video) => this.deps.native.createOffer(cid, video && this.localVideoAllowed),
+        createAnswer: (cid, sdp, video) =>
+          this.deps.native.createAnswer(cid, sdp, video && this.localVideoAllowed),
+      },
       transport: {
         sendCallEnvelope: (to, envelope, opts) =>
           this.legSend(peerId, to, envelope, opts, gen, tok),
@@ -3584,6 +3790,7 @@ export class GroupCallCoordinator implements GroupRouter {
     // glare bug the comment in `step` describes, and just as wrong.
     this.mutedIntent = false;
     this.cameraOff = false;
+    this.localVideoAllowed = true;
     // AND THE OUTPUT ROUTE. CallKit deactivates the audio session when the
     // call ends and `configureAudioSession` builds the next one from scratch,
     // so the override this flag reports is gone. Carrying `true` into the next

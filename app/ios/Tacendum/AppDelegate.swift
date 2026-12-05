@@ -7,6 +7,9 @@ import ReactAppDependencyProvider
 
 @main
 class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+  /// The window of the connected scene, set by SceneDelegate; nil while no
+  /// scene is connected. Kept for code that finds the window through the app
+  /// delegate.
   var window: UIWindow?
 
   var reactNativeDelegate: ReactNativeDelegate?
@@ -31,11 +34,19 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     // for the phone in the pocket.
     UNUserNotificationCenter.current().delegate = self
 
-    window = UIWindow(frame: UIScreen.main.bounds)
-
+    // React Native starts HERE, once, at process launch, and not when a
+    // window appears. The app uses the scene life cycle (Info.plist), so
+    // windows belong to scenes, and a launch in the background (a VoIP push)
+    // may connect no scene at all; the call and messaging code must run all
+    // the same (the root SafeAreaProvider has initial metrics for that,
+    // App.tsx). With no window, startReactNative creates the root view and
+    // its controller (ReactNativeDelegate holds the controller) and only
+    // skips showing them. SceneDelegate shows that one controller in the
+    // window of an application scene when one connects, so there is one root
+    // and one JavaScript runtime however often a scene comes and goes.
     factory.startReactNative(
       withModuleName: "Tacendum",
-      in: window,
+      in: nil,
       launchOptions: launchOptions
     )
 
@@ -43,36 +54,16 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
   }
 
   /**
-   * The APNs alert token — the only place iOS delivers it.
-   *
-   * ON THE UIApplicationDelegate, which is what makes it fire at all. These
-   * two callbacks originally sat inside ReactNativeDelegate — a factory
-   * delegate iOS knows nothing about — where they compiled cleanly, looked
-   * exactly right, and were never called once. That single misplacement was
-   * the whole reason the alert token never registered on any device: the
-   * permission prompt appeared (that call lives elsewhere and worked), the
-   * VoIP token registered (PushKit delivers through its own delegate), and
-   * this method sat dead — so every layer above concluded "the token has not
-   * arrived yet" forever, and no client-side retry could ever help.
-   *
-   * Distinct from the PushKit token that rings the phone for a call: a device
-   * gets one from each, and sending an alert to the VoIP token is accepted by
-   * APNs and silently never arrives.
-   *
-   * Hex, lowercase, no separators — the format APNs expects in the request
-   * path. `map` over the buffer rather than `description`, which on newer
-   * iOS returns something like `{length = 32, bytes = 0x...}` and would be
-   * registered as a token that can never receive anything.
+   * UIApplicationDelegate receives the APNs token for message alerts and
+   * passes it to the calling module as lowercase hex for push registration.
+   * This token is separate from the PushKit token for incoming calls.
    */
   func application(
     _ application: UIApplication,
     didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
   ) {
     let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
-    // NATIVE log, deliberately: JS console output only reaches Xcode when
-    // Metro is attached, and a device build runs from the embedded bundle —
-    // so this line is the one place token issuance is visible at all. Length
-    // only; the token is the capability to push to this phone.
+    // Log only the token length so debug diagnostics never expose its value.
     #if DEBUG
     NSLog("[push] APNs alert token issued (%d hex chars)", hex.count)
     #endif
@@ -125,12 +116,41 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     didReceive response: UNNotificationResponse,
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
-    if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
-      Self.recordPendingNav(
-        thread: response.notification.request.content.threadIdentifier
-      )
-    }
+    handleNotificationResponse(response)
     completionHandler()
+  }
+
+  /// Responses already handled in this process, by identity.
+  private var recordedResponses = Set<String>()
+  private let recordedResponsesLock = NSLock()
+
+  /**
+   * The one handler for a notification tap. Called by the notification
+   * center callback above and by SceneDelegate with the response a scene was
+   * connected for: under the scene life cycle a tap that launches the app can
+   * arrive through both, and either alone must be enough.
+   *
+   * A response is recorded once per process, by its identity (the request,
+   * its delivery date, the action): the second delivery of the same tap
+   * writes nothing, so it can neither duplicate the intent nor rewrite one
+   * the JavaScript router has already consumed. Only the platform's default
+   * tap counts, as the comment above says.
+   */
+  func handleNotificationResponse(_ response: UNNotificationResponse) {
+    guard response.actionIdentifier == UNNotificationDefaultActionIdentifier
+    else { return }
+    let key = [
+      response.notification.request.identifier,
+      String(response.notification.date.timeIntervalSince1970),
+      response.actionIdentifier,
+    ].joined(separator: "|")
+    recordedResponsesLock.lock()
+    let first = recordedResponses.insert(key).inserted
+    recordedResponsesLock.unlock()
+    guard first else { return }
+    Self.recordPendingNav(
+      thread: response.notification.request.content.threadIdentifier
+    )
   }
 
   /// Mirrors `SharedContainer.appGroupIdentifier` (tacendum-crypto), which
@@ -174,13 +194,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     _ application: UIApplication,
     didFailToRegisterForRemoteNotificationsWithError error: Error
   ) {
-    // No token, so no message notifications. Degraded, not broken — messages
-    // still arrive over the socket — and the error is never logged in a
-    // shipping build: it can name the device. The next launch tries again.
-    //
-    // In DEBUG it IS logged, because this is the failure that looks exactly
-    // like success from the outside: the permission prompt is local and
-    // appears whether or not APNs registration then works.
+    // Messages still arrive over the socket when APNs registration fails.
+    // Only debug builds log the error because it can identify the device.
     #if DEBUG
     NSLog("[push] APNs registration FAILED: %@", error.localizedDescription)
     #endif
@@ -189,6 +204,17 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 }
 
 class ReactNativeDelegate: RCTDefaultReactNativeFactoryDelegate {
+  /// The controller of the app's one React root view, created once when React
+  /// Native starts. Holding it here keeps the root view, and the React surface
+  /// it runs, alive while no window shows it.
+  private(set) var rootViewController: UIViewController?
+
+  override func createRootViewController() -> UIViewController {
+    let controller = super.createRootViewController()
+    rootViewController = controller
+    return controller
+  }
+
   override func sourceURL(for bridge: RCTBridge) -> URL? {
     self.bundleURL()
   }

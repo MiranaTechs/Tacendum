@@ -142,6 +142,7 @@ const pad = (seed: string): string => (seed + '0'.repeat(26)).slice(0, 26);
 const ME = pad('ME');
 const ANA = pad('ANA'); // the room's owner
 const CLAUDE = pad('AGENT'); // a paired-never-adopted machine, 1:1
+const WREN = pad('AGENTW'); // another agent account, 1:1
 const ROOM = pad('7R00M');
 const mid = (seed: string): string => pad('M' + seed.toUpperCase());
 
@@ -348,44 +349,33 @@ describe('the 1:1 msg envelope persists verbatim, marked', () => {
   });
 });
 
-describe('structured AI work stays source-backed and 1:1', () => {
+describe('work metadata on an agent frame is ignored, and the frame still lands', () => {
   const EVENT = '01J8MEAPPR0VAQ4X2C6TKN9RFW';
+  const aiRows = (): number[] =>
+    ['ai_work_events', 'ai_agent_state', 'ai_notify_preferences', 'approvals'].map(
+      t => q(`SELECT COUNT(*) AS n FROM ${t}`)[0]!.n as number,
+    );
 
-  test('a valid msg event persists after its source row and keeps the original body', async () => {
-    const work = {
-      provider: 'claude',
-      updatedAt: Date.now(),
-      event: 'turn-complete',
-      eventId: EVENT,
-      project: 'Tacendum',
-      context: {
-        availability: 'captured',
-        capturedAt: Date.now(),
-        resultSummary: 'Reported completion, with no claim about checks.',
-      },
-    } as const;
+  test('a msg carrying work keeps its original body and records nothing in the AI tables', async () => {
     const body = JSON.stringify({
       tcm: 'msg',
       text: 'The turn finished.',
       ai: true,
-      work,
-    });
-    const wireId = await deliver(body, CLAUDE);
-
-    expect(q(`SELECT body FROM messages WHERE peerId = ?`, CLAUDE)).toEqual([
-      { body },
-    ]);
-    const events = await db.listRecentAiWorkEvents(Date.now());
-    expect(events).toEqual([
-      expect.objectContaining({
-        peerId: CLAUDE,
-        eventId: EVENT,
-        wireMsgId: wireId,
-        sourceRef: wireId,
+      work: {
+        provider: 'claude',
+        updatedAt: Date.now(),
         event: 'turn-complete',
+        eventId: EVENT,
         project: 'Tacendum',
-      }),
+      },
+    });
+    await deliver(body, WREN);
+
+    expect(q(`SELECT body, ai FROM messages WHERE peerId = ?`, WREN)).toEqual([
+      { body, ai: 1 },
     ]);
+    expect(aiRows()).toEqual([0, 0, 0, 0]);
+    expect(q(`SELECT eventId FROM ai_work_events`)).toEqual([]);
   });
 
   test('malformed work costs itself while conversational words still land', async () => {
@@ -395,53 +385,44 @@ describe('structured AI work stays source-backed and 1:1', () => {
       ai: true,
       work: { provider: 'claude' },
     });
-    await deliver(body, CLAUDE);
+    await deliver(body, WREN);
 
-    expect(q(`SELECT body FROM messages WHERE peerId = ?`, CLAUDE)).toEqual([
+    expect(q(`SELECT body FROM messages WHERE peerId = ?`, WREN)).toEqual([
       { body },
     ]);
-    await expect(db.listRecentAiWorkEvents(Date.now())).resolves.toEqual([]);
+    expect(q(`SELECT eventId FROM ai_work_events`)).toEqual([]);
   });
 
-  test('a terminal edit records one event against the edited anchor', async () => {
-    const anchor = await deliver('streaming…', CLAUDE);
-    const work = {
-      provider: 'codex',
-      updatedAt: Date.now(),
-      event: 'turn-complete',
-      eventId: EVENT,
-      project: 'Tacendum',
-    } as const;
-    const editWire = await deliver(
+  test('a terminal edit carrying work rewrites its anchor and records no event', async () => {
+    const anchor = await deliver('streaming…', WREN);
+    await deliver(
       JSON.stringify({
         tcm: 'edit',
         ref: anchor,
         text: 'The final answer.',
         ai: true,
-        work,
+        work: {
+          provider: 'codex',
+          updatedAt: Date.now(),
+          event: 'turn-complete',
+          eventId: EVENT,
+        },
       }),
-      CLAUDE,
+      WREN,
     );
 
-    expect(q(`SELECT body FROM messages WHERE peerId = ? AND msgId = ?`, CLAUDE, anchor)).toEqual([
+    expect(q(`SELECT body FROM messages WHERE peerId = ? AND msgId = ?`, WREN, anchor)).toEqual([
       { body: 'The final answer.' },
     ]);
-    await expect(db.listRecentAiWorkEvents(Date.now())).resolves.toEqual([
-      expect.objectContaining({
-        eventId: EVENT,
-        wireMsgId: editWire,
-        sourceRef: anchor,
-        provider: 'codex',
-      }),
-    ]);
+    expect(aiRows()).toEqual([0, 0, 0, 0]);
   });
 
-  test('a profile snapshot updates capabilities without inventing an event', async () => {
+  test('a profile card carrying work applies its name and records no agent state', async () => {
     const now = Date.now();
     await deliver(
       JSON.stringify({
         tcm: 'profile',
-        n: 'Claude Code',
+        n: 'Wren',
         a: '',
         v: now,
         work: {
@@ -450,14 +431,14 @@ describe('structured AI work stays source-backed and 1:1', () => {
           capabilities: { notifications: true, approvals: true, tasks: false },
         },
       }),
-      CLAUDE,
+      WREN,
     );
 
-    await expect(db.getAiAgentState(CLAUDE)).resolves.toMatchObject({
-      provider: 'claude',
-      capabilities: { notifications: true, approvals: true, tasks: false },
-    });
-    await expect(db.listRecentAiWorkEvents(Date.now())).resolves.toEqual([]);
+    expect(q(`SELECT displayName FROM chats WHERE peerId = ?`, WREN)).toEqual([
+      { displayName: 'Wren' },
+    ]);
+    expect(q(`SELECT peerId FROM ai_agent_state`)).toEqual([]);
+    expect(aiRows()).toEqual([0, 0, 0, 0]);
   });
 
   test('room-contained work never enters the personal attention store', async () => {
@@ -475,7 +456,7 @@ describe('structured AI work stays source-backed and 1:1', () => {
     });
     await deliver(gMsg(ROOM, mid('W1'), inner, { ai: true }), ANA);
 
-    await expect(db.listRecentAiWorkEvents(Date.now())).resolves.toEqual([]);
+    expect(q(`SELECT eventId FROM ai_work_events`)).toEqual([]);
   });
 });
 
@@ -550,27 +531,27 @@ describe('the projections pin ai — the badge reads the COLUMN (db.timer.test.t
 });
 
 describe('the consent record — local, dark, announces nothing', () => {
-  test('undecided until decided; consented and refused both record and read back', async () => {
-    expect(await db.getAgentConsent(CLAUDE)).toBe('undecided');
-    await db.setAgentConsent(CLAUDE, 'consented', 1_000);
-    expect(await db.getAgentConsent(CLAUDE)).toBe('consented');
-    await db.setAgentConsent(CLAUDE, 'refused', 2_000);
-    expect(await db.getAgentConsent(CLAUDE)).toBe('refused');
+  test('no grant until one is recorded; consented and refused both record and read back', async () => {
+    expect(await db.listConsentedAgents()).toEqual([]);
+    await db.setAgentConsent(WREN, 'consented', 1_000);
+    expect(await db.listConsentedAgents()).toEqual([WREN]);
+    await db.setAgentConsent(WREN, 'refused', 2_000);
+    expect(await db.listConsentedAgents()).toEqual([]);
     const rows = q(`SELECT peerId, state, decidedAt FROM agent_consent`);
-    expect(rows).toEqual([{ peerId: CLAUDE, state: 'refused', decidedAt: 2_000 }]);
+    expect(rows).toEqual([{ peerId: WREN, state: 'refused', decidedAt: 2_000 }]);
   });
 
   test('the record is in the wipe: sign-out clears it and the decoy inherits nothing', async () => {
-    await db.setAgentConsent(CLAUDE, 'consented', 1_000);
+    await db.setAgentConsent(WREN, 'consented', 1_000);
     expect(db.DB_TABLES).toContain('agent_consent');
     await db.clearLocalState();
-    expect(await db.getAgentConsent(CLAUDE)).toBe('undecided');
+    expect(await db.listConsentedAgents()).toEqual([]);
     expect(q(`SELECT * FROM agent_consent`)).toEqual([]);
   });
 
   test('nothing about a consent write reaches the wire — no frame, no API call', async () => {
     ws.calls.send.mockClear();
-    await db.setAgentConsent(CLAUDE, 'refused', 3_000);
+    await db.setAgentConsent(WREN, 'refused', 3_000);
     expect(ws.calls.send).not.toHaveBeenCalled();
   });
 });

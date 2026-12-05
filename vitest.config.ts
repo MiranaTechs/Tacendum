@@ -4,15 +4,14 @@ import { join } from 'node:path';
 import { defineConfig } from 'vitest/config';
 
 // NO TEST MAY WRITE THE DEVELOPER'S REAL HOME. Sibling rule to the keychain
-// pin below, learned the same way: `hostConfigPathFor`, `voiceTargetFor` and
-// mcp-install all resolve targets under `homedir()`, and an in-process test
-// that drives `cmdSetup` while injecting only SOME of the io seams sends the
-// rest to the real `~/.claude` / `~/.codex` (this happened: a setup test
-// planted a real skill file and appended a block to the developer's real
-// AGENTS.md — recovered only because the merge machinery keeps backups).
-// Node's homedir() honors $HOME on unix, so one env pin covers every
-// consumer, in-process and spawned alike. Tests still inject targetPath for
-// determinism; this is the backstop that makes the mistake unlandable.
+// pin below: `teardown` resolves every host file it reads and edits under
+// `homedir()` (`hostPaths` in teardown-hosts.ts: `~/.claude`, `~/.codex`,
+// `~/.cursor`, `~/.gemini`, Claude desktop's config, the login-service
+// directories), so a test that reaches the real paths would edit the
+// developer's real agent configuration. Node's homedir() honors $HOME on
+// unix, so one env pin covers every consumer, in-process and spawned alike.
+// Tests still inject their own home for determinism; this is the backstop
+// that makes the mistake unlandable.
 const testHome = mkdtempSync(join(tmpdir(), 'tacendum-vitest-home-'));
 
 // The two safety pins, hoisted so BOTH projects below carry the same object
@@ -26,20 +25,18 @@ const testHome = mkdtempSync(join(tmpdir(), 'tacendum-vitest-home-'));
 // spawned-CLI test that inherits the real PATH would otherwise WRITE real
 // `security`/`secret-tool` items on migration, and an in-process test with a
 // fresh temp home would then READ them back and adopt a foreign credential
-// under a colliding account name like "bot" (this happened: one planted item
-// failed 23 tests in five files). `file` is keychain.ts's sanctioned "never
-// touch a keychain" override; keychain.test.ts overrides or deletes this
-// per-test under PATH shims, which is the one sanctioned way to test the real
-// backends.
+// under a colliding account name like "bot". `file` is keychain.ts's
+// sanctioned "never touch a keychain" override; keychain.test.ts overrides
+// or deletes this per-test under PATH shims, which is the one sanctioned way
+// to test the real backends.
 // DOCKER_CONFIG is the price of the HOME pin, and it is not optional. The
 // docker CLI resolves its active context out of $HOME/.docker; with HOME
 // moved to an empty temp dir every `docker compose exec` in a test exits
 // 125. turn.integration.test.ts treats that failure as "no local coturn"
-// and SKIPS — so the TURN credential math silently stopped being verified,
-// and the run counted the file as passed. Found when a deny-list change
-// broke the relay and no test noticed. Resolved here, where homedir() is
-// still the developer's real home (this config is evaluated before the pin
-// below reaches any worker).
+// and SKIPS, so without this pin the TURN credential math would go
+// unverified while the run counts the file as passed. Resolved here, where
+// homedir() is still the developer's real home (this config is evaluated
+// before the pin below reaches any worker).
 const realDockerConfig = join(homedir(), '.docker');
 const testEnv = {
   TACENDUM_CREDENTIAL_STORE: 'file',
@@ -178,62 +175,36 @@ const heavy = [
   'packages/server/test/wsticket.datalayer.test.ts',
 
   // 3. Spawns the real CLI as a child process (`node --import tsx main.ts`).
-  'packages/cli/test/attend.test.ts',
-  'packages/cli/test/crew.test.ts',
-  // Runs fixed git commands in two temporary repositories to prove captured
-  // context ignores inherited repository-selection environment variables.
-  'packages/cli/test/ai-work-context.test.ts',
-  // Initializes a disposable Git repository for exact approval/work context.
-  'packages/cli/test/gate.ai-origin.test.ts',
-  'packages/cli/test/gate.binding-survives-refusal.test.ts',
   // Never appeared in a red run, and here anyway, because the rule above is
   // "classify by what a file touches", not "classify by what has been
   // caught". lock5 shims execFileSync but passes through to the real one, so
   // its children are real processes like the rest of this group.
   'packages/cli/test/gate.lock5.test.ts',
-  // Live accept/decline against the INSTALLED codex binary (two real model
-  // turns through `codex app-server`) — the version-skew check. Minutes,
-  // not seconds, and a real child the fast project's cap could never hold;
-  // its per-test timeouts override this project's 60s.
-  'packages/cli/test/gate.codex-appserver.test.ts',
-  // Same shape for the Agent SDK: a live canUseTool allow/deny through the
-  // REAL Agent SDK, which spawns the operator's claude binary in-process —
-  // real children and real model turns when its preconditions hold, a loud
-  // skip when they do not; its per-test timeouts override this project's 60s.
-  'packages/cli/test/gate.claude-sdk.test.ts',
-  // Same shape for steering: a live steer through a real `codex app-server`
-  // child, plus the wrong-id arm — the steer half of the version-skew check.
-  'packages/cli/test/gate.steer-live.test.ts',
   'packages/cli/test/gate.credential-echo.test.ts',
   'packages/cli/test/gate.failed-read-not-absence.test.ts',
   'packages/cli/test/gate.gc3-serialized-redaction.test.ts',
   'packages/cli/test/gate.gc3-state-shape.test.ts',
   'packages/cli/test/gate.lock.test.ts',
-  'packages/cli/test/gate.main-mcp.test.ts',
-  // The one the first classification missed:
-  // spawns `node --import tsx main.ts` four times across two tests AND stands
-  // up a real node:http server at module scope. It ran 1.9s alone in the fast
-  // project — a margin that exists only until the machine is busy, which is
-  // the exact illusion this split exists to end.
-  'packages/cli/test/gate.owner-inheritance-race.test.ts',
   'packages/cli/test/gate.register-lock.test.ts',
+  // Spawns the real CLI four times against a local stand-in server: a
+  // returning register names the account it expects.
+  'packages/cli/test/register-expected-user.test.ts',
+  // Spawns the real CLI for `teardown`: help, arguments, the confirmation
+  // rule, a host-file run and an unreachable server.
+  'packages/cli/test/gate.teardown-cli.test.ts',
+  // Spawns the real CLI once per command an integration account is refused
+  // by, and per message or call to a recorded agent.
+  'packages/cli/test/gate.retired-integration.test.ts',
   'packages/cli/test/gate.registry-coverage.test.ts',
   'packages/cli/test/gate.remedy-resolver.test.ts',
   'packages/cli/test/gate.remedy-truth.test.ts',
   'packages/cli/test/gate.server-line-forgery.test.ts',
-  'packages/cli/test/gate.session-argv.test.ts',
   'packages/cli/test/gate.session.test.ts',
   'packages/cli/test/gate.stored-token-leak.test.ts',
   'packages/cli/test/gate.structured-credential.test.ts',
-  'packages/cli/test/gate.unit-program-registered.test.ts',
   'packages/cli/test/gate.unreadable-profile.test.ts',
   'packages/cli/test/gate.value-redaction.test.ts',
-  // The `inbox --detail` surface test: it asserts on the REAL CLI's stdout,
-  // so every case is another `node --import tsx main.ts` child.
-  'packages/cli/test/inbox.rounds.test.ts',
   'packages/cli/test/keychain.test.ts',
-  'packages/cli/test/mcp.test.ts',
-  'packages/cli/test/run.test.ts',
   // Not a CLI spawn — an esbuild bundle of the whole package, per test.
   'packages/cli/test/packaging.test.ts',
 

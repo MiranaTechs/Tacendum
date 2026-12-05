@@ -656,19 +656,6 @@ describe('PeerProfileScreen', () => {
     await unmount(tree);
   });
 
-  it('closes the machine question the same way', async () => {
-    const tree = await render();
-
-    await press(tree, 'peer-machine-adopt');
-    expect(has(tree, 'peer-machine-cancel')).toBe(true);
-
-    expect(await pressBack()).toBe(true);
-    expect(has(tree, 'peer-machine-cancel')).toBe(false);
-    expect(has(tree, 'peer-machine-adopt')).toBe(true);
-    expect(await pressBack()).toBe(false);
-    await unmount(tree);
-  });
-
   it('retires the section question before the one about the whole relationship', async () => {
     // ONE listener is what makes this an ordering decision rather than an
     // accident of mount order: with two registrations the press would reach

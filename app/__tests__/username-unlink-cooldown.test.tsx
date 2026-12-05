@@ -103,7 +103,7 @@ describe('the claim form after an unlink on THIS device (the simulator report: t
     // The group's facts follow the row, as the server's own answer does
     // once the unlink lands (the module invalidates its memory first): the
     // slot empty, and the window the unlink STAMPED — the server's
-    // word is the window this screen shows and enforces (the gate pass).
+    // word is the window this screen shows and enforces.
     jest.spyOn(accountsUsername, 'getIdentifierState').mockImplementation(async () => ({
       ...STATE_ELIGIBLE,
       holdsUsername: state.row !== null,
@@ -214,7 +214,7 @@ const submitDisabled = (tree: ReactTestRenderer.ReactTestRenderer): boolean =>
 
 describe('U2: the date is named, in plain words, wherever the window is known', () => {
   it('the label is a plain date AND time in the device’s locale — never an ISO stamp, never a number of seconds', () => {
-    // RE-CUT 2026-10-08 (the gate pass): the day alone read as false for
+    // The day alone read as false for
     // most of the window's last day ("again on November 7" beside a button
     // still dark at 10:00 that morning); the end is named to the minute,
     // the recovery and linked-devices deadlines' way.
@@ -244,8 +244,8 @@ describe('U2: the date is named, in plain words, wherever the window is known', 
   it('P1 — the holder inside the window (this device renamed): the dated sentence, no Change door, the way back said, nothing sent, no "try again later"', async () => {
     const until = NOW_MS + 29 * DAY_MS;
     // The server stamped the rename this device made: its state answer
-    // carries the same window the device remembered (the gate pass: the
-    // server's answer is the window; the memory is the offline fallback).
+    // carries the same window the device remembered (the server's answer
+    // is the window; the memory is the offline fallback).
     stubDevice({ row: HELD, cooldown: { until }, state: { holdsUsername: true, cooldownUntil: until } });
     const claim = jest.spyOn(accountsUsername, 'claimUsername');
     const tree = await render(<AccountUsernameScreen onBack={jest.fn()} />);
@@ -300,7 +300,7 @@ describe('U2: the date is named, in plain words, wherever the window is known', 
       row: null,
       unlink: { username: 'alice_7', unlinkedAt: NOW_MS - DAY_MS },
       cooldown: { until },
-      // The server stamped the unlink this device made (the gate pass).
+      // The server stamped the unlink this device made.
       state: { holdsUsername: false, cooldownUntil: until },
     });
     const claim = jest.spyOn(accountsUsername, 'claimUsername');
@@ -442,9 +442,9 @@ describe('V2: Remove is always accepted and starts the window; only a DIFFERENT 
   });
 });
 
-/* ── the gate pass (2026-10-08): the server's window is THE window ─────── */
+/* ── the server's window is THE window ─────── */
 
-describe('the gate pass: where the state route answered, its window governs — null included', () => {
+describe('where the state route answered, its window governs — null included', () => {
   it('state null beside a stale local memory: no window, no "a different name has to wait", Change enabled, and the memory the server contradicts is cleared', async () => {
     stubDevice({
       row: null,

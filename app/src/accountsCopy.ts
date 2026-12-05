@@ -94,17 +94,17 @@ export const ACCOUNTS_COPY = {
   emailRequestRateLimited:
     'Too many requests. Wait a minute and try again — an account can ask for at most 10 new codes a day, counted across all of its linked devices.',
   /** The DAILY allowance, told apart from the minute's burst by the
-   * server's Retry-After (the gate pass, 2026-10-08): waiting a minute
+   * server's Retry-After: waiting a minute
    * answers the same refusal, so the sentence names the real wait. */
   emailRequestRateLimitedToday:
     'This account’s 10 new codes for today are used up, counted across all of its linked devices. They reset at midnight UTC.',
   /** This device's own pacing of its identifier-route calls (U3, applied
-   * to the email legs at the gate pass): the server allows ten a minute per
+   * to the email legs too): the server allows ten a minute per
    * device and every identifier class's legs share that window, so the
    * eleventh is said BEFORE the tap. The handle deck's sentence,
    * byte-for-byte. */
   paced: (seconds: number) => `Try again in ${seconds} s.`,
-  /** While the account's own facts are still being read (the gate pass):
+  /** While the account's own facts are still being read:
    * the attach form waits for them, so a linked sibling never sees a form
    * flash over an address its account already holds. */
   emailChecking: 'Checking this account’s email…',
@@ -144,7 +144,7 @@ export const ACCOUNTS_COPY = {
   emailRemovedElsewhere:
     'The email linked to this account was removed from another device. You can link one again below.',
   /** A local row said "linked" while the account's live email is NEWER
-   * than it (the gate pass): the address was changed from another device.
+   * than it: the address was changed from another device.
    * The row is cleared and the held-elsewhere state follows. */
   emailChangedElsewhere:
     'The email linked to this account was changed from another device. The new address is only readable on the device that linked it.',

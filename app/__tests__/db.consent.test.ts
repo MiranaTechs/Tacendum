@@ -4,9 +4,9 @@
  * db.history.share.test.ts harness), because both are SQL behaviour the
  * recording mock cannot see:
  *
- *  - `countConsentedAgents` counts ONLY 'consented' rows — the cap surface
- *    reads this and nothing else, so a 'refused' row (which consumes no
- *    server edge) must never inflate the count;
+ *  - `listConsentedAgents` lists ONLY 'consented' rows — the live sharing
+ *    grants, which the disconnect surface offers to stop and which make an
+ *    account a recognised agent — so a 'refused' row never lists;
  *  - `listRoomAgentAuthorIds` returns the DISTINCT authenticated authors of
  *    ai-marked messages IN ONE ROOM — the marker half of the badge signal
  *    lifted to the roster (a NON-owner's agent detection). It filters on
@@ -56,8 +56,8 @@ function bindRealEngine(): void {
 const pad = (seed: string): string => (seed + '0'.repeat(26)).slice(0, 26);
 const ROOM = pad('7R00M');
 const ROOM2 = pad('7R00M2');
-const CLAUDE = pad('AGENT');
-const CODEX = pad('AGENT2');
+const AGENT_A = pad('AGENT');
+const AGENT_B = pad('AGENT2');
 const HUMAN = pad('HUMAN');
 const AT = 1_700_000_000_000;
 
@@ -85,29 +85,31 @@ afterEach(async () => {
   engine.close();
 });
 
-describe('countAgentConsents — the cap surface reads local consents only', () => {
-  test('counts consented rows, and a refused row never inflates the count', async () => {
-    expect(await db.countConsentedAgents()).toBe(0);
-    await db.setAgentConsent(CLAUDE, 'consented', AT);
-    await db.setAgentConsent(CODEX, 'consented', AT);
-    // Precondition: the refused row EXISTS (so the count below excludes it by
+describe('listConsentedAgents — the live grants recorded on this device', () => {
+  test('lists consented rows, and a refused row never lists', async () => {
+    expect(await db.listConsentedAgents()).toEqual([]);
+    await db.setAgentConsent(AGENT_A, 'consented', AT);
+    await db.setAgentConsent(AGENT_B, 'consented', AT);
+    // Precondition: the refused row EXISTS (so the list below excludes it by
     // its state clause, not by its absence).
     await db.setAgentConsent(HUMAN, 'refused', AT);
-    expect(await db.getAgentConsent(HUMAN)).toBe('refused');
-    expect(await db.countConsentedAgents()).toBe(2);
-    // Revising consented → refused frees the count (the upsert is the consent model).
-    await db.setAgentConsent(CODEX, 'refused', AT + 1);
-    expect(await db.countConsentedAgents()).toBe(1);
+    expect(
+      engine.prepare(`SELECT state FROM agent_consent WHERE peerId = ?`).all(HUMAN),
+    ).toEqual([{ state: 'refused' }]);
+    expect(await db.listConsentedAgents()).toEqual([AGENT_A, AGENT_B].sort());
+    // Revising consented → refused takes it off the list (the upsert is the consent model).
+    await db.setAgentConsent(AGENT_B, 'refused', AT + 1);
+    expect(await db.listConsentedAgents()).toEqual([AGENT_A]);
   });
 });
 
 describe('listRoomAgentAuthorIds — the marker half of the badge, room-scoped', () => {
   test('returns the DISTINCT authors of ai-marked messages in this room', async () => {
-    await seedMsg({ msgId: 'a1', authorId: CLAUDE, ai: 1 });
-    await seedMsg({ msgId: 'a2', authorId: CLAUDE, ai: 1 }); // same author, once
-    await seedMsg({ msgId: 'b1', authorId: CODEX, ai: 1 });
+    await seedMsg({ msgId: 'a1', authorId: AGENT_A, ai: 1 });
+    await seedMsg({ msgId: 'a2', authorId: AGENT_A, ai: 1 }); // same author, once
+    await seedMsg({ msgId: 'b1', authorId: AGENT_B, ai: 1 });
     const ids = await db.listRoomAgentAuthorIds(ROOM);
-    expect(ids.sort()).toEqual([CLAUDE, CODEX].sort());
+    expect(ids.sort()).toEqual([AGENT_A, AGENT_B].sort());
   });
 
   test('an UNMARKED message never marks its author an agent (precondition present)', async () => {
@@ -123,9 +125,9 @@ describe('listRoomAgentAuthorIds — the marker half of the badge, room-scoped',
   });
 
   test('a marked message in ANOTHER room never leaks into this room’s agent set', async () => {
-    await seedMsg({ msgId: 'x1', peerId: ROOM2, authorId: CLAUDE, ai: 1 });
+    await seedMsg({ msgId: 'x1', peerId: ROOM2, authorId: AGENT_A, ai: 1 });
     // Precondition: the OTHER room does see it.
-    expect(await db.listRoomAgentAuthorIds(ROOM2)).toEqual([CLAUDE]);
+    expect(await db.listRoomAgentAuthorIds(ROOM2)).toEqual([AGENT_A]);
     // This room does not.
     expect(await db.listRoomAgentAuthorIds(ROOM)).toEqual([]);
   });
@@ -144,7 +146,7 @@ describe('listRoomAgentAuthorIds — the marker half of the badge, room-scoped',
     // A first-hand marked row in the same room still counts (the belt's
     // DISPLAY back-fill on relayed rows is untouched: `messages.ai` stays 1
     // on the relayed row for the bubble badge; it just stops feeding the set).
-    await seedMsg({ msgId: 'f1', authorId: CLAUDE, ai: 1 });
-    expect(await db.listRoomAgentAuthorIds(ROOM)).toEqual([CLAUDE]);
+    await seedMsg({ msgId: 'f1', authorId: AGENT_A, ai: 1 });
+    expect(await db.listRoomAgentAuthorIds(ROOM)).toEqual([AGENT_A]);
   });
 });

@@ -58,12 +58,13 @@ declare const __dirname: string;
 const MANIFEST = join(__dirname, '..', 'ios', 'Tacendum', 'PrivacyInfo.xcprivacy');
 
 /**
- * The exact declarations compliance signed off on (the privacy data
- * inventory; see the manifest's own comments for the row-by-row trace).
- * A mismatch in EITHER direction fails: a lost or changed declaration, and
- * equally an undeclared addition. If a change here is deliberate, update this
- * table in the same commit that changes the manifest —
- * that pairing is the sign-off.
+ * The data types the manifest declares, each with whether it is linked to
+ * the person, whether it is used for tracking, and its purposes; the
+ * manifest's own comments give the reason for each row. A mismatch in EITHER
+ * direction fails: a lost or changed declaration, and equally an undeclared
+ * addition. To change a declaration, check it against what the app and the
+ * server actually collect, then change the manifest and this table in the
+ * same commit, so neither can move without the other.
  */
 const EXPECTED_DECLARATIONS: Record<
   string,
@@ -104,7 +105,7 @@ const EXPECTED_DECLARATIONS: Record<
     tracking: false,
     purposes: ['NSPrivacyCollectedDataTypePurposeAnalytics'],
   },
-  // Signed off deliberately: setupMs reaches the
+  // Declared because setupMs reaches the
   // server as CallSetupLatency, and a latency measurement of an in-app
   // operation is what Apple names Performance Data. The only row with two
   // purposes, because both are true — the number gates a failure path AND is
@@ -117,7 +118,7 @@ const EXPECTED_DECLARATIONS: Record<
       'NSPrivacyCollectedDataTypePurposeAnalytics',
     ],
   },
-  // Signed off deliberately: an email address the user CHOOSES to
+  // Declared because an email address the user CHOOSES to
   // link is transmitted for verification/recovery sends and retained as a
   // keyed scrambling on a claim row with its findability switch — Apple's
   // Contact Info → Email Address. Linked, not tracking, App Functionality
@@ -179,8 +180,9 @@ function explain(problem: string): string {
     '',
     'THE FIX IS NOT TO UPDATE THIS TEST. Restore the manifest and its rationale:',
     '    git restore app/ios/Tacendum/PrivacyInfo.xcprivacy',
-    '(or re-apply the comments from git history). Only if compliance has genuinely',
-    're-signed-off a changed declaration should the EXPECTED_* tables here change.',
+    '(or re-apply the comments from git history). Change the EXPECTED_* tables here',
+    'only when a declaration itself changes: check it against what the app and the',
+    'server actually collect, and change the manifest and the tables together.',
   ].join('\n');
 }
 

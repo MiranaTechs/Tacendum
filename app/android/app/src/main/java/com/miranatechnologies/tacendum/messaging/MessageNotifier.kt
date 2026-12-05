@@ -5,6 +5,10 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.service.notification.StatusBarNotification
+import com.miranatechnologies.tacendum.call.MissedCallNotification
 
 /**
  * The handler that plays the notification-service extension's role, in-process
@@ -59,21 +63,31 @@ internal object MessageNotifier {
    * once. */
   private const val GENERIC_BODY = "New message"
 
-  private const val MESSAGE_ID_BASE = 0x4A00
+  private const val MESSAGE_SLOT_ID = 0x4A00
+  private const val LEGACY_LAST_ID = MESSAGE_SLOT_ID + 0xFFFF
+  private const val TAG_PREFIX = "message:"
+  private const val EXTRA_WAKE = "tacendum.message.wake"
+  private const val EXTRA_PRIVATE = "tacendum.message.private"
+  private const val EXTRA_CONVERSATION = "tacendum.message.conversation"
+  private const val EXTRA_MESSAGE = "tacendum.message.id"
+  private const val VERDICT_SKIPPED = "skipped"
 
-  /**
-   * @param from the AUTHENTICATED sender's id (the ratchet vouches for it).
-   * @param msgId the wire message id — the notification's identity, so a
-   *   redelivery replaces its own banner instead of posting a second one.
-   * @param roomId the room this belongs to, or empty for a 1:1.
-   * @param preview the app's own preview line for the body, or empty. Shown
-   *   only at level `full`.
-   * @param structured whether the body was an ENVELOPE rather than plain
-   *   words. In a room only a fixed constant may be shown — never the
-   *   body — and `previewFor` returns a constant exactly when the
-   *   body was structured — so this bit is what keeps a room's words off the
-   *   screen while still saying "Photo".
-   */
+  private val lock = Any()
+  @Volatile private var sweepGeneration = 0L
+  @Volatile private var wakesPaused = false
+
+  fun generation(): Long = sweepGeneration
+
+  fun admitsWakes(): Boolean = !wakesPaused
+
+  fun resumeWakes(context: Context) = synchronized(lock) {
+    MessagingChannels.ensure(context)
+    wakesPaused = false
+  }
+
+  internal fun messageTag(from: String, msgId: String): String =
+      "${TAG_PREFIX}${from.length}:$from${msgId.length}:$msgId"
+
   fun show(
       context: Context,
       from: String,
@@ -81,117 +95,189 @@ internal object MessageNotifier {
       roomId: String,
       preview: String,
       structured: Boolean,
-  ): String {
+      conversationId: String = "",
+      messageId: String = "",
+      wake: Boolean = false,
+      replaceOnly: Boolean = false,
+      generation: Long = sweepGeneration,
+  ): String = synchronized(lock) {
+    if (generation != sweepGeneration || wakesPaused) return@synchronized VERDICT_SKIPPED
+    if (from.isEmpty() || msgId.isEmpty()) return@synchronized VERDICT_SKIPPED
+    val manager = context.getSystemService(NotificationManager::class.java)
+        ?: return@synchronized VERDICT_SKIPPED
+    val tag = messageTag(from, msgId)
+    val active = active(manager) ?: return@synchronized VERDICT_SKIPPED
+    val posted = active.firstOrNull { isMessage(it) && it.tag == tag && it.id == MESSAGE_SLOT_ID }
+    if (replaceOnly && (posted == null || !isWake(posted))) return@synchronized VERDICT_SKIPPED
+    if (wake && posted != null) return@synchronized VERDICT_SKIPPED
+    if (PreviewPolicy.blocked(context).contains(from)) return@synchronized VERDICT_BLOCKED
+
     MessagingChannels.ensure(context)
-
-    // 1. THE BLOCK.
-    if (PreviewPolicy.blocked(context).contains(from)) return VERDICT_BLOCKED
-
-    // 2. THE BADGE — independent of the lease and the level, deliberately.
-    val badge = BadgeCounter.incrementedBadge(context)
-
-    // 3. THE GATES. `armedAndWritable` is the write gate: a lease that cannot
-    // be rewritten is a lease that can never be revoked, and a permission that
-    // cannot be taken away must not be usable. `selfUserId` is the second,
-    // independent gate — a relock retracts it (app/src/nse.ts retractSelfId),
-    // so a relock landing between arrival and render suppresses the preview of
-    // the message in flight, not just the next one.
-    val level = PreviewPolicy.level(context)
-    val armed =
-        level != PreviewPolicy.Level.NONE &&
-            PreviewPolicy.selfUserId(context) != null &&
-            PreviewPolicy.armedAndWritable(context)
-
+    val badge =
+        if (posted != null) posted.notification.number
+        else BadgeCounter.incrementedBadge(context)
+    val permission = PreviewPolicy.capture(context)
+    val level = permission?.level
     var title = appLabel(context)
     var body = GENERIC_BODY
     var verdict = VERDICT_GENERIC
-    // The thread a tap navigates to. Set ONLY when something was previewed: an
-    // id written to `pending-nav` while the phone is locked and previews are
-    // disarmed would be exactly the disclosure the disarm exists to prevent,
-    // so a generic banner opens the app and navigates nowhere — which is what
-    // iOS does too (its generic content carries no threadIdentifier, and
-    // pushnav.ts refuses a line without one).
     var thread = ""
 
-    if (armed) {
-      if (roomId.isNotEmpty()) {
-        val roomName = PreviewPolicy.groupName(context, roomId)
-        if (level == PreviewPolicy.Level.FULL && roomName != null) {
-          // THE NAME COMES FROM THE APP'S MIRROR AND NOWHERE ELSE. A room the
-          // mirror cannot name keeps the generic body: titling it with the
-          // sender would dress a room message as a 1:1 (the rule's
-          // misattribution), and showing less is the permitted direction.
-          title = roomName
-          if (structured && preview.isNotEmpty()) body = preview
-          verdict = VERDICT_FULL
-          thread = "g/$roomId"
-        } else if (level == PreviewPolicy.Level.SENDER) {
-          // Who wrote — never what, and never which room: the room's name is
-          // content about the owner's life, which is what `sender` promises to
-          // withhold.
-          title = PreviewPolicy.senderTitle(context, from)
-          verdict = VERDICT_SENDER
-          // The ROOM, not the sender — the one deliberate departure from
-          // NotificationService.swift, which threads this case on the sender.
-          // Navigation happens inside the app after an unlock, so the thread
-          // key is not a disclosure (it is the same "g/" line iOS writes at
-          // `full`); sending the tap to a 1:1 that never received the message
-          // is simply wrong. The bytes at rest are identical either way.
-          thread = "g/$roomId"
-        }
-      } else {
+    if (level != null && !wake) {
+      if (roomId.isEmpty()) {
         title = PreviewPolicy.senderTitle(context, from)
-        verdict = VERDICT_SENDER
         thread = from
+        verdict = VERDICT_SENDER
         if (level == PreviewPolicy.Level.FULL && preview.isNotEmpty()) {
           body = preview
           verdict = VERDICT_FULL
         }
+      } else if (level == PreviewPolicy.Level.FULL) {
+        val roomName = PreviewPolicy.groupName(context, roomId)
+        if (roomName != null) {
+          title = roomName
+          thread = "g/$roomId"
+          verdict = VERDICT_FULL
+          if (structured && preview.isNotEmpty()) body = preview
+        }
+      } else {
+        title = PreviewPolicy.senderTitle(context, from)
+        thread = "g/$roomId"
+        verdict = VERDICT_SENDER
       }
+    } else if (level != null && wake) {
+      // The wake can name a sender, but it does not know the conversation.
+      title = PreviewPolicy.senderTitle(context, from)
+      verdict = VERDICT_SENDER
     }
 
-    val builder =
-        Notification.Builder(context, MessagingChannels.MESSAGES)
-            .setSmallIcon(android.R.drawable.stat_notify_chat)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setCategory(Notification.CATEGORY_MESSAGE)
-            .setAutoCancel(true)
-            .setVisibility(Notification.VISIBILITY_PRIVATE)
-            // What a SECURE LOCK SCREEN may show instead: the generic banner,
-            // always. The lease decides whether words may be composed at all;
-            // this decides whether composed words may be read without
-            // unlocking, and the two gates are independent.
-            .setPublicVersion(genericPublicVersion(context))
-    val tap = tapIntent(context, thread)
-    if (tap != null) builder.setContentIntent(tap)
-    if (badge != null) builder.setNumber(badge)
-    if (thread.isNotEmpty()) builder.setGroup(thread)
-
-    val manager = context.getSystemService(NotificationManager::class.java)
-    if (manager != null) {
-      try {
-        manager.notify(notificationId(msgId), builder.build())
-      } catch (denied: Exception) {
-        // POST_NOTIFICATIONS refused, or the manager refused the post. The
-        // message is already in the app's database; what is lost is the
-        // banner. Not fatal, and not something to log with a sender attached.
-      }
+    fun build(title: String, body: String, thread: String, privateContent: Boolean): Notification {
+      val builder =
+          Notification.Builder(context, MessagingChannels.MESSAGES)
+              .setSmallIcon(android.R.drawable.stat_notify_chat)
+              .setContentTitle(title)
+              .setContentText(body)
+              .setCategory(Notification.CATEGORY_MESSAGE)
+              .setAutoCancel(true)
+              .setOnlyAlertOnce(posted != null)
+              .setVisibility(Notification.VISIBILITY_PRIVATE)
+              .setPublicVersion(genericPublicVersion(context))
+              .setExtras(Bundle().apply {
+                putBoolean(EXTRA_WAKE, wake)
+                putBoolean(EXTRA_PRIVATE, privateContent)
+                if (!wake && conversationId.isNotEmpty() && messageId.isNotEmpty()) {
+                  putString(EXTRA_CONVERSATION, conversationId)
+                  putString(EXTRA_MESSAGE, messageId)
+                }
+              })
+      tapIntent(context, thread)?.let { builder.setContentIntent(it) }
+      if (badge != null) builder.setNumber(badge)
+      if (thread.isNotEmpty()) builder.setGroup(thread)
+      return builder.build()
     }
-    return verdict
+
+    val generic = build(appLabel(context), GENERIC_BODY, "", false)
+    val rendered = if (verdict == VERDICT_GENERIC) generic else build(title, body, thread, true)
+    try {
+      if (permission != null && verdict != VERDICT_GENERIC &&
+          PreviewPolicy.isCurrent(context, permission)) {
+        manager.notify(tag, MESSAGE_SLOT_ID, rendered)
+      } else {
+        manager.notify(tag, MESSAGE_SLOT_ID, generic)
+        verdict = VERDICT_GENERIC
+      }
+    } catch (denied: RuntimeException) {
+      // A refused notification does not affect the stored message.
+      verdict = VERDICT_GENERIC
+    }
+    verdict
   }
 
-  /**
-   * A stable id per WIRE MESSAGE, deliberately not per sender.
-   *
-   * Per-sender would collapse a burst into one banner, which is what iOS does
-   * — but there the server mints the collapse id and the extension counts its
-   * own launches so the survivor can say "N new messages". Nothing on this
-   * side counts, so collapsing would silently drop every message but the last.
-   * Per-message stacks them, and keying on the wire id means a REDELIVERY of
-   * the same message replaces its own banner rather than posting a second one.
-   */
-  private fun notificationId(msgId: String): Int = MESSAGE_ID_BASE + (msgId.hashCode() and 0xFFFF)
+  private fun active(manager: NotificationManager): Array<StatusBarNotification>? =
+      try {
+        manager.activeNotifications
+      } catch (unavailable: RuntimeException) {
+        null
+      }
+
+  private fun isMessage(posted: StatusBarNotification): Boolean =
+      posted.notification.channelId == MessagingChannels.MESSAGES &&
+          if (posted.tag == null) posted.id in MESSAGE_SLOT_ID..LEGACY_LAST_ID
+          else posted.id == MESSAGE_SLOT_ID && posted.tag?.startsWith(TAG_PREFIX) == true
+
+  private fun isWake(posted: StatusBarNotification): Boolean =
+      posted.notification.extras.getBoolean(EXTRA_WAKE)
+
+  private fun isPrivate(context: Context, posted: StatusBarNotification): Boolean {
+    val extras = posted.notification.extras
+    if (extras.containsKey(EXTRA_PRIVATE)) return extras.getBoolean(EXTRA_PRIVATE)
+    return extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() != appLabel(context) ||
+        extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() != GENERIC_BODY ||
+        posted.notification.group != null
+  }
+
+  // Each removal returns whether it could do its whole job. A list of active
+  // notices that cannot be read, or a cancel the system refused, is false, never
+  // "nothing to remove": the caller reports it so the removal is asked for again.
+  // A notice that is simply not there is a success.
+
+  fun removeWake(context: Context, from: String, msgId: String): Boolean = synchronized(lock) {
+    if (from.isEmpty() || msgId.isEmpty()) return@synchronized true
+    val manager = context.getSystemService(NotificationManager::class.java) ?: return@synchronized false
+    val tag = messageTag(from, msgId)
+    val notices = active(manager) ?: return@synchronized false
+    val posted = notices.firstOrNull {
+      isMessage(it) && it.tag == tag && it.id == MESSAGE_SLOT_ID
+    } ?: return@synchronized true
+    if (isWake(posted)) manager.cancel(tag, posted.id)
+    true
+  }
+
+  fun removeMessage(context: Context, conversationId: String, messageId: String): Boolean = synchronized(lock) {
+    if (conversationId.isEmpty() || messageId.isEmpty()) return@synchronized true
+    removeMatching(context) {
+      val extras = it.notification.extras
+      extras.getString(EXTRA_CONVERSATION) == conversationId &&
+          extras.getString(EXTRA_MESSAGE) == messageId
+    }
+  }
+
+  fun removeConversation(context: Context, conversationId: String): Boolean = synchronized(lock) {
+    if (conversationId.isEmpty()) return@synchronized true
+    val messages = removeMatching(context) { it.notification.extras.getString(EXTRA_CONVERSATION) == conversationId }
+    val missed = MissedCallNotification.clear(context, conversationId)
+    messages && missed
+  }
+
+  fun removePrivate(context: Context): Boolean = synchronized(lock) {
+    sweepGeneration += 1
+    PreviewPolicy.withdraw(context)
+    val messages = removeMatching(context) { isPrivate(context, it) }
+    val missed = MissedCallNotification.clear(context, "", privateOnly = true)
+    messages && missed
+  }
+
+  fun removeAll(context: Context): Boolean = synchronized(lock) {
+    sweepGeneration += 1
+    wakesPaused = true
+    PreviewPolicy.withdraw(context)
+    val messages = removeMatching(context) { true }
+    val missed = MissedCallNotification.clear(context, "")
+    messages && missed
+  }
+
+  private fun removeMatching(context: Context, matches: (StatusBarNotification) -> Boolean): Boolean {
+    val manager = context.getSystemService(NotificationManager::class.java) ?: return false
+    val notices = active(manager) ?: return false
+    var removed = true
+    for (posted in notices) {
+      // Legacy messages have an exact null tag. Still use the tag-and-id overload.
+      if (isMessage(posted) && matches(posted)) {
+        if (runCatching { manager.cancel(posted.tag, posted.id) }.isFailure) removed = false
+      }
+    }
+    return removed
+  }
 
   private fun appLabel(context: Context): String =
       context.applicationInfo.loadLabel(context.packageManager).toString()
@@ -223,13 +309,15 @@ internal object MessageNotifier {
     val intent =
         context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return null
     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-    if (thread.isNotEmpty()) intent.putExtra(EXTRA_THREAD, thread)
+    if (thread.isNotEmpty()) {
+      // Identity only: the data keeps each thread's PendingIntent distinct on
+      // this explicit, immutable intent, and the scheme is never registered.
+      intent.data = Uri.Builder().scheme("tacendum-notice").appendPath(thread).build()
+      intent.putExtra(EXTRA_THREAD, thread)
+    }
     return PendingIntent.getActivity(
         context,
-        // A request code per thread: with one shared code, FLAG_UPDATE_CURRENT
-        // would rewrite every outstanding banner's extras to the newest
-        // thread, and taps would land in the wrong conversation.
-        if (thread.isEmpty()) 0 else thread.hashCode(),
+        0,
         intent,
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )

@@ -525,6 +525,80 @@ describe('deleteCredential', () => {
   });
 });
 
+describe('deleteCredential says what it did', () => {
+  beforeEach(() => {
+    process.env.TACENDUM_CREDENTIAL_STORE = 'linux-libsecret';
+  });
+
+  it('a recorded backend whose item is there: removed', () => {
+    const name = freshAccount();
+    migrateCredential(name);
+    expect(deleteCredential(name)).toEqual({ backend: 'linux-libsecret', item: 'removed', legacy: 'absent' });
+    expect(existsSync(linItem(name))).toBe(false);
+  });
+
+  it('a recorded backend whose item is already gone: absent, not removed', () => {
+    const name = freshAccount();
+    migrateCredential(name);
+    unlinkSync(linItem(name));
+    expect(deleteCredential(name)).toEqual({ backend: 'linux-libsecret', item: 'absent', legacy: 'absent' });
+  });
+
+  it('a recorded file backend: no keychain is asked, and none is claimed', () => {
+    const name = freshAccount();
+    writeFileSync(markerPath(name), JSON.stringify({ backend: 'file', scope: 'home' }), { mode: 0o600 });
+    expect(deleteCredential(name)).toEqual({ backend: null, item: 'absent', legacy: 'absent' });
+    expect(argvLog()).toBe('');
+  });
+
+  it('no marker, and the item is in the keychain: found and removed', () => {
+    const name = freshAccount();
+    migrateCredential(name, { removeFile: true });
+    unlinkSync(markerPath(name));
+    expect(deleteCredential(name)).toEqual({ backend: 'linux-libsecret', item: 'removed', legacy: 'absent' });
+    expect(existsSync(linItem(name))).toBe(false);
+  });
+
+  it('no marker, and a keychain that cannot be reached: failed, said, nothing claimed, nothing thrown', () => {
+    const name = freshAccount();
+    migrateCredential(name, { removeFile: true });
+    unlinkSync(markerPath(name));
+    process.env.FAKE_KEYCHAIN_MODE = 'clear-fail';
+    const removal = deleteCredential(name);
+    expect(removal).toMatchObject({ backend: 'linux-libsecret', item: 'failed' });
+    expect(removal.detail).toContain('no session bus');
+    expect(removal.detail).not.toContain(BLOB_HEX.slice(0, 16));
+    process.env.FAKE_KEYCHAIN_MODE = '';
+    expect(existsSync(linItem(name))).toBe(true);
+  });
+
+  it('an item under the shared name that is not provably this home’s is left, and said', () => {
+    const name = freshAccount();
+    migrateCredential(name);
+    writeFileSync(legacyLinItem(name), OTHER_HEX);
+    expect(deleteCredential(name)).toEqual({ backend: 'linux-libsecret', item: 'removed', legacy: 'left' });
+    expect(readFileSync(legacyLinItem(name), 'utf8')).toBe(OTHER_HEX);
+  });
+
+  it('a keychain that will not answer lookups: the item is removed, the shared name could not be checked', () => {
+    const name = freshAccount();
+    migrateCredential(name);
+    process.env.FAKE_KEYCHAIN_MODE = 'lookup-fail';
+    expect(deleteCredential(name)).toEqual({ backend: 'linux-libsecret', item: 'removed', legacy: 'unchecked' });
+  });
+
+  it('after a failure, a second run with the keychain reachable removes the item', () => {
+    const name = freshAccount();
+    migrateCredential(name);
+    process.env.FAKE_KEYCHAIN_MODE = 'clear-fail';
+    expectCliError(() => deleteCredential(name), EXIT.ERROR);
+    process.env.FAKE_KEYCHAIN_MODE = '';
+    expect(deleteCredential(name)).toEqual({ backend: 'linux-libsecret', item: 'removed', legacy: 'absent' });
+    expect(existsSync(linItem(name))).toBe(false);
+    expect(existsSync(markerPath(name))).toBe(false);
+  });
+});
+
 describe('observability (doctor line + status)', () => {
   beforeEach(() => {
     process.env.TACENDUM_CREDENTIAL_STORE = 'linux-libsecret';

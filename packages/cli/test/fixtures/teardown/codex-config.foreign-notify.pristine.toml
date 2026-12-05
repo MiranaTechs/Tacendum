@@ -1,0 +1,5 @@
+model = "fixture-model"
+notify = ["/usr/local/bin/notifier", "--from", "codex"]
+
+[profiles.fixture]
+model = "fixture-model-small"

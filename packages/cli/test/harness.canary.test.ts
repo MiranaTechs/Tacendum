@@ -8,40 +8,32 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 /**
  * INVARIANT HARNESS — a secret handed to this CLI never comes back out.
  *
- * Why a harness and not another test. the log-hygiene rule says message plaintext is
- * never logged or put in an error, and that rule has now been broken and
- * "fixed" three separate times in three different files: the argument parser
- * echoed a rejected flag, the recipient resolver echoed an unrecognised
- * address, and each fix was a SHAPE ALLOWLIST that a differently-shaped secret
- * walked straight through (`--token=…` passed the flag-name test;
- * `AKIAIOSFODNN7EXAMPLE` passed the client-name test). Every one of those was
- * found by a reviewer reading code, and every one shipped because the rule
- * lived in a comment.
+ * Why a harness and not another test. The log-hygiene rule says message
+ * plaintext is never logged or put in an error, and a rule checked by SHAPE
+ * does not hold it: an argument parser that echoes a rejected flag, or a
+ * recipient resolver that echoes an unrecognised address, can pass an
+ * allowlist written for one shape while a differently-shaped secret walks
+ * straight through (`--token=…` passes a flag-name test;
+ * `AKIAIOSFODNN7EXAMPLE` passes a client-name test).
  *
  * So this does not test a rule; it tests the PROPERTY, the way an attacker
  * would: run the real binary with a canary in the argument, then search
  * everything the process could have touched — stdout, stderr, the `--json`
  * object, and every byte of every file under $TACENDUM_HOME.
  *
- * HOW THE FIRST VERSION OF THIS FILE LIED. It generated
- * `command filler0 filler1 <canary>` blindly, always against an empty home.
- * Three consequences, each of which let it stay green over a live leak:
+ * WHAT THE HARNESS MUST REACH. A harness that cannot reach the code it
+ * vouches for converts "unproven" into "proven safe", so the matrix is built
+ * to get past each command's preconditions:
  *
- *  - `pair filler0 <canary>` died at `loadProfile('filler0')` — "no such
- *    account" — so the canary in the OWNER slot was never even parsed, and
- *    `pair`'s verbatim `not a user id: <owner>` echo sat unexercised. Any
- *    command whose first act is a profile lookup was only ever tested up to
- *    that lookup.
- *  - it never generated a FLAG-VALUE position, so `--seconds <canary>` (whose
- *    rejection echoes the raw value) was unreachable by construction.
- *  - `call` and `mcp` were missing from the command list entirely.
- *
- * A harness that cannot reach the code it vouches for converts "unproven"
- * into "proven safe". So this version seeds ONE REAL registered account (a
- * genuine `tacendum register` run against a local mock API in beforeAll,
- * copied into each test's home), and drives a per-command argument matrix
- * that puts the canary in EVERY positional slot and EVERY value-flag slot,
- * with valid values everywhere else so parsing gets past its preconditions.
+ *  - it seeds ONE REAL registered account (a genuine `tacendum register` run
+ *    against a local mock API in beforeAll, copied into each test's home), so
+ *    a command whose first act is a profile lookup is driven past that
+ *    lookup — a canary in the RECIPIENT slot of `send <account> <canary>` is
+ *    parsed, not stopped at "no such account";
+ *  - for each command in FORMS it puts the canary in EVERY positional slot
+ *    and EVERY value-flag slot, so a flag value such as `--seconds <canary>`
+ *    is exercised too, with valid values everywhere else so parsing gets past
+ *    its preconditions.
  *
  * The assertion is the OUTCOME only — the canary byte-sequence appears
  * nowhere the process can write. Nothing here asserts how a command fails,
@@ -88,7 +80,7 @@ const NAME_SHAPED_SECRETS = [
  *
  * The residual: a secret that happens to be exactly 26 characters of Crockford
  * base32, passed in an ADDRESS position, will be echoed — `trust` names the
- * peer it refused, `pair` names a validated owner. That is deliberate product
+ * peer it refused. That is deliberate product
  * behaviour: a userId is a PUBLIC identifier (the app shows it on the my-code
  * screen, it travels in QR codes, people paste it to each other), naming the
  * refused peer is the useful half of those diagnostics, and no rule inside
@@ -118,14 +110,12 @@ const OWNER_ID = '01HARNESS0WNER000000000000';
 /**
  * The argument matrix: every command the CLI dispatches, with the canary in
  * each position a value can land — every positional slot AND every value-flag
- * slot (--title, --seconds, --ice, --peer, --limit, --account, --host). Valid
+ * slot (--title, --seconds, --ice, --peer, --limit). Valid
  * values fill the other slots so the run gets PAST preconditions (profile
  * lookups, recipient resolution) instead of dying before the canary is read.
  */
 const FORMS: readonly { label: string; args: (c: string) => string[] }[] = [
   { label: 'register <name>', args: (c) => ['register', c] },
-  { label: 'pair <name> owner', args: (c) => ['pair', c, OWNER_ID] },
-  { label: 'pair bot <owner>', args: (c) => ['pair', SEEDED, c] },
   { label: 'send <from> owner text', args: (c) => ['send', c, OWNER_ID, 'hello'] },
   { label: 'send bot <to> text', args: (c) => ['send', SEEDED, c, 'hello'] },
   { label: 'send bot owner <body>', args: (c) => ['send', SEEDED, OWNER_ID, c] },
@@ -149,14 +139,10 @@ const FORMS: readonly { label: string; args: (c: string) => string[] }[] = [
   { label: 'safety bot <peer>', args: (c) => ['safety', SEEDED, c] },
   { label: 'trust <name> owner', args: (c) => ['trust', c, OWNER_ID] },
   { label: 'trust bot <peer>', args: (c) => ['trust', SEEDED, c] },
-  { label: 'mcp --account <name>', args: (c) => ['mcp', '--account', c] },
-  { label: 'mcp install --host <host>', args: (c) => ['mcp', 'install', '--host', c] },
-  // --write so the account is REQUIRED to resolve (loadProfile) — the failure
-  // path — and refused before anything is written to the host config. Plain
-  // print mode deliberately emits whatever legal-shaped name it was given
-  // (that block IS the product), so it cannot carry this assertion; see the
-  // earlier report for the judgement call on that surface.
-  { label: 'mcp install --account <name> --write', args: (c) => ['mcp', 'install', '--host', 'codex', '--account', c, '--write'] },
+  // teardown takes no account: an argument that is not a directory written
+  // as a path is refused before anything is read.
+  { label: 'teardown <arg>', args: (c) => ['teardown', c] },
+  { label: 'teardown --dry-run <arg>', args: (c) => ['teardown', '--dry-run', c] },
 ];
 
 interface Run {
@@ -215,8 +201,8 @@ function allFileBytes(dir: string): string {
  */
 function startMockApi(): Promise<{ base: string; close: () => Promise<void> }> {
   const server = createServer((req, res) => {
-    let body = '';
-    req.on('data', (d: Buffer) => (body += d.toString()));
+    // The request bodies are not read: every answer is fixed.
+    req.on('data', () => {});
     req.on('end', () => {
       const respond = (obj: unknown): void => {
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -230,11 +216,7 @@ function startMockApi(): Promise<{ base: string; close: () => Promise<void> }> {
         return;
       }
       if (req.method === 'POST' && req.url === '/v1/auth') {
-        respond({
-          userId: SEEDED_ID,
-          authToken: 'harness-mock-token',
-          ...(body.includes('"integration"') ? { accountClass: 'integration' } : {}),
-        });
+        respond({ userId: SEEDED_ID, authToken: 'harness-mock-token' });
         return;
       }
       if (req.method === 'PUT' && req.url === '/v1/keys') {
@@ -270,7 +252,7 @@ beforeAll(async () => {
   const mock = await startMockApi();
   try {
     // Key generation takes real time; only the seed run gets a long leash.
-    const r = await runCli(['register', SEEDED, '--integration'], {
+    const r = await runCli(['register', SEEDED], {
       home: seedTemplate,
       api: mock.base,
       killAfterMs: 45_000,

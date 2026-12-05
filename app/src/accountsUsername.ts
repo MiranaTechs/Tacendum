@@ -134,8 +134,8 @@ export async function getUsernameEligibility(
  *    `phoneLinked` are the group's class refs as FACTS (false is a fact, not
  *    an unknown); `cooldownUntil` is the §4.8 window's end.
  *  - 'legacy': the eligibility read, when the state route answers 404 —
- *    TODAY'S production server (fef7a0dc) has no such route, and this build
- *    must keep working against it until the new server deploys. The three
+ *    a server that has no such route answers so, and this build must keep
+ *    working against a server like that. The three
  *    sibling facts are then null (= UNKNOWN), and a surface on this path
  *    says so instead of guessing. A server AHEAD of this build on the new
  *    route (its strict parse threw) degrades the same way: the eligibility
@@ -150,7 +150,7 @@ export async function getUsernameEligibility(
  * ms); the wire carries them in UNIX EPOCH SECONDS (the rows' own unit) and
  * each is converted exactly once, here.
  *
- * THE THREE FACTS OF THE GATE PASS (2026-10-08): `usernameSince` and
+ * THE THREE CALLER-OWN FACTS: `usernameSince` and
  * `emailSince` are the moments the account's LIVE rows of those classes
  * were written — what tells this device its own row is a PHANTOM when a
  * sibling renamed the name or replaced the address (`holdsUsername` and
@@ -420,7 +420,7 @@ export function cooldownWindowEnd(
 }
 
 /**
- * THE WINDOW THIS DEVICE SHOWS AND ENFORCES (the gate pass, 2026-10-08):
+ * THE WINDOW THIS DEVICE SHOWS AND ENFORCES:
  * where the caller-owned state route ANSWERED, its `cooldownUntil` is the
  * window — null included. The server's stamp is the only one the server
  * enforces; a memory this device wrote (its own rename or unlink, or an
@@ -461,9 +461,8 @@ export function stateHasFacts(state: IdentifierState): boolean {
 /** The window's end in the device's locale and time zone, day AND time
  * ("November 7, 2026 at 6:00 PM") — never an ISO stamp, never a count of
  * seconds. The server's window ends to the minute, and a label that named
- * only the day read as false for most of that day (the gate pass,
- * 2026-10-08: "again on November 7" beside a button still dark at 10:00
- * that morning) — the recovery and linked-devices deadlines name the time
+ * only the day read as false for most of that day ("again on November 7"
+ * beside a button still dark at 10:00 that morning) — the recovery and linked-devices deadlines name the time
  * the same way. */
 export function cooldownEndLabel(untilMs: number): string {
   const date = new Date(untilMs);
@@ -480,19 +479,14 @@ export function cooldownEndLabel(untilMs: number): string {
   }
 }
 
-/* ── the phantom row (U1, the gate pass 2026-10-08) ─────────────────── */
+/* ── stale local identifier rows ─────────────────── */
 
 /**
- * The clock-skew allowance between a row THIS device wrote and the server's
- * stamp for the same write — the FALLBACK rule, for a row that carries no
- * server stamp of its own (written by a build before the proof pass, or
- * while the re-read after its write could not land): the row is stamped
- * after the wire answered, so a device clock AHEAD of the server never
- * reads its own row as stale, and one BEHIND it by less than this never
- * does either. A sibling's change inside this allowance after this
- * device's own write goes unnoticed until the next change — the price of a
- * stamp compared across two clocks, which is why a row written since the
- * proof pass carries the server's stamp instead (`since`, below).
+ * Use this clock-skew allowance when a local row has no server timestamp.
+ * The local timestamp is set after the write succeeds, so the allowance
+ * avoids treating the device's own row as stale when its clock is slightly
+ * behind. A sibling's change within that window can also go undetected.
+ * When the row carries the server's timestamp, compare timestamps exactly.
  */
 export const STALE_ROW_SKEW_MS = 5 * 60_000;
 
@@ -503,7 +497,7 @@ export const STALE_ROW_SKEW_MS = 5 * 60_000;
  * sibling's row with its switch and delete it under the old name with its
  * Remove.
  *
- * Two rules, by what the row carries (the proof pass, 2026-10-08):
+ * The comparison depends on which timestamp the local row carries:
  *  - `rowSinceMs` present: the server's own birth stamp of the row this
  *    device wrote, read back from the state route right after the write
  *    (`usernameSince` / `emailSince`). The row is stale when the LIVE stamp
@@ -511,7 +505,7 @@ export const STALE_ROW_SKEW_MS = 5 * 60_000;
  *    "claim on the phone, then Change on the iPad within five minutes" is
  *    seen on the phone's next read, and a device clock running slow never
  *    reads its own fresh row as a phantom.
- *  - no `rowSinceMs` (an older row): the skew rule — stale only when the
+ *  - no `rowSinceMs`: allow for clock skew. The row is stale only when the
  *    live stamp is later than this row's own `rowStampMs` (its `claimedAt`,
  *    its `verifiedAt`) by more than STALE_ROW_SKEW_MS.
  * A null `serverSinceMs` (no live row, or unknown) is never stale: an
@@ -528,14 +522,11 @@ export function localRowStale(
 }
 
 /**
- * Whether a local row with NO stamp of its own may ADOPT the account's live
- * stamp as its `since` (the proof pass, 2026-10-08): the row was written by
- * this device (a claim or attach that just landed, or a row from a build
- * before the stamp existed) and the live row is not a sibling's as far as
- * the skew rule can tell — so the live stamp IS this row's. From then on
- * the exact rule governs: a sibling's later write moves the live stamp
- * away from the adopted one, however soon. Only on a settled answer that
- * carries facts; never over a row that already holds a stamp.
+ * A local row with no server timestamp may adopt the live timestamp as
+ * its `since` when the skew check does not find it stale. That is a fallback,
+ * not proof that the local and live rows match. Later checks compare the
+ * adopted timestamp exactly. Adoption requires a settled state response
+ * and never overwrites a server timestamp the row already holds.
  */
 export function adoptableRowStamp(
   row: { stamp: number; since?: number | null },
@@ -550,7 +541,7 @@ export function adoptableRowStamp(
   return live;
 }
 
-/* ── this device's own pacing of the identifier routes (U3) ─────────── */
+/* ── this device's pacing of the identifier routes ─────────── */
 
 /**
  * The server's `idroute:<userId>` bucket admits ten identifier-route calls
@@ -561,8 +552,8 @@ export function adoptableRowStamp(
  * "Try again in N s" BEFORE the tap. A local estimate, never the gate: it
  * never blocks a first call (the ledger starts empty) and the server stays
  * the authority. Every leg that draws the bucket records here — this
- * module's verbs, the legacy eligibility read, and (since the gate pass,
- * 2026-10-08) the email and phone legs in accounts.ts / accountsPhone.ts,
+ * module's verbs, the legacy eligibility read, and the email and phone
+ * legs in accounts.ts / accountsPhone.ts,
  * which the server charges to the same window. Keyed like the state cache,
  * so a new identity or a duress session never inherits another's count.
  */
@@ -711,8 +702,8 @@ async function writeUsername(
 }
 
 /** A local row the group no longer holds as this device knows it (U1): a
- * linked sibling removed the name — or RENAMED it (the gate pass: the live
- * row's `usernameSince` is later than this row's `claimedAt`) — and this
+ * linked sibling removed the name — or RENAMED it (the live row's
+ * `usernameSince` is later than this row's `claimedAt`) — and this
  * device kept showing it. Called by the screen ONLY on a definite answer
  * from the state route — never on the legacy path, never on an unknown.
  * The unlink memory is untouched: it records what THIS device did. */

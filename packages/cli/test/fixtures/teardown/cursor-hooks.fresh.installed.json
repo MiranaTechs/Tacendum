@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "hooks": {
+    "afterAgentResponse": [
+      {
+        "command": "@@NODE@@ @@ENTRY@@ notify --hook cursor --account fixture-one"
+      }
+    ],
+    "stop": [
+      {
+        "command": "@@NODE@@ @@ENTRY@@ notify --hook cursor --account fixture-one"
+      }
+    ]
+  }
+}

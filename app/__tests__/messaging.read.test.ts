@@ -1,6 +1,8 @@
+import { AppState } from 'react-native';
 import * as db from '../src/db';
 import { encodeEnvelope, MAX_READ_IDS } from '../src/envelope';
 import { messaging } from '../src/messaging';
+import { clearFocusedConversation, setFocusedConversation } from '../src/messageSound';
 import { setReadReceipts } from '../src/readReceipts';
 import { session } from '../src/session';
 
@@ -19,6 +21,7 @@ import { session } from '../src/session';
 
 const PEER = '01PEERZ3NDEKTSV4RRFFQ69G5F';
 const THEIRS = '01THEIRSZ3NDEKTSV4RRFFQ69G';
+const initialAppState = AppState.currentState;
 
 const sqlite = (
   jest.requireMock('@op-engineering/op-sqlite') as {
@@ -40,11 +43,15 @@ beforeEach(async () => {
   session.setMode('real');
   await setReadReceipts(true);
   jest.restoreAllMocks();
+  AppState.currentState = 'active';
+  setFocusedConversation(PEER);
 });
 
 afterEach(async () => {
   await db.close();
   session.setMode('real');
+  clearFocusedConversation(PEER);
+  AppState.currentState = initialAppState;
 });
 
 describe('sending a read receipt', () => {
@@ -155,6 +162,7 @@ describe('rooms send no read receipts', () => {
   // must never reach the addressing layer at all. Gated at the
   // SEAM, on the anchor's answer, exactly as both screens decide room-ness.
   const ROOM = '01R00MZ3NDEKTSV4RRFFQ69G5F';
+  afterEach(() => clearFocusedConversation(ROOM));
 
   /** Answer the anchor query at the SQL layer, so the seam runs real db code
    * and the no-writes assertion below can speak about every statement. */
@@ -176,6 +184,7 @@ describe('rooms send no read receipts', () => {
   }
 
   it('a room read sends nothing and marks nothing — proved by the same fixture sending when the anchor says 1:1', async () => {
+    setFocusedConversation(ROOM);
     stubPending([THEIRS]);
     const sent = jest
       .spyOn(messaging as unknown as { encryptAndEnqueue: jest.Mock }, 'encryptAndEnqueue')
@@ -201,6 +210,7 @@ describe('rooms send no read receipts', () => {
   });
 
   it('only the envelope is suppressed: a room read issues not one local write', async () => {
+    setFocusedConversation(ROOM);
     // The half that is easy to break silently: unread counts, the
     // blue-dot and lastOpenedAt are markChatOpened's and unreadCounts', and
     // the receipt path must not touch them — for a room, it must touch

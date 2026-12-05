@@ -3,7 +3,7 @@ import {
   readSharedState,
   writeSharedState,
 } from 'tacendum-crypto';
-import { PREVIEWS_ARMED_FILE } from './previews';
+import { isLivePreviewLease, PREVIEWS_ARMED_FILE } from './previews';
 import { session } from './session';
 
 /**
@@ -47,29 +47,27 @@ export async function publishSelfId(userId: string): Promise<void> {
   await writeSharedState(SELF_ID_FILE, userId);
 }
 
-/**
- * Withdraw it, so the extension cannot decrypt at all.
- *
- * Called on relock and on duress alongside `disarmPreviews`. Belt and braces:
- * the armed marker alone already stops the extension, and this stops it a
- * second, independent way — without a local address there is nothing to
- * decrypt with, whatever the marker says.
- */
+let nameMirrorEpoch = 0;
+
+async function withdrawNames(file: string): Promise<void> {
+  try {
+    await deleteSharedState(file);
+  } catch {
+    await writeSharedState(file, '');
+  }
+}
+
+/** Withdraw the address and both name mirrors independently. */
 export async function retractSelfId(): Promise<void> {
-  // NAMES FIRST, and each deletion independent of the others. The review
-  // counterexample for the old order: the self-id delete throws, and the
-  // names — the contact list, the more sensitive of the two — are never
-  // even attempted. Now a failure in any still attempts the others, and
-  // the self-id failure propagates so the caller knows the retraction is
-  // incomplete. Room names are names too — "Divorce support group" on the
-  // lock screen is the same disclosure class as a contact — so they leave
-  // with the peer names, independently.
-  const names = deleteSharedState(PEER_NAMES_FILE).catch(() => undefined);
-  const rooms = deleteSharedState(GROUP_NAMES_FILE).catch(() => undefined);
-  const self = deleteSharedState(SELF_ID_FILE);
-  await names;
-  await rooms;
-  await self;
+  nameMirrorEpoch++;
+  const results = await Promise.allSettled([
+    withdrawNames(PEER_NAMES_FILE),
+    withdrawNames(GROUP_NAMES_FILE),
+    deleteSharedState(SELF_ID_FILE),
+  ]);
+  for (const result of results) {
+    if (result.status === 'rejected') throw result.reason;
+  }
 }
 
 /**
@@ -107,26 +105,7 @@ export async function publishPeerNames(
   for (const e of entries) {
     if (e.name) map[e.peerId] = e.name;
   }
-  // Checked at the WRITE, not only at the call site: every publisher is
-  // fire-and-forget, so a write that began in a real session can land after
-  // a duress entry retracted the mirror — recreating the contact list the
-  // retraction just deleted. The check narrows that race to the microseconds
-  // between it and the write. (A DECOY session republishing decoy names is
-  // fine — desirable, even; mode is 'duress' then and this still refuses,
-  // keeping the mirror empty, which shows the placeholder. A ring that says
-  // "Incoming call" during duress reveals nothing.)
-  if (session.mode !== 'real') return;
-  // And the lease, for the RELOCK the mode gate cannot see (relock keeps
-  // mode 'real'): a rename racing a relock used to land its listChats write
-  // after retractSelfId deleted this file, resurrecting the whole contact
-  // list on a locked phone — every subsequent VoIP ring then named its
-  // caller in exactly the state the retraction exists to keep nameless.
-  // Relock disarms the lease BEFORE the retraction starts, so an in-flight
-  // write across a relock finds it gone and refuses. Unlock re-arms the
-  // lease before messaging starts, so the boot-time publish is never
-  // refused.
-  if (!(await previewsArmed())) return;
-  await writeSharedState(PEER_NAMES_FILE, JSON.stringify(map));
+  await publishNames(PEER_NAMES_FILE, map);
 }
 
 /**
@@ -146,47 +125,29 @@ export async function publishPeerNames(
  */
 export const GROUP_NAMES_FILE = 'group-names';
 
-/**
- * True while the previews-armed lease is live.
- *
- * BOTH name publishers gate on this at the write. They are fire-and-forget
- * from db.ts, which has no access to messaging's stop() generation, and a
- * RELOCK keeps session mode 'real', so the mode gate alone cannot catch a
- * write that was in flight across one. The lease is the signal that CAN be
- * read from here: relock disarms it before retracting the mirrors, so the
- * straggling write finds the lease gone and refuses. The check narrows that
- * race to the microseconds between it and the write, exactly like the mode
- * check above. Anything unreadable or unparseable reads as disarmed — the
- * extension applies the same rule.
- */
+/** Unreadable, missing and expired leases all withhold names. */
 async function previewsArmed(): Promise<boolean> {
   try {
-    const raw = await readSharedState(PREVIEWS_ARMED_FILE);
-    if (!raw) return false;
-    const lease = JSON.parse(raw) as { v?: unknown; deadline?: unknown };
-    return (
-      lease.v === 1 &&
-      typeof lease.deadline === 'number' &&
-      Date.now() < lease.deadline
-    );
+    return isLivePreviewLease(await readSharedState(PREVIEWS_ARMED_FILE), Date.now());
   } catch {
     return false;
   }
 }
 
-/**
- * Mirror the rooms' names out of the database. Rewritten whole, like the
- * blocked list, so a deleted room's name actually leaves the file. Rooms
- * whose name resolves empty are dropped — the extension shows the generic
- * body for them rather than an empty title.
- *
- * Two gates, both at the WRITE because every publisher is fire-and-forget:
- * the session-mode check (a duress entry must not rebuild what retractSelfId
- * just deleted), and the armed lease (a plain relock keeps mode 'real', so
- * only the lease can refuse a write that was in flight across it). The lease
- * gate also means this mirror never exists in a state where the extension
- * could not render a preview anyway.
- */
+async function publishNames(file: string, names: Record<string, string>): Promise<void> {
+  const epoch = nameMirrorEpoch;
+  if (session.mode !== 'real' || !(await previewsArmed())) return;
+  if (session.mode !== 'real' || epoch !== nameMirrorEpoch) return;
+
+  try {
+    await writeSharedState(file, JSON.stringify(names));
+  } finally {
+    // A native write can complete after withdrawal has already removed the file.
+    if (epoch !== nameMirrorEpoch) await withdrawNames(file);
+  }
+}
+
+/** Replace the Room name mirror, leaving unnamed Rooms out. */
 export async function publishGroupNames(
   entries: readonly { groupId: string; name: string }[],
 ): Promise<void> {
@@ -194,7 +155,5 @@ export async function publishGroupNames(
   for (const e of entries) {
     if (e.name) map[e.groupId] = e.name;
   }
-  if (session.mode !== 'real') return;
-  if (!(await previewsArmed())) return;
-  await writeSharedState(GROUP_NAMES_FILE, JSON.stringify(map));
+  await publishNames(GROUP_NAMES_FILE, map);
 }

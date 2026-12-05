@@ -1,0 +1,2 @@
+model = "fixture-model"
+notify = ["/usr/bin/python3", "@@HOME@@/.codex/hooks/tacendum-notify.py"]

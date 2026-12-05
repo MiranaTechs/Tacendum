@@ -106,9 +106,9 @@ internal object CallNotifications {
   fun showRing(context: Context, connection: TacendumConnection) {
     ensureChannels(context)
     val name = connection.callerDisplayName ?: "Incoming call"
-    val notification = buildRing(context, connection.cid, name)
+    val notification = buildRing(context, connection, name)
     try {
-      NotificationManagerCompat.from(context).notify(RING_NOTIFICATION_ID, notification)
+      NotificationManagerCompat.from(context).notify(ringTag(connection), RING_NOTIFICATION_ID, notification)
     } catch (denied: SecurityException) {
       // POST_NOTIFICATIONS was refused. The Telecom call still exists and the
       // in-app UI can still answer it; what is lost is the lock-screen ring.
@@ -116,31 +116,18 @@ internal object CallNotifications {
     }
   }
 
-  fun updateRingName(context: Context?, connection: TacendumConnection, name: String) {
+  fun clearRing(context: Context?, connection: TacendumConnection) {
     val ctx = context ?: return
-    if (connection.state != android.telecom.Connection.STATE_RINGING) return
-    showRing(ctx, connection)
+    runCatching { NotificationManagerCompat.from(ctx).cancel(ringTag(connection), RING_NOTIFICATION_ID) }
   }
 
-  fun clearRing(context: Context?) {
-    // Reset here rather than in `showRing`: the update path re-posts the same
-    // ring to correct its name, and resetting there would make a silenced
-    // ring start making noise again the moment the offer decrypted.
-    silenced = false
-    val ctx = context ?: return
-    NotificationManagerCompat.from(ctx).cancel(RING_NOTIFICATION_ID)
-  }
+  private fun ringTag(connection: TacendumConnection): String = "call-ring:" + connection.actionToken
 
-  fun silenceRing() {
-    // `Connection.onSilence` means "stop making noise, keep ringing". Cancel
-    // is wrong here and re-posting silently is the shape that works: the
-    // notification stays, the sound does not resume.
-    silenced = true
-  }
-
-  @Volatile private var silenced = false
-
-  private fun buildRing(context: Context, cid: String, name: String): android.app.Notification {
+  private fun buildRing(
+      context: Context,
+      connection: TacendumConnection,
+      name: String,
+  ): android.app.Notification {
     val builder =
         NotificationCompat.Builder(context, RING_CHANNEL)
             .setSmallIcon(android.R.drawable.sym_call_incoming)
@@ -151,23 +138,19 @@ internal object CallNotifications {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setAutoCancel(false)
-            .setSilent(silenced)
+            .setSilent(connection.ringSilenced)
             // `true` for the highPriority argument: without it the full-screen
             // intent degrades to a heads-up banner, which is the difference
             // between a phone that rings from a locked screen and one that
             // shows a card nobody sees.
             .setFullScreenIntent(launchIntent(context), true)
-            .addAction(
-                android.R.drawable.sym_call_incoming,
-                "Answer",
-                actionIntent(context, ACTION_ANSWER, cid),
-            )
-            .addAction(
-                android.R.drawable.sym_call_missed,
-                "Decline",
-                actionIntent(context, ACTION_DECLINE, cid),
-            )
             .setContentIntent(launchIntent(context))
+    answerIntent(context, connection)?.let {
+      builder.addAction(android.R.drawable.sym_call_incoming, "Answer", it)
+    }
+    builder.addAction(
+        android.R.drawable.sym_call_missed, "Decline", declineIntent(context, connection)
+    )
     if (!fullScreenIntentPermitted(context)) {
       // The app-op is revoked, so the system will drop the full-screen
       // intent above and this ring is a heads-up card. Answer and Decline
@@ -260,16 +243,40 @@ internal object CallNotifications {
     )
   }
 
-  private fun actionIntent(context: Context, action: String, cid: String): PendingIntent {
+  private fun answerIntent(context: Context, connection: TacendumConnection): PendingIntent? {
+    // An activity PendingIntent can bring the app forward without the
+    // notification-to-receiver-to-activity trampoline Android disallows.
+    val intent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return null
+    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    intent.action = ACTION_ANSWER
+    // Identity only: the data binds this explicit, immutable intent (and the
+    // Decline one below) to one connection, and the scheme is never registered.
+    intent.data = Uri.Builder().scheme("tacendum-call-answer").appendPath(connection.actionToken).build()
+    return PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+  }
+
+  fun takeAnswer(intent: Intent?): String? {
+    if (intent == null || intent.action != ACTION_ANSWER ||
+        intent.data?.scheme != "tacendum-call-answer") return null
+    val token = intent.data?.lastPathSegment
+    intent.data = null
+    return token
+  }
+
+  fun openAnswerActivity(context: Context?) {
+    val ctx = context ?: return
+    // Telecom invokes this path for a headset/system answer, not for an
+    // unsolicited FCM wake. The ordinary launcher retains App Lock.
+    val launch = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName) ?: return
+    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    runCatching { ctx.startActivity(launch) }
+  }
+
+  private fun declineIntent(context: Context, connection: TacendumConnection): PendingIntent {
     val intent = Intent(context, CallActionReceiver::class.java)
-    intent.action = action
-    intent.putExtra(TelecomExtras.CID, cid)
-    return PendingIntent.getBroadcast(
-        context,
-        action.hashCode(),
-        intent,
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
+    intent.action = ACTION_DECLINE
+    intent.data = Uri.Builder().scheme("tacendum-call-decline").appendPath(connection.actionToken).build()
+    return PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
   }
 
   // MARK: - the ongoing-call notification (the foreground service's)
@@ -298,22 +305,12 @@ internal object CallNotifications {
   }
 }
 
-/**
- * Answer and Decline, from the notification's own buttons.
- *
- * A self-managed call has no system UI, so these two buttons are the only way
- * to resolve a ring without unlocking the phone and finding the app. Declared
- * in this module's manifest, not exported: an exported receiver here would let
- * any app on the device answer or decline this device's calls.
- */
+/** The Decline action never opens the host. The receiver is not exported. */
 class CallActionReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
-    val cid = intent.getStringExtra(TelecomExtras.CID) ?: return
-    val connection = TelecomCenter.connectionFor(cid) ?: return
-    when (intent.action) {
-      CallNotifications.ACTION_ANSWER -> TelecomCenter.onAnswered(connection)
-      CallNotifications.ACTION_DECLINE -> TelecomCenter.onRejected(connection)
-      else -> Unit
-    }
+    if (intent.action != CallNotifications.ACTION_DECLINE ||
+        intent.data?.scheme != "tacendum-call-decline") return
+    val token = intent.data?.lastPathSegment ?: return
+    TelecomCenter.connectionForAction(token)?.let { TelecomCenter.onRejected(it) }
   }
 }

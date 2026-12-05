@@ -135,8 +135,14 @@ const callEvents = (
   }
 ).__call;
 
+/**
+ * A fixed tick budget. A lock-screen answer serviced after a kill asks who the
+ * caller is before it spends anything and again before it answers, and those
+ * questions cost microtask hops: the cold group answers below settle at 72.
+ * The rest is slack.
+ */
 async function flush(): Promise<void> {
-  for (let i = 0; i < 40; i++) await Promise.resolve();
+  for (let i = 0; i < 90; i++) await Promise.resolve();
 }
 
 let teardown: (() => void) | undefined;
@@ -318,6 +324,44 @@ describe('a lock-screen answer after the app was killed', () => {
     // The 1:1 rehydrate found no stored offer and released it — its own
     // doctrine, unchanged.
     expect(native.endCall).toHaveBeenCalledWith(OFFER_CID, 'failed_media');
+  });
+
+  it('does not answer a replacement direct ring after looking for a Room', async () => {
+    withProfile();
+    jest.spyOn(db, 'getChat').mockImplementation(async peerId =>
+      ({ peerId, lastMessageAt: Date.now() }) as db.ChatRow,
+    );
+    const subscription = jest.spyOn(messaging, 'onEnvelope');
+    teardown = await startCallingUnlocked();
+    const receive = subscription.mock.calls.at(-1)![0];
+    const direct = calling.callController();
+    const ring = async (peer: string) => {
+      receive(peer, {
+        tcm: 'call.offer', cid: OFFER_CID, sdp: SDP, vid: false, exp: Date.now() + 60_000,
+      }, { msgId: 'offer', ts: Date.now() });
+      await direct.whenIdle();
+      expect(direct.state).toMatchObject({
+        name: 'incoming_ringing', call: { cid: OFFER_CID, peerId: peer },
+      });
+    };
+    await ring(STARTER);
+
+    let finish!: (row: null) => void;
+    const lookup = jest.spyOn(db, 'loadCallSession')
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    callEvents.emit('callKitAnswer', { cid: OFFER_CID });
+    expect(lookup).toHaveBeenCalledTimes(1);
+    await direct.decline();
+    await ring(B);
+    jest.mocked(native.endCall).mockClear();
+    finish(null);
+    await flush();
+
+    expect(native.createAnswer).not.toHaveBeenCalled();
+    expect(native.endCall).not.toHaveBeenCalled();
+    expect(direct.state).toMatchObject({
+      name: 'incoming_ringing', call: { cid: OFFER_CID, peerId: B },
+    });
   });
 
   it('opens exactly as wide as the sentence on `conn` claims, for a DECLINE that names nothing', async () => {

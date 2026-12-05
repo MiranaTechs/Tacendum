@@ -1,3 +1,4 @@
+import { NativeModules } from 'react-native';
 import * as crypto from 'tacendum-crypto';
 import {
   DEFAULT_PREVIEW_LEVEL,
@@ -12,6 +13,7 @@ import {
   resetPreviewLevelForDuress,
   setPreviewLevel,
 } from '../src/previews';
+import { session } from '../src/session';
 
 /**
  * How much of a message a notification may show, and whether it may show
@@ -35,7 +37,30 @@ beforeEach(() => {
   jest.clearAllMocks();
 });
 
+const originalMessaging = NativeModules.TacendumMessaging;
+
+afterEach(() => {
+  NativeModules.TacendumMessaging = originalMessaging;
+  session.setMode('real');
+  jest.restoreAllMocks();
+});
+
 describe('the preview level', () => {
+
+  it('sweeps private notices when the previous setting cannot be read', async () => {
+    shared.set(PREVIEW_LEVEL_FILE, 'full');
+    jest.mocked(crypto.readSharedState).mockRejectedValueOnce(new Error('unavailable'));
+    await loadPreviewLevel();
+    const removePrivateNotices = jest.fn().mockResolvedValue(undefined);
+    NativeModules.TacendumMessaging = { removePrivateNotices };
+    jest.mocked(crypto.readSharedState).mockRejectedValueOnce(new Error('unavailable'));
+
+    await setPreviewLevel('sender');
+
+    expect(shared.get(PREVIEW_LEVEL_FILE)).toBe('sender');
+    expect(removePrivateNotices).toHaveBeenCalledTimes(1);
+  });
+
   it('defaults to name-only, not to full', async () => {
     // The middle option is useful without being a disclosure. Someone who
     // wants the message text can ask; someone who would be harmed by it must
@@ -91,6 +116,98 @@ describe('the preview level', () => {
   });
 });
 
+describe('removing private notices after a preview downgrade', () => {
+  it('writes Sender, waits for cleanup, then writes a fresh lease', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(1_000);
+    await setPreviewLevel('full');
+    await armPreviews();
+    const oldLease = shared.get(PREVIEWS_ARMED_FILE);
+    expect(oldLease).toBeDefined();
+    let finish!: () => void;
+    const sweeping = new Promise<void>(resolve => { finish = resolve; });
+    const removePrivateNotices = jest.fn(() => sweeping);
+    NativeModules.TacendumMessaging = { removePrivateNotices };
+
+    let done = false;
+    const change = setPreviewLevel('sender').then(() => { done = true; });
+    try {
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      expect(removePrivateNotices).toHaveBeenCalledTimes(1);
+      expect(shared.get(PREVIEW_LEVEL_FILE)).toBe('sender');
+      expect(done).toBe(false);
+      expect(shared.get(PREVIEWS_ARMED_FILE)).toBe(oldLease);
+    } finally {
+      finish();
+      await change;
+    }
+    expect(shared.get(PREVIEWS_ARMED_FILE)).toBeDefined();
+    expect(shared.get(PREVIEWS_ARMED_FILE)).not.toBe(oldLease);
+  });
+
+  it.each(['sender', 'full'] as const)('sweeps %s to None without re-arming', async previous => {
+    await setPreviewLevel(previous);
+    const removePrivateNotices = jest.fn(async () => shared.get(PREVIEW_LEVEL_FILE));
+    NativeModules.TacendumMessaging = { removePrivateNotices };
+    (crypto.writeSharedState as jest.Mock).mockClear();
+
+    await setPreviewLevel('none');
+
+    expect(removePrivateNotices).toHaveBeenCalledTimes(1);
+    await expect(removePrivateNotices.mock.results[0].value).resolves.toBe('none');
+    expect(crypto.writeSharedState).not.toHaveBeenCalledWith(PREVIEWS_ARMED_FILE, expect.anything());
+  });
+
+  it('never sweeps for an unchanged or raised level and restores eligibility from None', async () => {
+    await setPreviewLevel('none');
+    const removePrivateNotices = jest.fn(async () => undefined);
+    NativeModules.TacendumMessaging = { removePrivateNotices };
+
+    await setPreviewLevel('none');
+    await setPreviewLevel('sender');
+    expect(shared.has(PREVIEWS_ARMED_FILE)).toBe(true);
+    await setPreviewLevel('full');
+
+    expect(removePrivateNotices).not.toHaveBeenCalled();
+  });
+
+  it('does not sweep for a failed write and still sweeps when the same choice succeeds', async () => {
+    await setPreviewLevel('full');
+    const removePrivateNotices = jest.fn(async () => undefined);
+    NativeModules.TacendumMessaging = { removePrivateNotices };
+    (crypto.writeSharedState as jest.Mock).mockRejectedValueOnce(new Error('write refused'));
+
+    await expect(setPreviewLevel('none')).rejects.toThrow('write refused');
+    expect(removePrivateNotices).not.toHaveBeenCalled();
+    expect(shared.get(PREVIEW_LEVEL_FILE)).toBe('full');
+
+    await setPreviewLevel('none');
+
+    expect(removePrivateNotices).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the written setting when the bridge rejects the sweep', async () => {
+    const removePrivateNotices = jest.fn(async () => { throw new Error('cleanup refused'); });
+    NativeModules.TacendumMessaging = { removePrivateNotices };
+
+    await expect(setPreviewLevel('none')).resolves.toBeUndefined();
+
+    expect(removePrivateNotices).toHaveBeenCalledTimes(1);
+    expect(shared.get(PREVIEW_LEVEL_FILE)).toBe('none');
+  });
+
+  it('does not arm Sender with App Lock on', async () => {
+    await setPreviewLevel('full');
+    keychain.set('lock.enabled', '1');
+    const removePrivateNotices = jest.fn(async () => undefined);
+    NativeModules.TacendumMessaging = { removePrivateNotices };
+
+    await setPreviewLevel('sender');
+
+    expect(removePrivateNotices).toHaveBeenCalledTimes(1);
+    expect(shared.has(PREVIEWS_ARMED_FILE)).toBe(false);
+  });
+});
+
 describe('the armed marker', () => {
   it('is created by arming and DELETED by disarming', async () => {
     // Deleted, not set to '0'. The extension checks for the file's absence,
@@ -129,7 +246,7 @@ describe('the armed marker', () => {
       v: number;
       deadline: number;
     };
-    expect(marker.v).toBe(1);
+    expect(marker.v).toBe(2);
     expect(marker.deadline).toBeGreaterThanOrEqual(before + PREVIEW_LEASE_MS);
     expect(marker.deadline).toBeLessThanOrEqual(Date.now() + PREVIEW_LEASE_MS);
   });
@@ -178,6 +295,23 @@ describe('the armed marker', () => {
 });
 
 describe('duress', () => {
+  it('moves the decoy level without touching the real preference, notices or lease', async () => {
+    await setPreviewLevel('full');
+    session.setMode('duress');
+    const removePrivateNotices = jest.fn(async () => undefined);
+    NativeModules.TacendumMessaging = { removePrivateNotices };
+    jest.clearAllMocks();
+
+    await setPreviewLevel('sender');
+    expect(previewLevel()).toBe('sender');
+    await setPreviewLevel('none');
+    expect(previewLevel()).toBe('none');
+    expect(shared.get(PREVIEW_LEVEL_FILE)).toBe('full');
+    expect(removePrivateNotices).not.toHaveBeenCalled();
+    expect(crypto.readSharedState).not.toHaveBeenCalled();
+    expect(crypto.writeSharedState).not.toHaveBeenCalled();
+  });
+
   it('shows the default in settings without touching the stored choice', async () => {
     // The owner's real preference is real state and stays sealed. Nothing is
     // rendered from a decoy session anyway, so this is only about what the

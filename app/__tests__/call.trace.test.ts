@@ -1,3 +1,5 @@
+import { writeSharedState } from 'tacendum-crypto';
+import { armedMarker } from '../src/previews';
 import type { CallEnvelope, IceServer } from '@tacendum/shared';
 import {
   CallController,
@@ -219,6 +221,11 @@ function harness(over: Partial<CallControllerDeps> = {}): Harness {
 }
 
 const created: CallController[] = [];
+beforeEach(async () => {
+  await writeSharedState('self-user-id', SELF);
+  await writeSharedState('preview-level', 'sender');
+  await writeSharedState('previews-armed', armedMarker(Date.now()));
+});
 afterEach(() => {
   for (const c of created.splice(0)) c.stop();
 });

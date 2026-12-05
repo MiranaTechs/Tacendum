@@ -82,6 +82,15 @@ function installRoomDb(messageRows: Row[]) {
   instance.execute.mockImplementation(
     async (sql: string, params?: unknown[]) => {
       const s = String(sql);
+      if (s.includes('DISTINCT authorId FROM messages')) {
+        // The room's AI-marked authors: what the real query keeps.
+        const authors = new Set(
+          messageRows
+            .filter(r => r.ai === 1 && r.authorId != null && r.sharedBy == null)
+            .map(r => String(r.authorId)),
+        );
+        return { rows: [...authors].map(authorId => ({ authorId })) };
+      }
       if (s.includes('FROM messages')) return { rows: messageRows };
       if (s.includes('SELECT groupId, ownerId, name FROM groups')) {
         return params?.[0] === ROOM
@@ -302,6 +311,52 @@ test('an outsider row is tagged, attributed, and structurally distinct from a me
   expect(
     tree.root.findAllByProps({ testID: `msg-${BEN}.M1` }).length,
   ).toBeGreaterThan(0);
+});
+
+test('an outsider’s answer that arrived late keeps its full answer: drawn once under the brief, and spoken once after it, with the outsider tag first', async () => {
+  // A former member's round answer, landing after they were removed: a
+  // brief and a full answer in one message.
+  installRoomDb([
+    ...ROOM_ROWS,
+    row({
+      msgId: `${DAN}.M2`,
+      body: JSON.stringify({
+        tcm: 'msg',
+        text: 'Two findings.',
+        d: 'The first is the cursor guard; the second is the retry budget.',
+        ai: true,
+      }),
+      ts: T0 + 480_000,
+      authorId: DAN,
+      outsider: 1,
+      ai: 1,
+    }),
+  ]);
+  const tree = await renderThread();
+  const outsider = tree.root
+    .findAllByProps({ testID: `outsider-${DAN}.M2` })
+    .find(n => typeof n.props.accessibilityLabel === 'string')!;
+  const label = String(outsider.props.accessibilityLabel);
+  const detail = 'The first is the cursor guard; the second is the retry budget.';
+
+  // Attribution first, then the brief, then the full answer — once each.
+  expect(label.startsWith('Dan isn’t in this room.')).toBe(true);
+  expect(label).toContain('They said: Two findings.');
+  expect(label.split(detail)).toHaveLength(2);
+  expect(label.indexOf('Two findings.')).toBeLessThan(label.indexOf(detail));
+
+  // Drawn under the brief, inside the outsider row, once and selectable.
+  const drawn = renderedTextOf(outsider);
+  expect(drawn).toContain('Dan isn’t in this room.');
+  expect(drawn.indexOf('Two findings.')).toBeLessThan(drawn.indexOf(detail));
+  const nodes = outsider.findAll(
+    n => typeof n.type === 'string' && n.props.testID === `detail-body-${DAN}.M2`,
+  );
+  expect(nodes).toHaveLength(1);
+  expect(nodes[0]!.props.selectable).toBe(true);
+  expect(drawn.split(detail)).toHaveLength(2);
+  // Still an outsider row, never a member's bubble.
+  expect(tree.root.findAllByProps({ testID: `msg-${DAN}.M2` })).toHaveLength(0);
 });
 
 test('a membership announcement does not swallow a neighbouring bubble’s clock', async () => {
@@ -872,32 +927,21 @@ function renderedTextOf(node: ReactTestRenderer.ReactTestInstance): string {
 }
 
 /**
- * THE PRE-CONSENT TEACHING LINE. A runtime test showed a stranger staring at three
- * unanswered @mentions with no hint the agent never heard them: the server's
- * refusal (correct) was invisible to the person it protects. In a room
- * whose roster class (∨ marker) says an agent is present and THIS member's
- * consent is undecided or refused, the thread now renders one quiet local
- * line — the room-skip banner's shape — naming the agent and pointing at the
- * room's settings. LOCAL render only: no envelope, no announcement (consent
- * announcements stay decision-time). It disappears the moment consent is
- * 'consented'.
+ * A room with an AI agent in it. Earlier versions showed a line here when
+ * this user had not shared with the agent; sharing is no longer offered, so
+ * no such line appears, whatever this device recorded. The header counts
+ * the agent apart from the people, as the room's own screen does.
  */
-describe('the pre-consent teaching line', () => {
+describe('a room with an AI agent in it', () => {
   const AGENT = ulid('AGT');
 
-  function installConsentDb(opts: {
-    consent?: 'consented' | 'refused';
-    classed?: boolean;
-    machine?: boolean;
-  } = {}) {
+  function installAgentRoomDb(opts: { consent?: 'consented' | 'refused' } = {}) {
     const instance = sqlite.instances.get('tacendum.sqlite')!;
     const base = instance.execute.getMockImplementation()!;
     instance.execute.mockImplementation(
       async (sql: string, params?: unknown[]) => {
         const s = String(sql);
-        if (s.includes('FROM machine_peers')) {
-          return { rows: opts.machine === true ? [{ peerId: AGENT }] : [] };
-        }
+        if (s.includes('FROM machine_peers')) return { rows: [] };
         if (s.includes('DISTINCT authorId FROM messages')) return { rows: [] };
         if (s.includes('FROM agent_consent')) {
           return {
@@ -919,13 +963,7 @@ describe('the pre-consent teaching line', () => {
                 rows: [
                   { memberId: ANA, writerId: ANA, seq: 1, state: 'in', class: null },
                   { memberId: ME, writerId: ANA, seq: 1, state: 'in', class: null },
-                  {
-                    memberId: AGENT,
-                    writerId: ANA,
-                    seq: 1,
-                    state: 'in',
-                    class: opts.classed === false ? null : 'integration',
-                  },
+                  { memberId: AGENT, writerId: ANA, seq: 1, state: 'in', class: 'integration' },
                 ],
               }
             : { rows: [] };
@@ -934,7 +972,7 @@ describe('the pre-consent teaching line', () => {
           return {
             rows: [
               { peerId: ANA, displayName: 'Ana', localName: null },
-              { peerId: AGENT, displayName: 'Claude', localName: null },
+              { peerId: AGENT, displayName: 'Wren', localName: null },
             ],
           };
         }
@@ -951,59 +989,21 @@ describe('the pre-consent teaching line', () => {
     );
   }
 
-  test('UNDECIDED: the line renders, names the agent, and points at the room’s settings', async () => {
-    installConsentDb({});
-    const tree = await renderThread();
-    const hint = tree.root.findByProps({ testID: 'room-consent-hint' });
-    const text = renderedTextOf(hint);
-    expect(text).toContain('Claude');
-    expect(text.toLowerCase()).toContain('hear');
-    expect(text.toLowerCase()).toContain('settings');
-  });
-
-  test('REFUSED: the line still renders — the silence is explained, the choice named as changeable', async () => {
-    installConsentDb({ consent: 'refused' });
-    const tree = await renderThread();
-    const hint = tree.root.findByProps({ testID: 'room-consent-hint' });
-    expect(renderedTextOf(hint).toLowerCase()).toContain('settings');
-  });
-
-  test('m4: the line HEDGES — a local record the code lets drift must not assert server truth', async () => {
-    // setRoomConsent writes the SERVER EDGE first and swallows a failed
-    // local-record write ("the edge stands; only this client's local record
-    // is poorer"), and another device of this account keeps its own record —
-    // so 'undecided' here can coexist with a live edge. The line may say what
-    // this iPhone knows and how sure it is; it must not flatly assert
-    // non-delivery it cannot verify (there is no route to ask).
-    installConsentDb({});
-    const undecided = renderedTextOf(
-      (await renderThread()).root.findByProps({ testID: 'room-consent-hint' }),
-    );
-    expect(undecided).toMatch(/likely|probably|may not/i);
-    expect(undecided).not.toContain('Claude can’t hear you');
-    installConsentDb({ consent: 'refused' });
-    const refused = renderedTextOf(
-      (await renderThread()).root.findByProps({ testID: 'room-consent-hint' }),
-    );
-    expect(refused).toMatch(/shouldn’t|likely|probably/i);
-    expect(refused).not.toContain('Claude can’t hear you');
-  });
-
-  test('CONSENTED: the line disappears', async () => {
-    installConsentDb({ consent: 'consented' });
+  test.each([
+    ['no decision', {}],
+    ['a refusal', { consent: 'refused' }],
+  ] as const)('no sharing hint appears, with %s recorded here', async (_label, opts) => {
+    installAgentRoomDb(opts);
     const tree = await renderThread();
     expect(tree.root.findAllByProps({ testID: 'room-consent-hint' }).length).toBe(0);
+    expect(renderedText(tree)).not.toMatch(/hear you/i);
   });
 
-  test('no classed/heard agent ⇒ no line — the hint never guesses from names', async () => {
-    installConsentDb({ classed: false });
+  test('the header counts the agent apart from the people, on screen and to VoiceOver', async () => {
+    installAgentRoomDb();
     const tree = await renderThread();
-    expect(tree.root.findAllByProps({ testID: 'room-consent-hint' }).length).toBe(0);
-  });
-
-  test('this account’s OWN machine ⇒ no line — the owner clause needs no edge', async () => {
-    installConsentDb({ machine: true });
-    const tree = await renderThread();
-    expect(tree.root.findAllByProps({ testID: 'room-consent-hint' }).length).toBe(0);
+    const header = tree.root.findByProps({ testID: 'thread-room-header' });
+    expect(renderedText(tree)).toContain('Group · 2 people · 1 AI agent');
+    expect(header.props.accessibilityLabel).toBe('Kitchen, group, 2 people, 1 AI agent');
   });
 });

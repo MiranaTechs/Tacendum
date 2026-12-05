@@ -6,18 +6,10 @@ import {
 } from '../src/dto.js';
 
 /**
- * GET /v1/identifiers/state (fix/username-discovery, 2026-10-08): the
- * authenticated caller's OWN account-group facts — what a linked sibling
- * device, a reinstalled phone or a recovered account cannot learn from its
- * local rows, because the server never echoes a name (§4.9)
- * and identifier rows do not sync between siblings.
- *
- * Shape pins in the username-dto discipline: a strict object, five fields,
- * nothing about another party. And the landmine the route exists to step
- * around, pinned right beside it: `UsernameEligibilityResponse` stays
- * BYTE-IDENTICAL. Builds 31-33 parse it `.strict()` with no OTA path, so one
- * new field THERE turns every username claim and search in the fleet into
- * 'unavailable' on the day the server deploys.
+ * GET /v1/identifiers/state supplies a strict object with nine fields about
+ * the caller's own account group. It does not echo a username or email
+ * address. The state response keeps these facts separate from
+ * `UsernameEligibilityResponse`, which strict clients parse independently.
  */
 
 const FULL = {
@@ -35,21 +27,10 @@ const FULL = {
 const FACTS = ['hasVerifiedIdentifier', 'emailLinked', 'phoneLinked', 'holdsUsername'] as const;
 
 describe('IdentifierStateResponse (GET /v1/identifiers/state: facts about the caller’s OWN group, nothing else)', () => {
-  // RE-CUT 2026-10-08 (the gate pass, before the route ever shipped): the
-  // five-key pin grew three caller-own facts — the live rows' birth stamps
-  // (`usernameSince`, `emailSince`) and the held name's consent bit
-  // (`usernameFindable`). Without the stamps a sibling's RENAME or a
-  // replaced address left the acting device showing a phantom row whose
-  // switch and Remove acted on a name it could not see; without the bit a
-  // sibling's rename form started checked over an unfindable name. Every
-  // one is about the caller's own group — a stamp or a bit, never a name.
-  // RE-CUT 2026-10-08 (the proof pass, still before the route ever
-  // shipped): a NINTH key, `emailFindable` — the linked email's consent bit
-  // as the server holds it, or null. Without it the held-elsewhere Email
-  // screen could neither show nor move findability by email, and a lost or
-  // reinstalled linking device left no device able to switch it. The
-  // caller's own group, a bit, never an address.
-  it('parses the nine facts, and the key set is pinned in order — a tenth key is a plan amendment, not a tune', () => {
+  // The creation timestamps let a device detect stale local identifier rows.
+  // The username and linked email discovery preferences let a sibling device
+  // show the current settings without learning the identifiers themselves.
+  it('parses all nine fields and declares them in this order', () => {
     expect(IdentifierStateResponse.parse(FULL)).toEqual(FULL);
     expect(Object.keys(IdentifierStateResponse.shape)).toEqual([
       'hasVerifiedIdentifier',

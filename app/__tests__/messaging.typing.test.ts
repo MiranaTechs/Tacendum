@@ -102,6 +102,7 @@ jest.mock('../src/db', () => ({
   // The room audience seam roomContentAudience reads:
   // typing now passes through it so agents are dropped.
   listMachinePeers: jest.fn(),
+  listRecognisedAgents: jest.fn(),
   listRoomAgentAuthorIds: jest.fn(),
 }));
 
@@ -159,6 +160,7 @@ beforeEach(async () => {
   db.hasSeen!.mockResolvedValue(false);
   db.getMessage!.mockResolvedValue(null);
   db.listMachinePeers!.mockResolvedValue([]);
+  db.listRecognisedAgents!.mockResolvedValue([]);
   db.listRoomAgentAuthorIds!.mockResolvedValue([]);
   db.loadProfile!.mockResolvedValue(null);
   db.peerHasMyProfile!.mockResolvedValue(true);
@@ -470,5 +472,30 @@ describe('typing send path — rooms', () => {
     const to = typingFramesSent().map(f => f.to);
     expect(to).toContain(BEN); // the human
     expect(to).not.toContain(CARA); // the agent, dropped
+  });
+
+  test.each([
+    ["a machine this account's linked device recorded", 'sibling'],
+    ['an agent the user shares with', 'grant'],
+    ["the owner's roster class", 'class'],
+    ['the AI marker on its own messages here', 'marker'],
+  ] as const)('an agent known from %s gets no typing frame either; the human does', async (_label, kind) => {
+    if (kind === 'sibling' || kind === 'grant') {
+      db.listRecognisedAgents!.mockResolvedValue([{ peerId: CARA, source: kind }]);
+      await messaging.refreshRecognisedAgents();
+    } else if (kind === 'class') {
+      db.listGroupMemberSlots!.mockResolvedValue([
+        { memberId: ME, writerId: ME, seq: 1, state: 'in' },
+        { memberId: BEN, writerId: ME, seq: 2, state: 'in' },
+        { memberId: CARA, writerId: ME, seq: 3, state: 'in', class: 'integration' },
+      ]);
+    } else {
+      db.listRoomAgentAuthorIds!.mockResolvedValue([CARA]);
+    }
+    await messaging.sendRoomTypingState(ROOM, 'start');
+
+    const to = typingFramesSent().map(f => f.to);
+    expect(to).toContain(BEN);
+    expect(to).not.toContain(CARA);
   });
 });

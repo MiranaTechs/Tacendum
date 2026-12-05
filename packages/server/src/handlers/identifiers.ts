@@ -487,7 +487,7 @@ async function sendPhoneCodeLeg(
 }
 
 /** The username cool-down a DISSOLVING unlink carried onto the caller's
- * user row (§4.8; the 2026-10-08 gate pass), handed to the
+ * user row (§4.8), handed to the
  * lazy-solo attach so the group it mints inherits the running window — a
  * person cannot shed the 30-day rule by re-verifying. Nothing when no
  * window runs, and nothing on the existing-group branch (the group row

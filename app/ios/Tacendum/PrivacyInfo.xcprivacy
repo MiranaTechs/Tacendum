@@ -47,21 +47,17 @@
 	  the two will never match line for line, and a reviewer comparing them
 	  is comparing the wrong things.
 
-	  What is deliberately absent, because the server genuinely never sees it:
-	  no phone number, no display name, no avatar (UserRecord has no such
-	  field — profile data travels as ordinary encrypted messages), no contact
-	  list, no address-book upload, no location, no advertising identifier, no
-	  analytics SDK. An email address is NOT on that list: a
-	  user may link one, optionally, and it is declared below as EmailAddress.
+	  The server does not receive display names or avatars in plaintext
+	  (profile data travels as encrypted messages), contact lists, address-book
+	  uploads, location in plaintext, or advertising identifiers. The app has
+	  no analytics SDK. The server handles optional phone numbers and email
+	  addresses for verification and recovery without storing them in plaintext.
+	  Linked email is declared below as EmailAddress.
 
-	  ONE CORRECTION: this comment used to say "no social graph"
-	  flatly. That is too strong and was always imprecise. The relay does
-	  hold two kinds of durable association between account ids — the crew
-	  edge (which human owns which integration account) and
-	  the consent edge (which human authorized which AI agent to
-	  reach them). Both are pairs of ULIDs and are declared under UserID
-	  below; neither is Apple's Contacts type, because there is no address
-	  book anywhere in this product.
+	  ASSOCIATIONS BETWEEN ACCOUNTS. The relay stores account IDs for crew
+	  ownership, grants to AI agents, and linked-device group membership.
+	  These associations are covered under UserID below. They are not an
+	  address book and do not use Apple's Contacts type.
 
 	  The Article 50 AI-origin marker is NOT in this array on purpose: it
 	  rides inside the E2EE envelope (shared/src/ai-origin.ts), so the relay

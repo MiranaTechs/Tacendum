@@ -1,3 +1,4 @@
+import { NativeModules } from 'react-native';
 import { setSecret } from 'tacendum-crypto';
 import * as calling from '../src/call';
 import {
@@ -252,6 +253,30 @@ describe('the snapshot codec', () => {
 });
 
 describe('applyFieldMode', () => {
+  it('waits for private notice cleanup after saving None on the real path', async () => {
+    let finish!: () => void;
+    const sweeping = new Promise<void>(resolve => { finish = resolve; });
+    const removePrivateNotices = jest.fn(() => sweeping);
+    const original = NativeModules.TacendumMessaging;
+    NativeModules.TacendumMessaging = { removePrivateNotices };
+    let done = false;
+    const change = setFieldMode(true, plainState()).then(state => {
+      done = true;
+      return state;
+    });
+    try {
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      expect(removePrivateNotices).toHaveBeenCalledTimes(1);
+      expect(crypto.__sharedState.get('preview-level')).toBe('none');
+      expect(done).toBe(false);
+    } finally {
+      finish();
+      await change;
+      NativeModules.TacendumMessaging = original;
+    }
+    expect(fieldModeActive(await change)).toBe(true);
+  });
+
   it('writes the snapshot BEFORE any setter, then moves every mapped control', async () => {
     const rec = recorder(plainState());
     const after = await applyFieldMode(rec.deps);

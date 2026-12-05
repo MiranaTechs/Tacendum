@@ -223,13 +223,14 @@ it('maps every thrown reason to its own sentence, and none to an Error message',
     blocked: CALL_REFUSAL.blocked,
     identity_changed: CALL_REFUSAL.identityChanged,
     busy: CALL_REFUSAL.busy,
+    ai_agent: CALL_REFUSAL.aiAgent,
   });
   // Against the CLASS, not a regex: the old guard anchored two of its three
   // alternatives with `$`, and every deck sentence ends in a full stop, so
   // two thirds of it could never match and the Error messages it named were
   // not actually being kept out. Built from the constructor, so a reworded
   // Error message cannot slip past this either.
-  for (const reason of ['blocked', 'identity_changed', 'busy'] as const) {
+  for (const reason of ['blocked', 'identity_changed', 'busy', 'ai_agent'] as const) {
     const logText = new CallRefusedError(reason).message;
     expect(logText).not.toBe('');
     expect(CALL_REFUSAL_FOR[reason]).not.toBe(logText);

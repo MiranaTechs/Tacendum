@@ -95,9 +95,9 @@ export type CredentialBackend = 'macos-keychain' | 'linux-libsecret' | 'file';
  * RULE 1 IS NOT IN PLAY. Rule 1 ("cryptography goes through libsignal")
  * governs PROTOCOL cryptography; nothing here signs, encrypts, or derives a
  * key any peer trusts. A SHA-256 digest as a coordinate disambiguator is the
- * same non-protocol use this package already ships twice: the hostconfig
- * lock-file key (hostconfig.ts, `createHash('sha256')` on the config path)
- * and the Cursor conversation cache key (hooks.ts).
+ * same kind of non-protocol use as teardown's recognition of the one
+ * hand-installed Codex notifier file (teardown-hosts.ts, `createHash('sha256')`
+ * over the file's bytes, compared with one recorded digest).
  *
  * LEGACY COORDINATES (`account = <name>`) are still READ — never written —
  * so pre-scoping users are not stranded: `readCredential` falls back to them
@@ -1156,9 +1156,28 @@ export function maybeMigrateCredential(name: string): MigrationOutcome | null {
   }
 }
 
+/** What `deleteCredential` did, so its caller reports what is true. */
+export interface CredentialRemoval {
+  /** The keychain it worked on: the recorded one, or — with no record — the
+   * one this platform uses; null when there is none to ask (the account is
+   * kept in its file). */
+  backend: Exclude<CredentialBackend, 'file'> | null;
+  /** This home's item. `failed`: with no record of where the item is, the
+   * keychain could not be reached or would not remove it — the item may
+   * still be there. (With a record, that failure is thrown instead.) */
+  item: 'removed' | 'absent' | 'failed';
+  /** An item under the shared, pre-scoping name. `left`: there is one, and
+   * it could not be proven to be this home's, so it was kept — it may be
+   * another home's only copy. `unchecked`: the keychain would not say. */
+  legacy: 'removed' | 'absent' | 'left' | 'unchecked';
+  /** For `failed`: the tool and how it ended, in fixed words; never any of
+   * the item's content. */
+  detail?: string;
+}
+
 /** Remove the keychain item and the marker for an account (revoke/unregister
- * wiring). Never touches identity.json — deleting the one unrecoverable file
- * stays an explicit act of the caller that owns it.
+ * wiring), and say what was done. Never touches identity.json — deleting the
+ * one unrecoverable file stays an explicit act of the caller that owns it.
  *
  * TWO COORDINATES, TWO POSTURES. The home-scoped item is removed outright:
  * its coordinate embeds this home, so it is this account's beyond question.
@@ -1168,8 +1187,14 @@ export function maybeMigrateCredential(name: string): MigrationOutcome | null {
  * removal): the shared coordinate means it may be a same-named account in
  * another TACENDUM_HOME, whose ONLY remaining copy this could be. An
  * unprovable legacy item is left in place — a stale entry in a keyring is
- * recoverable by hand; a deleted credential is not. */
-export function deleteCredential(name: string): void {
+ * recoverable by hand; a deleted credential is not — and reported, so the
+ * person can inspect it.
+ *
+ * A FAILURE KEEPS THE WAY BACK. With a recorded backend, a removal that fails
+ * throws and keeps the marker, so a retry knows where the item lives. With no
+ * marker, it is reported as `failed` instead of thrown: a caller that removes
+ * the account's files must keep them, or nothing would remain to retry from. */
+export function deleteCredential(name: string): CredentialRemoval {
   const marker = recordedMarker(name);
   const recorded = marker?.backend ?? null;
   const filePath = credentialFilePath(name);
@@ -1198,44 +1223,47 @@ export function deleteCredential(name: string): void {
         ? probed
         : null;
   const bestEffort = recorded === null;
+  const result: CredentialRemoval = { backend, item: 'absent', legacy: 'absent' };
 
   if (backend !== null) {
     const driver = DRIVERS[backend];
     const account = itemAccount(name);
-
-    // What is provably OURS, for judging the legacy item below — captured
-    // BEFORE the scoped item is removed.
-    let oursHex = fileHex;
-    if (oursHex === null) {
-      const atScoped = driver.lookup(account);
-      if (atScoped.kind === 'found') oursHex = atScoped.hex;
-    }
-
-    const res = driver.remove(account);
-    if (!res.ok && !bestEffort) {
+    const refuse = (detail: string): CredentialRemoval => {
+      if (bestEffort) return { ...result, item: 'failed', detail };
       throw new CliError(
         EXIT.ERROR,
-        `could not remove the ${backend} item: ${res.detail}. The credential ` +
+        `could not remove the ${backend} item: ${detail}. The credential ` +
           `may still be present; retry once the keychain is reachable`,
       );
-    }
+    };
 
-    if (oursHex !== null) {
-      const legacy = driver.lookup(name);
-      if (legacy.kind === 'found' && legacy.hex === oursHex) {
+    // Whether the item is there, and what is provably OURS for judging the
+    // legacy item below — captured BEFORE the scoped item is removed.
+    const atScoped = driver.lookup(account);
+    let oursHex = fileHex;
+    if (oursHex === null && atScoped.kind === 'found') oursHex = atScoped.hex;
+
+    const res = driver.remove(account);
+    if (!res.ok) return refuse(res.detail);
+    // A lookup that failed says nothing; the removal that succeeded does.
+    result.item = atScoped.kind === 'absent' ? 'absent' : 'removed';
+
+    const legacy = driver.lookup(name);
+    if (legacy.kind === 'failed') {
+      result.legacy = 'unchecked';
+    } else if (legacy.kind === 'found') {
+      if (oursHex !== null && legacy.hex === oursHex) {
         const lres = driver.remove(name);
-        if (!lres.ok && !bestEffort) {
-          throw new CliError(
-            EXIT.ERROR,
-            `could not remove the ${backend} item: ${lres.detail}. The credential ` +
-              `may still be present; retry once the keychain is reachable`,
-          );
-        }
+        if (!lres.ok) return refuse(lres.detail);
+        result.legacy = 'removed';
+      } else {
+        result.legacy = 'left';
       }
     }
   }
   const path = markerPath(name);
   if (existsSync(path)) unlinkSync(path);
+  return result;
 }
 
 // --- observability ------------------------------------------------------------

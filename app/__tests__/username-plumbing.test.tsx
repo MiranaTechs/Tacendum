@@ -304,7 +304,7 @@ const USERNAME_IMPORTER_ALLOWLIST: ReadonlySet<string> = new Set([
   // state read carries, so accounts.ts invalidates that read's memory after
   // each of them — the one import it makes from the module, and no surface.
   'src/accounts.ts',
-  // The gate pass (2026-10-08): every roster change linking.ts lands — a
+  // Every roster change linking.ts lands — a
   // link completed on either side, a member* notice, a revocation — changes
   // what that read would answer, so linking.ts invalidates it too. The one
   // import, call-time only; no surface.

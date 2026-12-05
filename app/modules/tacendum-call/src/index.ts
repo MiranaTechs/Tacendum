@@ -208,8 +208,8 @@ export function answerReportedCall(cid: string): Promise<void> {
 
 // --- missed-call notifications -----------------------------------------------
 
-export function postMissedCall(peerId: string, displayName: string): Promise<void> {
-  return NativeTacendumCall.postMissedCall(peerId, displayName);
+export async function postMissedCallNotification(peerId: string, displayName: string): Promise<void> {
+  await NativeTacendumCall.postMissedCallNotification?.(peerId, displayName);
 }
 
 /** `peerId` empty clears every missed-call notice. */

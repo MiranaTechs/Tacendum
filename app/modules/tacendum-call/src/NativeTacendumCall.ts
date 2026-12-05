@@ -152,11 +152,20 @@ export interface Spec extends TurboModule {
   /**
    * Post a local "Missed call" notification for `peerId`, threaded by peer
    * so it can be cleared with the others for that person. `displayName` is
-   * what the body says; the payload carries nothing else. Never rejects.
+   * the only allowed name. Empty means generic, with no native name lookup.
+   * On iOS each job settles once, with a timeout of 5 seconds once it starts
+   * running. If it rejects 'timeout', a late post removes its notice.
+   * An unreadable index makes the notice generic. Android attempts the post
+   * without reporting a refused submission.
    */
-  postMissedCall(peerId: string, displayName: string): Promise<void>;
-  /** Clear the missed-call notifications for `peerId`, or all of them when
-   * empty. Never rejects. */
+  postMissedCallNotification(peerId: string, displayName: string): Promise<void>;
+  /**
+   * Clear missed-call notices for peerId, or all of them when empty.
+   * On iOS the job settles once and rejects 'timeout' if the notification
+   * center does not answer within 5 seconds of starting the job. Android
+   * resolves after the work runs and rejects 'clear_failed' if removal
+   * cannot be confirmed.
+   */
   clearMissedCall(peerId: string): Promise<void>;
 
   // --- PushKit ---
@@ -252,7 +261,11 @@ export interface Spec extends TurboModule {
 
   cameraPermission(): Promise<string>;
   micPermission(): Promise<string>;
-  /** JSON `{camera, mic}` after prompting. */
+  /**
+   * JSON with camera and mic states after prompting. Android rejects
+   * 'permission_cancelled' if the request loses its host or ownership, is
+   * cancelled, or has not completed within 60 seconds, including time away.
+   */
   requestPermissions(video: boolean): Promise<string>;
 
   // --- dev only ---

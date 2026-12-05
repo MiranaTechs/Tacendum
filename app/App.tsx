@@ -28,6 +28,8 @@ import {
 } from 'react-native-safe-area-context';
 import './src/devhook';
 import { getSecret, hasIdentity } from 'tacendum-crypto';
+import { dismissPreview } from 'tacendum-attach';
+import { abortBlobTransfers } from './src/api';
 // The membership fold: one answer about who is in a room, shared by the room
 // thread, the send path and the in-call Add picker.
 import { foldRoster } from '@tacendum/shared/group-fold';
@@ -50,11 +52,14 @@ import { isFirstRunAfterInstall, markInstalled } from './src/install';
 import * as lock from './src/lock';
 import { AUTH_TOKEN_KEY, messaging } from './src/messaging';
 import {
+  cancelAccountDeletion,
   clearGoneAccount,
   clearStaleInstallationCredentials,
   createOrRestoreAccount,
-  deleteAccount,
+  deletionCanBeKept,
+  disarmRefusedDeletion,
   hasPendingAccountDeletion,
+  resumeAccountDeletion,
 } from './src/registration';
 import { PrimaryButton, TextAction } from './src/ui/primitives';
 import { BrandMark } from './src/ui/BrandMark';
@@ -67,7 +72,6 @@ import { GroupCallScreen } from './src/screens/GroupCallScreen';
 import { CallsScreen } from './src/screens/CallsScreen';
 import { IncomingCallScreen } from './src/screens/IncomingCallScreen';
 import { ChatListScreen } from './src/screens/ChatListScreen';
-import { AttentionScreen } from './src/screens/AttentionScreen';
 import { GroupCreateScreen } from './src/screens/GroupCreateScreen';
 import { ChatThreadScreen } from './src/screens/ChatThreadScreen';
 import { AccountEmailScreen } from './src/screens/AccountEmailScreen';
@@ -98,6 +102,7 @@ import {
   adoptPushRegistration,
   adoptWorkspaceForCalling,
   callController,
+  captureOutgoingCallAttempt,
   // The refusal type, from the BARREL: `placeCall` throws it, and telling
   // "you blocked them" from "their safety number changed" is what lets a
   // Call button say why it did nothing. Reaching into
@@ -109,6 +114,7 @@ import {
   ensurePermissions,
   flipCamera,
   groupCall,
+  LOCAL_CALL_REFUSAL_DELAY_MS,
   loadAlwaysRelay,
   loadSilenceUnknownCallers,
   localMediaState,
@@ -130,7 +136,13 @@ import {
 } from './src/call';
 // The sentences a refused call shows. Pure, and the class-to-sentence map is
 // total over `CallRefusedError`'s own reason union.
-import { CALL_REFUSAL_FOR } from './src/callRefusalCopy';
+import { GroupCallRefusedError } from './src/call/group';
+import {
+  CALL_REFUSAL,
+  CALL_REFUSAL_FOR,
+  ROOM_CALL_REFUSAL_FOR,
+  type CallStartRefusal,
+} from './src/callRefusalCopy';
 // A cid is a ULID, and msgid.ts already owns the app's generator — including
 // its pre-fetched entropy pool. A second one here would be a second place for
 // randomness to be got wrong.
@@ -140,6 +152,7 @@ import { nextMsgId } from './src/msgid';
 import { personName } from './src/person';
 import type { PipCorner } from './src/ui/pipDrag';
 import { retractSelfId } from './src/nse';
+import { dismissPreviewWithRetry, removeAllMessageAndMissedCallNotices, removePrivateNotices } from './src/notificationCleanup';
 import { consumePendingNav } from './src/pushnav';
 import {
   armPreviews,
@@ -156,7 +169,8 @@ import {
 import { resetFieldModeForDuress } from './src/fieldMode';
 import { loadPushConsent, resetPushConsentForDuress } from './src/pushConsent';
 import { accountGone, onAccountGone } from './src/reauth';
-import { clearWritingConnections, invalidateWritingSession, setWritingAccess, setWritingForeground } from './src/aiWritingService';
+import { purgeLegacyAiSecrets } from './src/legacyAiSecrets';
+import { rootSafeAreaMetrics } from './src/rootSafeArea';
 import { screenSecurity } from './src/screenSecurity';
 import { session } from './src/session';
 import { type CheckReason, storeUrl, updateGate } from './src/updateGate';
@@ -195,6 +209,76 @@ const COPY_GONE = {
     'What is already on this device stays on it until you choose to erase it.',
 };
 
+/** The deletion cover's words, by why it is up (`DeletionCover`). */
+const COPY_DELETION = {
+  title: 'Account deletion needs to finish',
+  line:
+    'Tacendum could not finish confirming deletion and clearing this device. ' +
+    'Try again when you’re online. Setup can continue once this is complete.',
+  /** A stored deletion that names no account, on a device with no bearer the
+   * server accepts: trying again cannot finish it. */
+  stranded:
+    'This device doesn’t know which account it was deleting, so it can’t sign in to finish. ' +
+    'Trying again won’t help. You can erase this device instead; the account may still exist on the server.',
+  /** After a rate limit: the server's wait, then the person tries again. */
+  wait: (seconds: number) => `Wait ${seconds} s before trying again.`,
+  unreadTitle: 'Couldn’t check for a pending deletion',
+  unreadLine:
+    'Tacendum couldn’t read this device’s secure storage, so it can’t tell whether an account deletion is waiting. ' +
+    'Nothing was sent or erased. Try again.',
+  refusalTitle: 'Your account wasn’t deleted',
+  refusalLine:
+    'The server refused because this account still has machines. ' +
+    'This device couldn’t save that answer, so your rooms stay closed until it can. Try again.',
+  /** What "Keep my account" does, and what it cannot do. */
+  keepNote:
+    'Keeping your account stops this device from retrying the deletion. ' +
+    'It can’t undo a deletion the server already accepted.',
+  keepUnchecked: 'Couldn’t check that your account still exists. Try again when you’re online.',
+};
+
+/**
+ * Why the deletion cover is up.
+ *  - `unfinished`: a stored deletion has not finished. `waitSeconds` is the
+ *    server's wait after a rate limit; `stranded` says the deletion names no
+ *    account and this device has no bearer the server accepts, so only
+ *    erasing this device is left.
+ *  - `unread`: the stored deletion could not be read. Nothing was sent, and
+ *    the next read decides.
+ *  - `refusalUnsaved`: the server refused because the account still has
+ *    machines and this device could not record that, so the request is still
+ *    armed. Only disarming it locally is offered, and nothing leads to the
+ *    machines until it is.
+ */
+type DeletionCover =
+  | { reason: 'unfinished'; waitSeconds: number | null; stranded: boolean }
+  | { reason: 'unread' }
+  | { reason: 'refusalUnsaved' };
+
+/** The cover a failed attempt at a stored deletion leaves, by its error. The
+ * server's wait keeps the one-second floor and the 60-second default the
+ * machines panel uses. */
+function deletionCoverAfter(error: unknown): DeletionCover {
+  const e = error as {
+    name?: string;
+    status?: number;
+    retryAfterSeconds?: number | null;
+    disarmed?: boolean;
+  } | null;
+  if (e?.name === 'DeletionUnreadableError') return { reason: 'unread' };
+  if (e?.name === 'CrewNotEmptyError' && e.disarmed === false) {
+    return { reason: 'refusalUnsaved' };
+  }
+  return {
+    reason: 'unfinished',
+    waitSeconds:
+      e?.name === 'ApiRequestError' && e.status === 429
+        ? Math.max(1, e.retryAfterSeconds ?? 60)
+        : null,
+    stranded: e?.name === 'DeletionCannotSignInError',
+  };
+}
+
 /**
  * The mark, centred — what every cover shows. The mark says the name in
  * shape; no wordmark text accompanies it. (The lock screen holds its mark at
@@ -223,7 +307,6 @@ export type Route =
   | { name: 'register' }
   | { name: 'chats' }
   | { name: 'calls' }
-  | { name: 'attention' }
   // Start a chat. `draft` is the field's text coming back from the
   // Link-an-email detour (in memory only; it seeds the field once and looks
   // nothing up).
@@ -232,8 +315,7 @@ export type Route =
   | {
       name: 'thread';
       peerId: string;
-      from?: 'chats' | 'calls' | 'attention';
-      focusedApprovalQ?: string;
+      from?: 'chats' | 'calls';
     }
   // ORIGINS. These three are pushed from more than one place, and
   // until this field existed the table below guessed — so a profile opened
@@ -283,7 +365,7 @@ export type Route =
   | {
       name: 'peerProfile';
       peerId: string;
-      from?: 'chats' | 'calls' | 'attention';
+      from?: 'chats' | 'calls';
       // Where the profile was opened from when not its own thread: a room
       // member's profile pops back to the ROOM profile, never into a 1:1
       // with someone you only share a room with.
@@ -292,7 +374,7 @@ export type Route =
   | {
       name: 'groupProfile';
       groupId: string;
-      from?: 'chats' | 'calls' | 'attention';
+      from?: 'chats' | 'calls';
     }
   | {
       name: 'photoViewer';
@@ -303,7 +385,7 @@ export type Route =
       // exits (its close control and hardware back) rebuild the thread, and
       // a rebuild without `from` forgets that a Calls-origin thread pops to
       // Calls — the second back would land on Chats.
-      from?: 'chats' | 'calls' | 'attention';
+      from?: 'chats' | 'calls';
     };
 
 /**
@@ -326,7 +408,6 @@ export type Route =
 const PANE_PROJECTED: ReadonlySet<Route['name']> = new Set<Route['name']>([
   'chats',
   'calls',
-  'attention',
   'newChat',
   'newRoom',
   'thread',
@@ -365,7 +446,6 @@ export const CALL_OVERLAY_SURFACE: Record<Route['name'], 'full' | 'window'> = {
   // The workspace.
   chats: 'window',
   calls: 'window',
-  attention: 'window',
   newChat: 'window',
   newRoom: 'window',
   thread: 'window',
@@ -425,6 +505,8 @@ export function callSurfaceOwnsGlass(now: {
   return !windowed;
 }
 
+let startedAttachmentSweep = false;
+
 function App() {
   const [choice, setChoice] = useState(appearanceChoice);
   useEffect(() => subscribeAppearance(setChoice), []);
@@ -434,7 +516,9 @@ function App() {
   const mode =
     choice === 'system' ? (system === 'dark' ? 'dark' : 'light') : choice;
   return (
-    <SafeAreaProvider>
+    // Initial metrics on iOS, so the content (and the call handling it starts
+    // when it mounts) does not wait for a window: see rootSafeArea.ts.
+    <SafeAreaProvider initialMetrics={rootSafeAreaMetrics()}>
       <ThemeProvider mode={mode}>
         {/* The white ground wants dark ink in the bar; the charcoal ground,
             light. On Android the bar also takes the ground's colour, so it
@@ -742,17 +826,19 @@ function AppContent() {
       db.getGroup(groupRoomId).catch(() => null),
       db.getChat(groupRoomId).catch(() => null),
       db.listGroupMemberSlots(groupRoomId).catch(() => []),
+      messaging.roomAgentIdsFor(groupRoomId).catch(() => new Set<string>()),
     ])
-      .then(([group, chat, slots]) => {
+      .then(([group, chat, slots, agents]) => {
         if (gone || !group) return;
         // The same fold the room thread and the send path act on, so
-        // the Add picker cannot offer someone who has left.
+        // the Add picker cannot offer someone who has left. The room's AI
+        // agents are never offered: a call never invites one.
         const fold = foldRoster(group.ownerId, slots);
         setGroupRoom({
           roomId: groupRoomId,
           name:
             (chat?.localName ?? '').trim() || (group.name ?? '').trim() || null,
-          members: [...fold.members],
+          members: fold.members.filter(id => !agents.has(id)),
         });
       })
       .catch(() => undefined);
@@ -772,11 +858,28 @@ function AppContent() {
       : [];
 
   const [profile, setProfile] = useState<db.ProfileRow | null>(null);
-  const [deletionPending, setDeletionPending] = useState(false);
+  const visibleAccountId = profile?.userId ?? null;
+  useLayoutEffect(() => {
+    session.setAccountId(visibleAccountId);
+  }, [visibleAccountId]);
+  /** Why the deletion cover is up, or null when it is not. */
+  const [deletionCover, setDeletionCover] = useState<DeletionCover | null>(null);
+  const deletionPending = deletionCover !== null;
   const [identityMissing, setIdentityMissing] = useState(false);
   const [freshStartConfirm, setFreshStartConfirm] = useState(false);
   const [deletionBusy, setDeletionBusy] = useState(false);
   const deletionActionRunning = useRef(false);
+  /** The server refused a stored deletion because the account still has
+   * machines. Nothing was deleted and the intent is gone, so the account
+   * opened as usual; the Rooms list says why and leads to the machines. */
+  const [deletionRefusedForMachines, setDeletionRefusedForMachines] = useState(false);
+  /** The deletion behind the cover is one the server has not confirmed and
+   * that names its account, so the cover may offer to keep the account. Read
+   * once when the cover shows. */
+  const [deletionCancelable, setDeletionCancelable] = useState(false);
+  /** "Keep my account" could not learn whether the server still has the
+   * account, so nothing was kept; the cover says so until the next try. */
+  const [keepUnchecked, setKeepUnchecked] = useState(false);
   // The naming moment: armed by a registration that just
   // succeeded, spent by the step's own Continue or Not now. In memory on
   // purpose — a process that dies in between leaves the account nameless
@@ -902,14 +1005,6 @@ function AppContent() {
    * advances the generation synchronously, then waits for the invalidated
    * task before performing the final full relock. */
   const openingGeneration = useRef(0);
-  // Explicit opening/teardown authority. A stale registration callback must
-  // not rearm access while a relock is still awaiting call shutdown.
-  const writingWorkspaceReady = useRef(false);
-  const writingForegroundEpoch = useRef(0);
-  useEffect(() => {
-    setWritingForeground(AppState.currentState === 'active');
-    return () => invalidateWritingSession();
-  }, []);
   const activeOpening = useRef<{
     generation: number;
     task: Promise<void>;
@@ -966,8 +1061,6 @@ function AppContent() {
    * database itself.
    */
   const quiesceForUpdateWall = useCallback(async () => {
-    writingWorkspaceReady.current = false;
-    invalidateWritingSession();
     // First, and synchronously: everything below awaits, and an APNs
     // rotation landing in that window must not re-register a build that is
     // about to be walled off. Nothing is withdrawn, only withheld.
@@ -979,10 +1072,17 @@ function AppContent() {
     await disarmPreviews().catch(() => undefined);
   }, []);
 
+  /** Take the deletion cover down, with every state it shows. The account-
+   * gone latch is the server's fact and stays. */
+  const clearDeletionCover = useCallback(() => {
+    setDeletionCover(null);
+    setIdentityMissing(false);
+    setFreshStartConfirm(false);
+    setKeepUnchecked(false);
+  }, []);
+
   /** Open the real workspace: the normal boot, and the 'real' verdict. */
-  const enterRealWorkspace = useCallback(async (generation: number) => {
-    writingWorkspaceReady.current = false;
-    invalidateWritingSession();
+  const enterRealWorkspace = useCallback(async (generation: number, bootStatus?: lock.LockStatus) => {
     try {
       // Fence any continuation from the session/workspace that just ended
       // before this path closes or reopens SQLite. Ahead of `beginUnlock`
@@ -1029,28 +1129,59 @@ function AppContent() {
       session.setMode('real');
       // A durable deletion intent wins over token healing, push registration,
       // and identity restoration. It is read only AFTER the real unlock.
-      // A refused marker read also holds this gate closed until a retry.
-      const pendingDeletion = await hasPendingAccountDeletion().catch(() => true);
+      // The unlock only carries on with a deletion this device stored; it
+      // never starts one. A marker read that fails holds the cover, with
+      // nothing sent, until a read answers.
+      let marker: 'stored' | 'none' | 'unread';
+      try {
+        marker = (await hasPendingAccountDeletion()) ? 'stored' : 'none';
+      } catch {
+        marker = 'unread';
+      }
       if (!openingIsCurrent(generation)) return;
-      if (pendingDeletion) {
+      if (marker !== 'none') {
         adoptPushRegistration({ real: false });
         await db.close();
         if (!openingIsCurrent(generation)) return;
         db.setWorkspace('real');
         await db.initDb();
         if (!openingIsCurrent(generation)) return;
-        let unfinished = false;
-        try { await deleteAccount(); } catch { unfinished = true; }
-        const missingIdentity = unfinished && !(await hasIdentity().catch(() => true));
+        // What the cover shows, or null to open the account below.
+        let cover: DeletionCover | null = marker === 'unread' ? { reason: 'unread' } : null;
+        let refusedForMachines = false;
+        let finished = false;
+        if (marker === 'stored') {
+          try {
+            // 'none': the stored deletion was gone by this read.
+            finished = (await resumeAccountDeletion()) === 'finished';
+          } catch (error) {
+            // The account still has machines: the server deleted nothing and
+            // the request is disarmed, so the account opens as usual below.
+            const failure = error as { name?: string; disarmed?: boolean } | null;
+            if (failure?.name === 'CrewNotEmptyError' && failure.disarmed !== false) {
+              refusedForMachines = true;
+            } else {
+              cover = deletionCoverAfter(error);
+            }
+          }
+        }
         if (!openingIsCurrent(generation)) return;
-        setDeletionPending(unfinished);
-        setIdentityMissing(missingIdentity);
-        writingWorkspaceReady.current = !unfinished;
-        setRecoveryIntent(false);
-        setProfile(null);
-        setRoute({ name: 'landing' });
-        return;
+        if (cover || finished) {
+          const missingIdentity = cover?.reason === 'unfinished' &&
+            !(await hasIdentity().catch(() => true));
+          if (!openingIsCurrent(generation)) return;
+          setDeletionCover(cover);
+          setIdentityMissing(missingIdentity);
+          setRecoveryIntent(false);
+          setProfile(null);
+          setRoute({ name: 'landing' });
+          return;
+        }
+        if (refusedForMachines) setDeletionRefusedForMachines(true);
       }
+      // Opening as usual: a deletion cover left from an earlier attempt in
+      // this process (before a relock, say) is stale now.
+      clearDeletionCover();
       // A duress session may have flipped the blank setting in memory; the
       // real session re-reads the persisted truth.
       await screenSecurity.reloadSetting();
@@ -1105,17 +1236,9 @@ function AppContent() {
       // it on must not inherit a decoy's anything. Re-reading closes both.
       await loadSilenceUnknownCallers();
       if (!openingIsCurrent(generation)) return;
-      // Previews are armed by a REAL session opening and by nothing else. The
-      // marker's absence is the safe state, so this is the only place in the
-      // app that may create it.
-      //
-      // CAUGHT, and the catch is the point. This throws when the App Group
-      // container is unavailable, and it sits inside a try whose handler
-      // decides whether the account needs healing — so an unrelated
-      // entitlement problem would present as "this phone has no profile" and
-      // send someone to the landing screen with their conversations intact but
-      // invisible. Failing to arm costs previews and nothing else.
-      await armPreviews().catch(() => undefined);
+      // A lock-screen verdict opens the workspace, not the preview lease.
+      // Cold launch already read the lock status before Settings could change it.
+      await (bootStatus ? armPreviews(bootStatus) : disarmPreviews()).catch(() => undefined);
       if (!openingIsCurrent(generation)) return;
       // Defensive: heal any handle a stray callback may have resurrected —
       // setWorkspace must never throw over a routine unlock.
@@ -1214,8 +1337,6 @@ function AppContent() {
         // binary; the ordinary chats landing wins meanwhile.
         const pendingRecovery = await db.loadLocalRecovery().catch(() => null);
         if (!openingIsCurrent(generation)) return;
-        setWritingAccess(existing.userId);
-        writingWorkspaceReady.current = true;
         if (recoveryRowVisible(pendingRecovery)) {
           setRoute({ name: 'recover', from: 'chats' });
         } else {
@@ -1225,16 +1346,13 @@ function AppContent() {
         // the verdict honoured above and after chats mounted, so Back lands
         // where it always lands. The intent is a bare row key with a TTL
         // (src/pushnav.ts) — a tap through the lock screen arrives here
-        // through the SAME unlock as any other launch, and a pending
-        // approval in the tapped thread is already the focused element by
-        // the synthetic-row injection: the thread opens scrolled to
-        // its newest rows, where the card lives.
+        // through the SAME unlock as any other launch, and the thread opens
+        // scrolled to its newest rows.
         const tapped = await consumePendingNav();
         if (!openingIsCurrent(generation)) return;
         if (tapped) setRoute({ name: 'thread', peerId: tapped });
       } else {
         if (!openingIsCurrent(generation)) return;
-        writingWorkspaceReady.current = true;
         setProfile(null);
         setRoute({ name: 'landing' });
       }
@@ -1293,8 +1411,6 @@ function AppContent() {
           // — a heal must not strand a pending wait.
           const healedPendingRecovery = await db.loadLocalRecovery().catch(() => null);
           if (!openingIsCurrent(generation)) return;
-          setWritingAccess(healed.userId);
-          writingWorkspaceReady.current = true;
           if (recoveryRowVisible(healedPendingRecovery)) {
             setRoute({ name: 'recover', from: 'chats' });
           } else {
@@ -1321,16 +1437,13 @@ function AppContent() {
         return 'lock-status-rejected' as const;
       }
       if (!openingIsCurrent(generation)) return;
-      writingWorkspaceReady.current = !lockEnabled;
       setRoute(lockEnabled ? { name: 'locked' } : { name: 'landing' });
     }
-  }, [checkForUpdate, openingIsCurrent, quiesceForUpdateWall]);
+  }, [checkForUpdate, clearDeletionCover, openingIsCurrent, quiesceForUpdateWall]);
 
   /** Open the decoy workspace: the 'duress' verdict.
    * Messaging is never started — the session is network-silent. */
   const enterDecoyWorkspace = useCallback(async (generation: number) => {
-    writingWorkspaceReady.current = false;
-    invalidateWritingSession();
     try {
       // Fence the outgoing session's metric authority FIRST, and on this arm
       // that is the fix rather than the symmetry too. The lifecycle heartbeat
@@ -1363,6 +1476,8 @@ function AppContent() {
       // that the real verdict has just made valid.
       setSelfAccountId(null);
       session.setMode('duress');
+      abortBlobTransfers?.();
+      const previewDismissal = dismissPreviewWithRetry(() => dismissPreview?.());
       // As in enterRealWorkspace, the verdict also gates push registration.
       // Duress allows no socket, REST call or push registration. `api.ts`
       // refuses everything from the line above onward, so this is belt over
@@ -1414,6 +1529,8 @@ function AppContent() {
       // session must not be able to spool the real owner's plaintext.
       await retractSelfId().catch(() => undefined);
       if (!openingIsCurrent(generation)) return;
+      await Promise.all([previewDismissal, removeAllMessageAndMissedCallNotices()]);
+      if (!openingIsCurrent(generation)) return;
       // Cleared BEFORE the decoy opens, not synced after it. The icon is
       // currently showing the REAL workspace's unread count, and every failure
       // path below — including the catch — must not leave that number on
@@ -1447,6 +1564,8 @@ function AppContent() {
       await refreshDecoyTimestamps().catch(() => undefined);
       if (!openingIsCurrent(generation)) return;
       await db.initDb();
+      if (!openingIsCurrent(generation)) return;
+      await messaging.sweepDisappearing().catch(() => undefined);
       if (!openingIsCurrent(generation)) return;
       // The twin of the line in `enterRealWorkspace`, and it must be here or
       // this arm inherits the real session's answers: the decoy reconciles its
@@ -1506,12 +1625,13 @@ function AppContent() {
   /** Relock: quiesce in order — end any live call, stop messaging, close the
    * db — so the next verdict can switch workspaces safely. */
   const relock = useCallback(async () => {
-    writingWorkspaceReady.current = false;
-    invalidateWritingSession();
+    session.advanceEpoch();
+    messaging.revokeConnectionStarts();
+    abortBlobTransfers?.();
     // Revoke every boot/unlock continuation before the first await. Route is
     // not authority: both loading and locked remain visible while an opening
     // is in flight, so only this generation can make its later work stale.
-    openingGeneration.current += 1;
+    const generation = ++openingGeneration.current;
     // FIRST, AND SYNCHRONOUSLY, because everything below this line awaits. A
     // locked app has no verdict, and the verdict it had is spent: the push
     // gate goes back to where a launched process finds it. Without this, a
@@ -1525,6 +1645,7 @@ function AppContent() {
     // verdict lands (`adoptPushRegistration`), and the token the server
     // already holds is untouched — nothing is withdrawn here, only withheld.
     adoptPushRegistration({ real: false });
+    const previewDismissal = dismissPreviewWithRetry(() => dismissPreview?.(), true);
     // A live 1:1 call cannot outlive its signalling path, and the next line
     // kills that path. Ended FIRST, through the reducer's own terminal
     // funnel, so the peer is told while the transport still accepts the
@@ -1552,11 +1673,15 @@ function AppContent() {
     // on a desk from previewing anything.
     await disarmPreviews().catch(() => undefined);
     await retractSelfId().catch(() => undefined);
+    if (!openingIsCurrent(generation)) return;
+    const noticesRemoved = removePrivateNotices();
     try {
       await db.close();
     } catch {
       // the switch guard in setWorkspace still protects us
     }
+    await Promise.all([previewDismissal, noticesRemoved]);
+    if (!openingIsCurrent(generation)) return;
     // THE VERDICT IS SPENT, TOLD TO THE DB MODULE — the twin of the line below
     // it, and the piece that was missing. `session.setMode('real')` has always
     // put the SESSION back to what a launched process holds; the WORKSPACE
@@ -1578,7 +1703,7 @@ function AppContent() {
     updateGate.forgetSession();
     setProfile(null);
     setRoute({ name: 'locked' });
-  }, []);
+  }, [openingIsCurrent]);
 
   /** A status read has no safe fallback. Relock immediately, then — when an
    * opening was already inside an uncancellable dependency — wait for that
@@ -1610,6 +1735,7 @@ function AppContent() {
   const beginWorkspaceOpening = useCallback(
     (kind: 'boot' | 'real' | 'duress') => {
       if (activeOpening.current || failClosedRelock.current) return;
+      session.advanceEpoch();
       const generation = ++openingGeneration.current;
       const task = (async () => {
         let outcome: void | 'lock-status-rejected';
@@ -1619,17 +1745,29 @@ function AppContent() {
             // Keychain only: no workspace byte is touched before this verdict.
             status = await lock.status();
           } catch {
+            // The retired AI keys below are deleted on this launch too: one
+            // unreadable lock value must not spare three values that can
+            // each be deleted on their own. The purge begins no delete once
+            // the session is not real, and the launch still ends locked.
+            if (openingIsCurrent(generation)) await purgeLegacyAiSecrets();
             await relock();
             return;
           }
           if (!openingIsCurrent(generation)) return;
+          if (status.enabled) {
+            await disarmPreviews().catch(() => undefined);
+            if (!openingIsCurrent(generation)) return;
+            await removePrivateNotices();
+          }
+          if (!openingIsCurrent(generation)) return;
+          // Earlier builds kept a writing assistant's two provider keys and
+          // its preference in secure storage. They are deleted on every
+          // launch, whatever the lock status, before any workspace opens and
+          // before the lock screen. A refused delete changes no verdict and
+          // is tried again on the next launch.
+          await purgeLegacyAiSecrets();
+          if (!openingIsCurrent(generation)) return;
           if (isFirstRunAfterInstall()) {
-            // Provider keys, like lock keys, can outlive an iOS uninstall.
-            // Run regardless of lock status and before the install marker.
-            // A refused deletion must not invent a lock with no passcode.
-            // Owner-bound residue cannot configure for a different account;
-            // mark this install so a later boot never wipes a newly saved key.
-            await clearWritingConnections();
             // Uninstall normally removes the protocol files, while Keychain
             // preferences/bearer may survive. That bearer cannot recover the
             // lost private key and must never register push for the old ID.
@@ -1647,7 +1785,7 @@ function AppContent() {
             if (openingIsCurrent(generation)) setRoute({ name: 'locked' });
             return;
           }
-          outcome = await enterRealWorkspace(generation);
+          outcome = await enterRealWorkspace(generation, status);
         } else {
           outcome = await (kind === 'real'
             ? enterRealWorkspace(generation)
@@ -1673,6 +1811,12 @@ function AppContent() {
   );
 
   useEffect(() => {
+    if (Platform.OS === 'ios' && !startedAttachmentSweep) {
+      startedAttachmentSweep = true;
+      // Create Attach and request its leftover sweep before reading the lock.
+      // Startup doesn't depend on the result.
+      void dismissPreview?.().catch(() => undefined);
+    }
     beginWorkspaceOpening('boot');
   }, [beginWorkspaceOpening]);
 
@@ -1694,40 +1838,174 @@ function AppContent() {
    * retrying. The latch is terminal, so this state only ever arrives once.
    */
   const [gone, setGone] = useState(accountGone);
-  useEffect(() => onAccountGone(() => {
-    const isGone = accountGone();
-    if (isGone) {
-      writingWorkspaceReady.current = false;
-      invalidateWritingSession();
-    }
-    setGone(isGone);
-  }), []);
+  useEffect(() => onAccountGone(() => setGone(accountGone())), []);
 
+  /**
+   * The cover's primary action. With `fresh`, erase this device without the
+   * server (`clearGoneAccount`), after its own confirmation. Otherwise carry
+   * on with the stored deletion, which never starts one: a read that finds
+   * none opens the account as usual, as a refusal for machines does (with
+   * the notice). A refusal this device could not record is only disarmed
+   * locally, and nothing is sent.
+   */
   const finishDeletionFromCover = async (fresh: boolean) => {
     if (deletionActionRunning.current || session.mode !== 'real' ||
         routeRef.current.name === 'locked' || routeRef.current.name === 'loading') return;
+    if (fresh || deletionCover?.reason !== 'refusalUnsaved') session.advanceEpoch();
     deletionActionRunning.current = true;
     setDeletionBusy(true);
     const generation = openingGeneration.current;
+    const disarmOnly = !fresh && deletionCover?.reason === 'refusalUnsaved';
+    let reopen: 'as-usual' | 'refused' | null = null;
     try {
       adoptPushRegistration({ real: false });
-      if (fresh) await clearGoneAccount();
-      else await deleteAccount();
+      if (fresh) {
+        await clearGoneAccount();
+      } else if (disarmOnly) {
+        await disarmRefusedDeletion();
+        reopen = 'refused';
+      } else if ((await resumeAccountDeletion()) === 'none') {
+        reopen = 'as-usual';
+      }
       if (!openingIsCurrent(generation)) return;
-      setRecoveryIntent(false);
-      setProfile(null);
-      setDeletionPending(false);
-      setIdentityMissing(false);
-      writingWorkspaceReady.current = true;
-      setFreshStartConfirm(false);
-      setRoute({ name: 'landing' });
-    } catch {
-      if (openingIsCurrent(generation)) setDeletionPending(true);
+      if (reopen === null) {
+        // Deleted, or erased: this device starts fresh.
+        setRecoveryIntent(false);
+        setProfile(null);
+        clearDeletionCover();
+        setRoute({ name: 'landing' });
+      }
+    } catch (error) {
+      if (!openingIsCurrent(generation)) return;
+      const failure = error as { name?: string; disarmed?: boolean } | null;
+      if (failure?.name === 'CrewNotEmptyError' && failure.disarmed !== false) {
+        // Refused for machines: nothing was deleted and the request is
+        // disarmed, so the account opens as at an unlock, with the notice.
+        reopen = 'refused';
+      } else if (!disarmOnly) {
+        // A refusal still unrecorded keeps its cover as it is.
+        setDeletionCover(deletionCoverAfter(error));
+      }
     } finally {
       deletionActionRunning.current = false;
       setDeletionBusy(false);
     }
+    if (!reopen) return;
+    clearDeletionCover();
+    if (reopen === 'refused') setDeletionRefusedForMachines(true);
+    beginWorkspaceOpening('real');
   };
+
+  /** "Keep my account" on the cover: it stops this device retrying the
+   * deletion, and cannot recall one the server already accepted. The account
+   * is kept, and opened, only once the server shows it live
+   * (`cancelAccountDeletion`), and only while this opening is still the one
+   * that asked. A terminal sign-in refusal displays the account-unavailable
+   * cover. An inconclusive check leaves the pending cover in place and reports
+   * that the check could not be made. */
+  const keepAccountFromCover = async () => {
+    if (deletionActionRunning.current || session.mode !== 'real' ||
+        routeRef.current.name === 'locked' || routeRef.current.name === 'loading') return;
+    deletionActionRunning.current = true;
+    setDeletionBusy(true);
+    setKeepUnchecked(false);
+    const generation = openingGeneration.current;
+    let kept = false;
+    try {
+      const outcome = await cancelAccountDeletion({
+        isCurrent: () => openingIsCurrent(generation) && session.mode === 'real',
+      });
+      if (!openingIsCurrent(generation)) return;
+      if (outcome === 'kept') kept = true;
+      else if (outcome === 'unchecked') setKeepUnchecked(true);
+      // 'gone' is reported through the account-gone latch, which the cover
+      // already follows.
+    } catch (error) {
+      if (!openingIsCurrent(generation)) return;
+      if ((error as { message?: string } | null)?.message === 'deletion_not_cancelable') {
+        setDeletionCancelable(false);
+      } else {
+        setKeepUnchecked(true);
+      }
+    } finally {
+      deletionActionRunning.current = false;
+      setDeletionBusy(false);
+    }
+    if (!kept) return;
+    clearDeletionCover();
+    setDeletionCancelable(false);
+    beginWorkspaceOpening('real');
+  };
+
+  /**
+   * A delete asked for in Profile left its request stored: no answer, a rate
+   * limit, a refusal this device could not record, or a confirmed deletion
+   * whose clean-up here is unfinished. The next unlock would carry that
+   * request on, so nothing may go on behind it: the live session comes down
+   * and the same cover an unlock shows goes up, with Try again and, where it
+   * applies, Keep my account.
+   */
+  const holdDeletionCover = useCallback(
+    async (cover: DeletionCover, generation: number) => {
+      setDeletionCover(cover);
+      setRecoveryIntent(false);
+      // The update wall's teardown, which is what a cover owes as well: push
+      // registration withheld, any call ended, messaging stopped, previews
+      // disarmed. Keep reopens through an ordinary opening.
+      await quiesceForUpdateWall();
+      if (!openingIsCurrent(generation)) return;
+      setProfile(null);
+      setRoute({ name: 'landing' });
+    },
+    [openingIsCurrent, quiesceForUpdateWall],
+  );
+
+  // Whether the cover may offer "Keep my account": read each time the cover
+  // shows or changes why it is up, from the stored request itself.
+  const deletionReason = deletionCover?.reason ?? null;
+  useEffect(() => {
+    setKeepUnchecked(false);
+    if (deletionReason === null) {
+      setDeletionCancelable(false);
+      return;
+    }
+    let live = true;
+    void deletionCanBeKept().then(
+      keepable => {
+        if (live) setDeletionCancelable(keepable);
+      },
+      () => {
+        if (live) setDeletionCancelable(false);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [deletionReason]);
+
+  // The deletion cover's words and offers, by why it is up.
+  const deletionUnfinished = deletionCover?.reason === 'unfinished' ? deletionCover : null;
+  const deletionStranded = deletionUnfinished?.stranded === true;
+  const deletionTitle =
+    deletionReason === 'unread'
+      ? COPY_DELETION.unreadTitle
+      : deletionReason === 'refusalUnsaved'
+        ? COPY_DELETION.refusalTitle
+        : COPY_DELETION.title;
+  const deletionLine =
+    deletionReason === 'unread'
+      ? COPY_DELETION.unreadLine
+      : deletionReason === 'refusalUnsaved'
+        ? COPY_DELETION.refusalLine
+        : deletionStranded
+          ? COPY_DELETION.stranded
+          : COPY_DELETION.line;
+  const keepOffered =
+    deletionUnfinished !== null && deletionCancelable && !deletionStranded &&
+    !gone && !identityMissing && !freshStartConfirm;
+  const freshStartOffered =
+    deletionPending && deletionReason !== 'refusalUnsaved' &&
+    (gone || identityMissing || deletionStranded) && !freshStartConfirm;
 
   // Screen security: blank every surface while the screen is captured, and
   // disclose a screenshot to the conversation it was taken in (the route is
@@ -1838,8 +2116,6 @@ function AppContent() {
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', next => {
-      const writingEpoch = ++writingForegroundEpoch.current;
-      setWritingForeground(false);
       setAppActive(next === 'active');
       if (next === 'background') {
         backgroundedAt.current = Date.now();
@@ -1848,24 +2124,13 @@ function AppContent() {
         // on this device's own unread total is the better answer, so it
         // overwrites it on the way out.
         void syncBadge();
-        // The preview lease is renewed HERE and not on foregrounding: the
-        // foreground path immediately decides whether to relock, relock's
-        // disarm is async, and a fire-and-forget renewal issued just before it
-        // could land just after and re-arm a locked app. Backgrounding cannot
-        // race anything — the session leaving the screen is the session the
-        // lease describes. Never from duress, whose previews are disarmed.
-        // Renewed only from a surface that PROVES a workspace is open —
-        // chats, a thread, settings (the visible-surface model's fact).
-        // `session.mode` defaults to 'real' at launch, so "not locked" alone
-        // also matched loading/landing/register: a locked launch backgrounded
-        // before `lock.status()` resolved could extend a crash-stale lease by
-        // seven days without any unlock having happened. A call overlay
-        // proves nothing here — it starts before the verdict by design.
+        // Only a real, open workspace may renew. The lease also checks that
+        // App Lock is off, even when the workspace is still in its grace period.
         if (
           session.mode === 'real' &&
           surfaceFactsRef.current.provesWorkspaceOpen
         ) {
-          void renewPreviews();
+          void renewPreviews().catch(() => undefined);
         }
         // CLOSE THE SOCKET, unless a call holds the process awake. iOS
         // freezes a backgrounded app but leaves its TCP connection standing,
@@ -1940,10 +2205,6 @@ function AppContent() {
             await relock();
             return;
           }
-          // An inactive/active cycle during the secure read retires this
-          // verdict. Only the latest foreground edge may reopen AI access.
-          if (writingForegroundEpoch.current === writingEpoch &&
-            AppState.currentState === 'active') setWritingForeground(true);
           // Not relocking: reopen the socket the background pause closed.
           // After the relock decision on purpose — resuming first would dial
           // a connection the relock tears down a beat later — and never for a
@@ -1982,6 +2243,12 @@ function AppContent() {
                 }
               });
             }
+          } else if (
+            session.mode === 'duress' &&
+            surfaceFactsRef.current.provesWorkspaceOpen
+          ) {
+            // Expiry is local. The decoy never resumes transport.
+            void messaging.sweepDisappearing().catch(() => undefined);
           }
         })();
       }
@@ -1995,14 +2262,6 @@ function AppContent() {
     if (__DEV__) {
       const dev = globalThis as unknown as Record<string, unknown>;
       dev.TacendumDevNav = (r: Route) => setRoute(r);
-      dev.TacendumDevOpenAttention = () => setRoute({ name: 'attention' });
-      dev.TacendumDevOpenApproval = (peerId: string, q: string) =>
-        setRoute({
-          name: 'thread',
-          peerId,
-          from: 'attention',
-          focusedApprovalQ: q,
-        });
       // The scripted lock checks need the same unlock path the LockScreen
       // uses (verify → single-flight verdict), minus the pad UI (jest covers
       // the pad).
@@ -2225,6 +2484,54 @@ function AppContent() {
   const surfaceOpeningGeneration = openingGeneration.current;
   const surfaceSessionMode = session.mode;
 
+  const waitForLocalCallRefusal = async (current: () => boolean) => {
+    await new Promise<void>(resolve => setTimeout(resolve, LOCAL_CALL_REFUSAL_DELAY_MS));
+    return current() ? CALL_REFUSAL.unavailable : null;
+  };
+
+  const startThreadCall = async (
+    peerId: string,
+    kind: 'audio' | 'video',
+    others?: readonly string[],
+  ): Promise<CallStartRefusal | null> => {
+    // The permission prompt can outlive the thread or the workspace that
+    // opened it. Its answer must not start a call in the next one.
+    const ownsAttempt = captureOutgoingCallAttempt();
+    const current = () => {
+      const shown = routeRef.current;
+      return ownsAttempt() && openingIsCurrent(surfaceOpeningGeneration) &&
+        session.mode === surfaceSessionMode && shown.name === 'thread' &&
+        shown.peerId === peerId;
+    };
+    if (!current()) return null;
+    try {
+      const permission = await ensurePermissions(kind === 'video');
+      if (!current()) return null;
+      if (!permission.ok) {
+        return { message: CALL_REFUSAL.micDenied, openSettings: true };
+      }
+      if (surfaceSessionMode === 'duress') {
+        const message = await waitForLocalCallRefusal(current);
+        return message ? { message } : null;
+      }
+      if (others) {
+        await startGroupCall(others, permission.video, peerId, current);
+      } else {
+        const cid = await nextMsgId();
+        if (!current()) return null;
+        const controller = callController();
+        if (controller.state.name !== 'idle') return { message: CALL_REFUSAL.busy };
+        await controller.placeCall(peerId, cid, permission.video, current);
+      }
+      return null;
+    } catch (err) {
+      if (!current()) return null;
+      if (err instanceof CallRefusedError) return { message: CALL_REFUSAL_FOR[err.reason] };
+      if (err instanceof GroupCallRefusedError) return { message: ROOM_CALL_REFUSAL_FOR[err.reason] };
+      return { message: CALL_REFUSAL.unavailable };
+    }
+  };
+
   // The two home LIST surfaces, built once and rendered by whichever
   // projection owns them this render: compact mounts them as the chats/calls
   // routes; wide mounts them in the list pane beside an open detail. One
@@ -2263,7 +2570,12 @@ function AppContent() {
         // prop the screen deliberately offers no control, which is the
         // LockNudge's rule that nothing may promise a route it was not given.
         onOpenSettings={() => setRoute({ name: 'settings', from: 'chats' })}
-        onOpenAttention={() => setRoute({ name: 'attention' })}
+        // The one-time notice about what earlier versions left with AI
+        // agents opens the Settings section that undoes it.
+        onOpenLegacyAgents={() =>
+          setRoute({ name: 'settings', from: 'chats', section: 'agents' })
+        }
+        deletionRefusedForMachines={deletionRefusedForMachines}
       />
     ));
   const callsSurface = profile && (
@@ -2274,24 +2586,28 @@ function AppContent() {
       profile={profile}
       onOpenProfile={() => setRoute({ name: 'profile', from: 'calls' })}
       onOpenChat={peerId => setRoute({ name: 'thread', peerId, from: 'calls' })}
-      // THE REASON IS RESOLVED, NOT DISCARDED. Permission is
-      // still asked at the moment of the call and a denied camera still
-      // downgrades to audio — but a denied MICROPHONE, a blocked peer or a
-      // changed safety number used to end here in `return;` and an empty
-      // catch, which is what made every row's redial a dead button: no
-      // ring, no error, no screen. The screen holds the sentence and
-      // renders it under its header.
       onCall={async (peerId, kind) => {
+        const ownsAttempt = captureOutgoingCallAttempt();
+        const current = () => {
+          const shown = routeRef.current;
+          return ownsAttempt() && openingIsCurrent(surfaceOpeningGeneration) &&
+            session.mode === surfaceSessionMode &&
+            (shown.name === 'calls' || (projected && 'from' in shown && shown.from === 'calls'));
+        };
+        if (!current()) return null;
         try {
           const permission = await ensurePermissions(kind === 'video');
+          if (!current()) return null;
           if (!permission.ok) return permission.reason ?? null;
-          await callController().placeCall(peerId, await nextMsgId(), permission.video);
+          if (surfaceSessionMode === 'duress') return await waitForLocalCallRefusal(current);
+          const cid = await nextMsgId();
+          if (!current()) return null;
+          await callController().placeCall(peerId, cid, permission.video, current);
           return null;
         } catch (err) {
-          // The CLASS is the contract; its `message` is written for a log
-          // ('peer is blocked') and is never what a person reads.
+          if (!current()) return null;
           if (err instanceof CallRefusedError) return CALL_REFUSAL_FOR[err.reason];
-          return null;
+          return CALL_REFUSAL.unavailable;
         }
       }}
     />
@@ -2302,6 +2618,12 @@ function AppContent() {
   // blocks below are the original compact tree, byte for byte — extracting
   // them is what keeps the phone path provably unchanged while the wide
   // shell reuses it.
+  const threadCoveredByCall = callSurfaceOwnsGlass({
+    call,
+    callMinimized,
+    overlayAllowed: callOverlayAllowed(route.name),
+    groupCallLive: groupView !== null,
+  });
   const routeSurface = (
     <>
         {route.name === 'loading' && (
@@ -2417,10 +2739,6 @@ function AppContent() {
             onRegistered={p => {
               if (!openingIsCurrent(surfaceOpeningGeneration) ||
                   session.mode !== surfaceSessionMode || routeRef.current.name !== 'register') return;
-              // Registration is an explicit account-opening event. Background
-              // access remains independently denied until its lock verdict.
-              if (writingWorkspaceReady.current && session.mode === 'real' &&
-                routeRef.current.name === 'register') setWritingAccess(p.userId);
               setProfile(p);
               // Arm the naming moment: the chat list asks "What should
               // people call you?" before it shows anything else.
@@ -2474,23 +2792,6 @@ function AppContent() {
 
         {route.name === 'calls' && callsSurface}
 
-        {route.name === 'attention' && (
-          <AttentionScreen
-            onBack={() => setRoute({ name: 'chats' })}
-            onOpenApproval={(peerId, q) =>
-              setRoute({
-                name: 'thread',
-                peerId,
-                from: 'attention',
-                focusedApprovalQ: q,
-              })
-            }
-            onOpenConversation={peerId =>
-              setRoute({ name: 'thread', peerId, from: 'attention' })
-            }
-          />
-        )}
-
 
         {route.name === 'newChat' && profile && (
           <StartChatScreen
@@ -2535,13 +2836,12 @@ function AppContent() {
             // foreground push redemption — reused the mounted screen with a
             // new peerId, and its composer state (draft, reply chip, failed
             // photo) crossed over with it.
-            key={`${route.peerId}:${route.focusedApprovalQ ?? ''}`}
+            key={route.peerId}
             peerId={route.peerId}
-            focusedApprovalQ={route.focusedApprovalQ}
+            coveredByCall={threadCoveredByCall}
             onBack={() => popRoute(route)}
             // The origin `backDestination` pops to, so the chevron's
-            // spoken name says where it goes (Rooms, Calls or Needs
-            // attention).
+            // spoken name says where it goes (Rooms or Calls).
             from={route.from}
             onOpenPeerProfile={() =>
               setRoute({
@@ -2566,35 +2866,8 @@ function AppContent() {
                 from: route.from,
               })
             }
-            onStartCall={kind => {
-              const peerId = route.peerId;
-              void (async () => {
-                // Asked at the moment of the call, never at launch. A
-                // denied camera downgrades to audio rather than refusing —
-                // an audio call is still a call.
-                const permission = await ensurePermissions(kind === 'video');
-                if (!permission.ok) return;
-                await callController().placeCall(peerId, await nextMsgId(), permission.video);
-              })().catch(() => {
-                // Same refusal contract as the Calls tab above.
-              });
-            }}
-            // The room's small-group call. The roster
-            // comes from the thread's own fold and the SESSION comes from
-            // `startGroupCall` — the cap, the ordering, the invites and the
-            // refusals are all its, and nothing here re-decides any of them.
-            onStartRoomCall={(others, kind) => {
-              const roomId = route.peerId;
-              void (async () => {
-                const permission = await ensurePermissions(kind === 'video');
-                if (!permission.ok) return;
-                await startGroupCall([...others], permission.video, roomId);
-              })().catch(() => {
-                // Refusals (duress, busy, blocked, an unregistered device)
-                // are the coordinator's to raise; the screen it would have
-                // opened simply does not open.
-              });
-            }}
+            onStartCall={kind => startThreadCall(route.peerId, kind)}
+            onStartRoomCall={(others, kind) => startThreadCall(route.peerId, kind, others)}
           />
         )}
 
@@ -2610,16 +2883,18 @@ function AppContent() {
             onSignedOut={() => {
               if (!openingIsCurrent(surfaceOpeningGeneration) ||
                   session.mode !== surfaceSessionMode || routeRef.current.name !== 'profile') return;
-              invalidateWritingSession();
+              session.advanceEpoch();
               setRecoveryIntent(false);
-              setDeletionPending(false);
+              setDeletionCover(null);
               setProfile(null);
               setRoute({ name: 'landing' });
             }}
-            onDeletionPending={() => {
+            // Wherever the person is by then: a stored request must not stay
+            // armed behind an open session.
+            onDeletionPending={cause => {
               if (!openingIsCurrent(surfaceOpeningGeneration) ||
-                  session.mode !== surfaceSessionMode || routeRef.current.name !== 'profile') return;
-              setDeletionPending(true);
+                  session.mode !== surfaceSessionMode || session.mode !== 'real') return;
+              void holdDeletionCover(deletionCoverAfter(cause), surfaceOpeningGeneration);
             }}
           />
         )}
@@ -3018,15 +3293,12 @@ function AppContent() {
           // suite — GroupCallScreen.test.tsx renders the real App to pin it.
           avatarFor={id => groupAvatars.get(id) ?? null}
           roomName={groupRoom?.roomId === groupView.roomId ? groupRoom.name : null}
-          cameraOn={groupCameraOn}
+          cameraOn={groupView.localVideoAvailable !== false && groupCameraOn}
           onToggleMute={() => toggleGroupMute()}
-          // Unconditional, unlike the camera: group calls ship audio only, and
-          // an audio call is exactly the one that needs a way off the earpiece.
-          // Nothing is returned because nothing is fanned — see
-          // `toggleGroupSpeaker`.
+          // Audio routing is available even when the local camera is unavailable.
           onToggleSpeaker={() => void toggleGroupSpeaker()}
           onToggleCamera={
-            groupView.video
+            groupView.video && groupView.localVideoAvailable !== false
               ? async () => {
                   const next = !groupCameraOn;
                   setGroupCameraOn(next);
@@ -3120,7 +3392,7 @@ function AppContent() {
         <View
           testID={deletionPending ? 'account-deletion-pending' : 'account-gone'}
           accessibilityViewIsModal
-          accessibilityLabel={deletionPending ? 'Account deletion needs to finish' :
+          accessibilityLabel={deletionPending ? deletionTitle :
             `Tacendum. ${COPY_GONE.title}. ${COPY_GONE.line}`}
           style={[
             StyleSheet.absoluteFill,
@@ -3137,7 +3409,7 @@ function AppContent() {
               { color: t.color.inkStrong },
             ]}
           >
-            {deletionPending ? 'Account deletion needs to finish' : identityMissing
+            {deletionPending ? deletionTitle : identityMissing
               ? 'This device has lost its identity' : COPY_GONE.title}
           </Text>
           <Text
@@ -3150,11 +3422,23 @@ function AppContent() {
             {freshStartConfirm
               ? 'Starting fresh does not confirm server deletion. The old account may still exist. It permanently erases the rooms and credentials on this device. Your next setup gets a new Tacendum ID. Other linked devices keep their accounts.'
               : deletionPending
-                ? 'Tacendum could not finish confirming deletion and clearing this device. Try again when you’re online. Setup can continue once this is complete.'
+                ? deletionLine
                 : identityMissing
                   ? 'The private identity key is no longer on this device, so these credentials cannot restore it. You can start fresh, then recover a linked account if one is available.'
                   : COPY_GONE.line}
           </Text>
+          {deletionUnfinished?.waitSeconds != null && !freshStartConfirm && (
+            <Text
+              style={[
+                t.type.compactBody,
+                styles.captureCoverLine,
+                { color: t.color.inkMuted },
+              ]}
+              testID="account-deletion-wait"
+            >
+              {COPY_DELETION.wait(deletionUnfinished.waitSeconds)}
+            </Text>
+          )}
           <PrimaryButton
             testID={freshStartConfirm ? 'account-start-fresh-confirm' :
               deletionPending ? 'account-deletion-retry' : 'account-start-fresh'}
@@ -3168,9 +3452,38 @@ function AppContent() {
             }}
             style={{ marginTop: 24 }}
           />
-          {(gone || identityMissing) && deletionPending && !freshStartConfirm && (
+          {freshStartOffered && (
             <TextAction label="Start fresh on this device" testID="account-deletion-abandon"
               onPress={() => setFreshStartConfirm(true)} />
+          )}
+          {keepOffered && (
+            <>
+              <TextAction label="Keep my account" testID="account-deletion-cancel"
+                disabled={deletionBusy}
+                onPress={() => void keepAccountFromCover()} />
+              <Text
+                style={[
+                  t.type.compactBody,
+                  styles.captureCoverLine,
+                  { color: t.color.inkMuted },
+                ]}
+                testID="account-deletion-keep-note"
+              >
+                {COPY_DELETION.keepNote}
+              </Text>
+            </>
+          )}
+          {deletionPending && keepUnchecked && !gone && !freshStartConfirm && (
+            <Text
+              style={[
+                t.type.compactBody,
+                styles.captureCoverLine,
+                { color: t.color.inkMuted },
+              ]}
+              testID="account-deletion-keep-unchecked"
+            >
+              {COPY_DELETION.keepUnchecked}
+            </Text>
           )}
           {freshStartConfirm && (
             <TextAction label="Cancel" onPress={() => setFreshStartConfirm(false)} />
@@ -3249,9 +3562,7 @@ function routeKey(route: Route): string {
   if (route.name === 'peerProfile') {
     return `${route.name}:${route.peerId}${route.via ? `:via:${route.via.groupId}` : ''}`;
   }
-  return route.name === 'thread'
-    ? `${route.name}:${route.peerId}:${route.focusedApprovalQ ?? ''}`
-    : route.name;
+  return route.name === 'thread' ? `${route.name}:${route.peerId}` : route.name;
 }
 
 /**
@@ -3272,7 +3583,6 @@ const DEPTH: Record<Route['name'], number> = {
   chats: 1,
   // A sibling of chats, not a descent: switching tabs slides neither way.
   calls: 1,
-  attention: 2,
   newChat: 2,
   newRoom: 2,
   thread: 2,
@@ -3334,16 +3644,10 @@ export function backDestination(route: Route): Route | null {
       return { name: 'chats' };
     case 'newRoom':
       return { name: 'chats' };
-    case 'attention':
-      return { name: 'chats' };
     case 'thread':
       // A thread respects its origin: opened from the Calls tab, its chevron
       // reads route.from and goes back to calls — back agrees.
-      return route.from === 'calls'
-        ? { name: 'calls' }
-        : route.from === 'attention'
-          ? { name: 'attention' }
-          : { name: 'chats' };
+      return route.from === 'calls' ? { name: 'calls' } : { name: 'chats' };
     case 'profile':
       // The Calls tab has its own profile door: opened there,
       // Back returns there. Unmarked doors are the chat list's, as they

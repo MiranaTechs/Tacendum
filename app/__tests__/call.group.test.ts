@@ -1,3 +1,5 @@
+import { deleteSharedState, readSharedState, writeSharedState } from 'tacendum-crypto';
+import { armedMarker } from '../src/previews';
 import { CALL_CONNECT_TIMEOUT_MS, type GroupCallEnvelope } from '@tacendum/shared';
 import {
   DEPARTED_LEG_TEARDOWN_MS,
@@ -176,6 +178,10 @@ interface Options {
    * (`call.end`) suspends the coordinator AFTER the reducer has collapsed the
    * session to null and BEFORE `releaseGroupCall` — the vulnerable window. */
   beforeSend?: (tcm: string) => Promise<void>;
+  /** The transport REFUSES this frame: the error it rejects with, or
+   * undefined to send it. Refused frames are not recorded as sent. Absent ⇒
+   * every frame sends. */
+  sendRejects?: (peerId: string, tcm: string) => Error | undefined;
   /** Held inside `closeSessionRow`, which runs immediately AFTER
    * `releaseGroupCall`: the other side of the same window. */
   beforeDeleteSession?: () => Promise<void>;
@@ -368,11 +374,15 @@ function harness(opts: Options = {}): Harness {
     transport: {
       sendCallEnvelope: async (peerId, envelope, o) => {
         await opts.beforeSend?.(envelope.tcm);
+        const refused = opts.sendRejects?.(peerId, envelope.tcm);
+        if (refused) throw refused;
         sent.push({ at: clock, peerId, envelope: envelope as never, urgent: o.urgent });
         trace.push(`send(${peerId},${envelope.tcm})`);
       },
       sendGroupCallEnvelope: async (peerId, envelope, o) => {
         await opts.beforeSend?.(envelope.tcm);
+        const refused = opts.sendRejects?.(peerId, envelope.tcm);
+        if (refused) throw refused;
         sent.push({ at: clock, peerId, envelope: envelope as never, urgent: o.urgent });
         trace.push(`send(${peerId},${envelope.tcm})`);
       },
@@ -491,6 +501,11 @@ function harness(opts: Options = {}): Harness {
 }
 
 const created: GroupCallCoordinator[] = [];
+beforeEach(async () => {
+  await writeSharedState('self-user-id', SELF);
+  await writeSharedState('preview-level', 'sender');
+  await writeSharedState('previews-armed', armedMarker(Date.now()));
+});
 afterEach(() => {
   for (const c of created.splice(0)) c.dispose();
 });
@@ -734,6 +749,39 @@ describe("the CXCall's name", () => {
     expect(handle).toBe('');
     expect(displayName).toBe('');
   });
+
+  it.each(['none', 'no lease', 'unreadable', 'no self id', 'sender', 'full'])(
+    '%s controls the room report',
+    async policy => {
+      if (policy === 'none' || policy === 'full') {
+        await writeSharedState('preview-level', policy);
+      } else if (policy === 'no lease') {
+        await deleteSharedState('previews-armed');
+      } else if (policy === 'no self id') {
+        await deleteSharedState('self-user-id');
+      }
+      const read = jest.mocked(readSharedState);
+      const original = read.getMockImplementation()!;
+      if (policy === 'unreadable') {
+        read.mockImplementation(async path => {
+          if (path === 'preview-level') throw new Error('unreadable');
+          return original(path);
+        });
+      }
+      try {
+        const h = harness({
+          displayNames: new Map([[STARTER, 'Ana']]),
+          roomMembers: new Map([[ROOM, [STARTER, SELF, B]]]),
+        });
+        const sid = ulid('SESS2');
+        await h.deliver(STARTER, ginvite({ sid, cid: ulid('CID2'), r: [STARTER, SELF, B] }));
+        const name = policy === 'sender' || policy === 'full' ? 'Ana' : '';
+        expect(h.native.reportIncomingCall).toHaveBeenCalledWith(sid, STARTER, name, name, false);
+      } finally {
+        read.mockImplementation(original);
+      }
+    },
+  );
 
   it('a named starter rings under the stored name', async () => {
     // The companion precondition, so the empty-name test cannot pass because
@@ -1958,8 +2006,12 @@ describe('an Add the room no longer allows', () => {
   it('refuses when the room cannot be read at all', async () => {
     // A fold this device could not perform is not a fold that passed. The cost
     // of refusing is an Add that must be pressed again; the cost of the other
-    // direction is dialling on the strength of a database failure.
-    const h = await roomCall({ roomMembers: new Map([[ROOM, null]]) });
+    // direction is dialling on the strength of a database failure. The room
+    // reads at the Start, which judges the room too, and stops reading before
+    // the Add.
+    const rooms = new Map<string, readonly string[] | null>([[ROOM, [SELF, B]]]);
+    const h = await roomCall({ roomMembers: rooms });
+    rooms.set(ROOM, null);
     await expect(h.co.addParticipant(C)).rejects.toThrow(GroupCallRefusedError);
     await h.co.whenIdle();
     expect(h.sent.some(f => f.peerId === C)).toBe(false);
@@ -2214,17 +2266,22 @@ describe('a step whose session ended while it was suspended', () => {
     // FALSIFYING CASE: drop the sid guard after the fold. C is added to B's
     // roster and dialled, and every assertion below fails.
     const held = latch();
-    let folds = 0;
+    // Held for the ADD's fold only: the Start reads the room too, before its
+    // first dial, and that read must answer.
+    let holdNextFold = false;
     const h = harness({
       roomMembers: new Map([[ROOM, [SELF, B, C]]]),
       beforeRoomMembers: async () => {
-        if (++folds === 1) await held.held;
+        if (!holdNextFold) return;
+        holdNextFold = false;
+        await held.held;
       },
     });
     await h.co.startGroupCall([B], false, ROOM);
     await h.co.whenIdle();
     await connectLeg(h, B);
 
+    holdNextFold = true;
     const add = h.co.addParticipant(C);
     await flush();
 
@@ -2755,6 +2812,45 @@ describe('the wire a leg actually speaks', () => {
     const joins = h.frames('call.gjoin');
     expect(joins.length).toBeGreaterThan(0);
     for (const frame of joins) expect(frame.urgent).toBe(false);
+  });
+});
+
+describe('a roster that names an account this phone sends nothing to', () => {
+  /** What messaging's one-to-one choke point throws for an account this
+   * phone recorded as an AI agent, matched by name as the coordinator does. */
+  function machinePeerError(): Error {
+    const err = new Error('this account is an AI agent; nothing new is sent to it');
+    err.name = 'MachinePeerError';
+    return err;
+  }
+
+  it('the members after it still learn that this phone joined, and that it left', async () => {
+    const h = harness({
+      sendRejects: peerId => (peerId === B ? machinePeerError() : undefined),
+    });
+    const sid = ulid('SMP1');
+    await h.deliver(STARTER, ginvite({ sid, cid: ulid('CMP1'), r: [STARTER, SELF, B, C] }));
+    await h.co.answer();
+    await h.co.whenIdle();
+    expect(h.frames('call.gjoin').map(f => f.peerId)).toEqual([STARTER, C]);
+
+    await h.co.hangup();
+    await h.co.whenIdle();
+    expect(h.frames('call.gleave').map(f => f.peerId)).toEqual([STARTER, C]);
+  });
+
+  it('a failure of any other kind still stops the announcement where it failed', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const h = harness({
+      sendRejects: (peerId, tcm) =>
+        peerId === B && tcm === 'call.gjoin' ? new Error('socket closed') : undefined,
+    });
+    const sid = ulid('SMP2');
+    await h.deliver(STARTER, ginvite({ sid, cid: ulid('CMP2'), r: [STARTER, SELF, B, C] }));
+    await h.co.answer();
+    await h.co.whenIdle();
+    expect(h.frames('call.gjoin').map(f => f.peerId)).toEqual([STARTER]);
+    warn.mockRestore();
   });
 });
 
@@ -5020,10 +5116,11 @@ describe('a CallKit press suspended in session classification', () => {
 
       // The unconditional return swallowed this call entirely: on Answer the
       // CXCall connected with no media because its stored offer was untouched.
-      expect(ordinary).toHaveBeenCalledWith(sid);
       if (press === 'answer') {
+        expect(ordinary).toHaveBeenCalledWith(sid, expect.objectContaining({ ring: null }));
         expect(nativeModule.createAnswer).toHaveBeenCalledWith(sid, SDP, false);
       } else {
+        expect(ordinary).toHaveBeenCalledWith(sid);
         expect(nativeModule.endCall).toHaveBeenCalledWith(sid, 'cancelled');
       }
       // B made classification true, but its ticket was never claimed.
@@ -5102,10 +5199,11 @@ describe('a CallKit press suspended in session classification', () => {
       // handler from ever running — Answer dismissed the call without opening
       // media, End skipped the cancellation the caller is owed.
       expect(nativeModule.endCall).not.toHaveBeenCalledWith(sid, 'failed_media');
-      expect(ordinary).toHaveBeenCalledWith(sid);
       if (press === 'answer') {
+        expect(ordinary).toHaveBeenCalledWith(sid, expect.objectContaining({ ring: null }));
         expect(nativeModule.createAnswer).toHaveBeenCalledWith(sid, SDP, false);
       } else {
+        expect(ordinary).toHaveBeenCalledWith(sid);
         expect(nativeModule.endCall).toHaveBeenCalledWith(sid, 'cancelled');
       }
       expect(await classified.mock.results[0]!.value).toBe('not-ours');
@@ -5190,7 +5288,11 @@ describe('a CallKit press suspended in session classification', () => {
       await flushSeam();
 
       expect(calling.groupCallView()).toBeNull();
-      expect(ordinary).toHaveBeenCalledWith(sid);
+      if (press === 'answer') {
+        expect(ordinary).toHaveBeenCalledWith(sid, expect.objectContaining({ ring: null }));
+      } else {
+        expect(ordinary).toHaveBeenCalledWith(sid);
+      }
       expect(nativeModule.endCall).toHaveBeenCalledWith(sid, oneToOneReason);
     },
   );
@@ -5221,14 +5323,16 @@ describe('a CallKit press suspended in session classification', () => {
       // including the stored 1:1 offer only the ordinary answer can consume.
       events.emit(event, { cid });
       await flushSeam();
+      await ordinary.mock.results[0]?.value;
 
       expect(calling.groupCallView()).toBeNull();
-      expect(ordinary).toHaveBeenCalledWith(cid);
       if (press === 'answer') {
+        expect(ordinary).toHaveBeenCalledWith(cid, expect.objectContaining({ ring: null }));
         expect(calling.callController().state.name).toBe('incoming_answering');
         expect(nativeModule.createAnswer).toHaveBeenCalledWith(cid, SDP, false);
         expect(nativeModule.endCall).not.toHaveBeenCalledWith(cid, 'failed_media');
       } else {
+        expect(ordinary).toHaveBeenCalledWith(cid);
         expect(nativeModule.createAnswer).not.toHaveBeenCalled();
         expect(nativeModule.endCall).toHaveBeenCalledWith(cid, 'cancelled');
       }

@@ -1,0 +1,10 @@
+# Codex settings for the fixture machine
+model = "fixture-model"
+approval_policy = "on-request"
+
+[profiles.fixture]
+model = "fixture-model-small"
+
+[mcp_servers.fixture-tools]
+command = "/usr/local/bin/fixture-tools"
+args = ["serve"]

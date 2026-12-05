@@ -11,7 +11,7 @@ import org.w3c.dom.Element
  * The launcher activity's task shape.
  *
  * `MainActivity` is `singleTask` and exported — it has to be both, it is the
- * launcher entry — and on API 26–29 (minSdk is 26, D8) a singleTask activity
+ * launcher entry — and on API 26–29 (minSdk is 26) a singleTask activity
  * with the DEFAULT task affinity is the StrandHogg-1 shape: another app that
  * declares this package name as its affinity can plant an activity in our
  * task and be brought forward as if it were ours. `android:taskAffinity=""`

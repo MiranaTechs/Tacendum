@@ -37,7 +37,7 @@ import { CliError, EXIT } from './exit.js';
 import { readCredential } from './keychain.js';
 
 // Re-exported so the many existing importers (messaging, msglog, inbound,
-// hooks, setup, hostconfig, tests) keep one import path. New code may import
+// tests) keep one import path. New code may import
 // from './atomic-write.js' directly; keychain.ts MUST (it is what breaks the
 // stores -> keychain -> stores cycle the readCredential import above would
 // otherwise create — see atomic-write.ts's header).
@@ -363,26 +363,25 @@ export class FileStores {
 
   // --- consent grants, the CLIENT's own memory (the consent remediation) ---
   //
-  // The server refuses consent enumeration to everyone, the edge's own
-  // writer included, and the CLI must not fake a server read. But a
-  // client remembering ITS OWN ACTS is the machine_peers pattern, stated in
-  // the consent route's header itself: "a client that wants to render its
-  // own consents keeps its own record of the answers it received". Without
-  // it a human has no way to find a stale edge to revoke — the
-  // undiscoverable-slots problem — and the only remedy for a full cap is
-  // ULIDs remembered by hand. So `consent grant` records the id it granted,
-  // `revoke` removes it, and `consent list` reads the record back AS the
-  // local memory it is (its copy says so). LOCAL ONLY, best-effort, and
-  // honest about both: a grant made from another machine is not here, a
-  // 204 the server quietly dropped over-cap is here anyway — the record is
-  // what this client ASKED, which is exactly what revoke needs.
+  // Records written by builds up to 34; read here, never written. The
+  // server refuses consent enumeration to everyone, the edge's own writer
+  // included, and the CLI must not fake a server read. But a client
+  // remembering ITS OWN ACTS is what the consent route's header itself
+  // describes: "a client that wants to render its own consents keeps its own
+  // record of the answers it received". Without it a human has no way to
+  // find a stale edge to revoke. Earlier builds recorded each id they
+  // granted; `consent revoke` removes it, and `consent list` reads the record
+  // back AS the local memory it is (its copy says so). LOCAL ONLY,
+  // best-effort, and honest about both: a grant made from another machine is
+  // not here, a 204 the server quietly dropped over-cap is here anyway — the
+  // record is what this client ASKED, which is exactly what revoke needs.
 
   private consentGrantsPath(): string {
     return join(this.root, 'consent-grants.json');
   }
 
   /** agentId → epoch ms of this client's own grant. Corrupt file costs the
-   * nicety (the local list), never the capability (grant/revoke still work
+   * nicety (the local list), never the capability (revoke still works
    * blind — the server is the authority; peer-names' policy). */
   loadConsentGrants(): Record<string, number> {
     if (!existsSync(this.consentGrantsPath())) return {};
@@ -399,15 +398,6 @@ export class FileStores {
     }
   }
 
-  recordConsentGrant(agentId: string, grantedAtMs: number): void {
-    const grants = this.loadConsentGrants();
-    // First grant wins the date: a re-grant is idempotent on the server
-    // ('already') and must not re-date the client's memory of when it chose.
-    if (grants[agentId] !== undefined) return;
-    grants[agentId] = grantedAtMs;
-    writeFileAtomic(this.consentGrantsPath(), JSON.stringify(grants), FILE_MODE);
-  }
-
   removeConsentGrant(agentId: string): void {
     const grants = this.loadConsentGrants();
     if (grants[agentId] === undefined) return;
@@ -417,23 +407,20 @@ export class FileStores {
 
   // --- machine peers, the CLIENT's own memory ---
   //
-  // The app's `machine_peers` pattern, ported: a 204 on `crew adopt` is the
-  // server telling THIS owner, about one id, "a machine you paired" —
-  // memory of a disclosure already made to the one party entitled to it,
-  // never enumeration and never a guess (machine.ts holds the rule). The
-  // record is what lets the owner's roster writes carry
-  // `class: 'integration'` (the consent-bootstrap fix), so a stranger's
-  // device can offer the choice before the agent ever speaks. Append-only
-  // like the app's table: a class is birth-permanent, so nothing removes a
-  // row — the CLI has no revoke surface anyway (revoke is the phone's).
+  // Records written by builds up to 34; read here, never written. The app's
+  // `machine_peers` pattern, ported: each row is an id the server confirmed
+  // to THIS owner as "a machine you paired" — memory of a disclosure already
+  // made to the one party entitled to it, never enumeration and never a
+  // guess. A class is birth-permanent, so nothing removes a row.
 
   private machinePeersPath(): string {
     return join(this.root, 'machine-peers.json');
   }
 
-  /** peerId → epoch ms this client first learned it. Corrupt file costs the
-   * nicety (the class on future roster writes), never the capability —
-   * absent is the safe default everywhere the class is read. */
+  /** peerId → epoch ms this client first learned it; a corrupt file reads as
+   * no rows. What this client SENDS does not rely on this reader:
+   * retired-agents.ts reads the same file itself and refuses to send while
+   * it cannot be read, because an unreadable record is not an empty one. */
   loadMachinePeers(): Record<string, number> {
     if (!existsSync(this.machinePeersPath())) return {};
     try {
@@ -447,15 +434,6 @@ export class FileStores {
     } catch {
       return {};
     }
-  }
-
-  recordMachinePeer(peerId: string, learnedAtMs: number): void {
-    const peers = this.loadMachinePeers();
-    // First answer wins the date — a re-adopt answers the same (204) and
-    // must not re-date this client's memory of when it learned.
-    if (peers[peerId] !== undefined) return;
-    peers[peerId] = learnedAtMs;
-    writeFileAtomic(this.machinePeersPath(), JSON.stringify(peers), FILE_MODE);
   }
 }
 
@@ -496,7 +474,7 @@ export class FileIdentityKeyStore extends IdentityKeyStore {
    * deliberately THROWS (EXIT.AUTH / EXIT.ERROR) instead of answering null
    * when a credential is recorded-or-profile-evidenced but unreadable — and
    * that refusal must propagate out of here untouched: catching it into
-   * `false` is precisely the answer that lets `cmdRegister`/`setup` silently
+   * `false` is precisely the answer that lets `cmdRegister` silently
    * replace a live account, which is worse than any failed command.
    */
   exists(): boolean {

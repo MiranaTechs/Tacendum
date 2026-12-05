@@ -1,0 +1,17 @@
+# Codex settings for the fixture machine
+model = "fixture-model"
+approval_policy = "on-request"
+
+notify = ["@@NODE@@", "@@ENTRY@@", "codex-notify-dispatch", "--plan-v1", "eyJ2IjoxLCJhY2NvdW50IjoiZml4dHVyZS1vbmUiLCJwcmV2aW91cyI6W119"] # tacendum: E2EE notify-on-finish (tacendum setup codex)
+
+[profiles.fixture]
+model = "fixture-model-small"
+
+[mcp_servers.fixture-tools]
+command = "/usr/local/bin/fixture-tools"
+args = ["serve"]
+
+[mcp_servers.tacendum]
+# As configured here the tacendum MCP server has no send capability and makes no network calls: it reports the account id and reads the local message log. Its one write is acknowledge, which marks messages read and starts the retention clock that purges those bodies from local disk. Adding --notify-owner to the args registers one send tool, tacendum_notify_owner, which dials the network and can message ONLY the account's bound owner — the recipient is enforced server-side.
+command = "@@NODE@@"
+args = ["@@ENTRY@@", "mcp", "--account", "fixture-one"]

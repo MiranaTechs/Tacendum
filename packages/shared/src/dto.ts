@@ -1584,12 +1584,11 @@ export type UsernameEligibilityResponse = z.infer<typeof UsernameEligibilityResp
  *    1000)`, the same number the rename and claim conditions compare), and
  *    the wire carries `usernameRenamedAt + USERNAME_RENAME_COOLDOWN_SECONDS`
  *    in that same unit; the app converts to its millisecond clock exactly
- *    once, at the module boundary. Since the 2026-10-08 gate pass the
- *    window is the LATER of the group's stamp and the caller's own user-row
- *    stamp (a dissolving unlink carries the stamp onto the member, so the
- *    30-day rule survives the group — the gate pass's ruling).
- *  - `usernameSince` / `emailSince` (2026-10-08 gate pass, taken by
- *    recommendation): the UNIX SECONDS at which the LIVE claim row of that
+ *    once, at the module boundary. The window is the LATER of the group's
+ *    stamp and the caller's own user-row stamp (a dissolving unlink carries
+ *    the stamp onto the member, so the 30-day rule survives the group).
+ *  - `usernameSince` / `emailSince`: the UNIX SECONDS at which the LIVE
+ *    claim row of that
  *    class was written (`createdAt` of the username row — a rename or a
  *    take-back writes a new row; `verifiedAt` of the email row), or `null`
  *    when the group holds none. A device whose local row predates the live

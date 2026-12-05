@@ -201,6 +201,7 @@ beforeEach(async () => {
   api.apiGetPrekeyBundle!.mockResolvedValue({});
   api.apiGetAttachmentUrl!.mockResolvedValue({ downloadUrl: 'https://blobs/get' });
   api.downloadBlob!.mockResolvedValue('Y2lwaGVy');
+  db.putAttachment!.mockResolvedValue(true);
   crypto.decryptEnvelope!.mockReset();
   crypto.encryptText!.mockReset().mockResolvedValue({ msgType: 'ciphertext', payload: 'Q0lQSEVS' });
   crypto.hasSession!.mockReset().mockResolvedValue(true);
@@ -249,4 +250,42 @@ test('a first message whose prekey fetch times out rejects the send and writes n
   expect(db.enqueueOutgoing).not.toHaveBeenCalled();
   expect(db.enqueueOutgoingDeviceFanout).not.toHaveBeenCalled();
   expect(db.insertMessage).not.toHaveBeenCalled();
+});
+
+test.each(['real', 'duress'] as const)('a pending attachment address cannot start a transfer after the session ends (%s)', async nextMode => {
+  const real = jest.requireActual<typeof import('../src/api')>('../src/api');
+  api.apiGetAttachmentUrl!.mockImplementationOnce(real.apiGetAttachmentUrl);
+  api.downloadBlob!.mockImplementation(real.downloadBlob);
+  let release!: (body: { downloadUrl: string }) => void;
+  let reading!: () => void;
+  const bodyStarted = new Promise<void>(resolve => { reading = resolve; });
+  const url = 'https://blobs.invalid/attachment';
+  const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+    if (String(input) === url) {
+      return { ok: true, text: async () => 'Y2lwaGVy' } as Response;
+    }
+    return {
+      ok: true,
+      json: () => {
+        reading();
+        return new Promise(resolve => { release = resolve; });
+      },
+    } as Response;
+  });
+  const msgId = msgIdFor(1);
+  const body = imageBody('att-1');
+  db.getMessage!.mockResolvedValue({ msgId, body, peerId: FRIEND, ts: 1 });
+  try {
+    const retry = messaging.retryAttachment(msgId, 'in', body);
+    await bodyStarted;
+    session.advanceEpoch();
+    session.setMode(nextMode);
+    release({ downloadUrl: url });
+    await retry;
+    await flush();
+    expect(fetch.mock.calls.map(([address]) => String(address))).not.toContain(url);
+    expect(attachmentStates(msgId)).toEqual(['pending']);
+  } finally {
+    fetch.mockRestore();
+  }
 });

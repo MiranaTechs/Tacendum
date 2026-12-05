@@ -1,0 +1,24 @@
+{
+  "theme": "Default",
+  "mcpServers": {
+    "fixture-tools": {
+      "command": "/usr/local/bin/fixture-tools",
+      "args": [
+        "serve"
+      ]
+    }
+  },
+  "hooks": {
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "@@NODE@@ @@ENTRY@@ notify --hook gemini --account fixture-one",
+            "timeout": 10000
+          }
+        ]
+      }
+    ]
+  }
+}

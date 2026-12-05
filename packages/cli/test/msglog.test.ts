@@ -238,3 +238,102 @@ describe('retention (the review\'s "not append-forever")', () => {
     expect(JSON.parse(readFileSync(join(stateDir('ttl'), 'messages-read.json'), 'utf8'))).toEqual({});
   });
 });
+
+/**
+ * A spool row as builds up to 34 wrote it, planted as raw bytes rather than
+ * through `append`: those builds stored a second plaintext field (`detail`,
+ * the longer half of an agent's answer) and two more keys this build has no
+ * reader for (`rm`, a room message id, and `sess`, a host session). This
+ * build still reads and retires such rows, so what has to be proven is about
+ * the FILE: neither plaintext field's bytes remain in the file once the row is
+ * redacted, and the routing fields this build keeps stay with the row.
+ */
+describe('a row written by builds up to 34', () => {
+  const ROOM = '01GRPGRPGRPGRPGRPGRPGRPGRP';
+  const BODY = 'the brief answer about the boiler';
+  const DETAIL = 'the longer answer: valve seven sticks below four bar';
+  const HOST = 'example-host-session';
+
+  /** One raw line, keys in the order those builds wrote them. */
+  function legacyLine(id: string, ts: number): string {
+    return JSON.stringify({
+      id,
+      dir: 'in',
+      peer: PEER_A,
+      ts,
+      tcm: 'grp.msg',
+      text: BODY,
+      read: false,
+      ref: `${PEER_A}.01MMMMMMMMMMMMMMMMMMMMMMMM`,
+      sess: { host: HOST, key: 'example-key', tag: 'example-tag' },
+      grp: ROOM,
+      men: true,
+      ai: true,
+      rm: '01RMRMRMRMRMRMRMRMRMRMRMRM',
+      detail: DETAIL,
+    });
+  }
+
+  /** The spool as those builds left it: 0700 directory, 0600 file, raw lines. */
+  function plant(name: string, ids: string[]): InstanceType<typeof MessageLog> {
+    const log = new MessageLog(name);
+    mkdirSync(stateDir(name), { recursive: true, mode: 0o700 });
+    writeFileSync(log.path, ids.map(id => `${legacyLine(id, Date.now())}\n`).join(''), {
+      mode: 0o600,
+    });
+    return log;
+  }
+
+  function expectBothPlaintextFieldsGone(path: string): void {
+    const onDisk = readFileSync(path, 'utf8');
+    expect(onDisk).not.toContain(BODY);
+    expect(onDisk).not.toContain(DETAIL);
+    expect(onDisk).not.toContain('"detail"');
+    expect(onDisk).not.toContain(HOST);
+    expect(onDisk).not.toContain('"sess"');
+    expect(onDisk).not.toContain('"rm"');
+  }
+
+  function expectRoutingKept(row: MessageRecord | undefined): void {
+    expect(row?.text).toBe('');
+    expect(row?.red).toBe(true);
+    // The byte count is the body that was shown, not the body plus its detail.
+    expect(row?.bytes).toBe(Buffer.byteLength(BODY, 'utf8'));
+    expect(row?.ref).toBe(`${PEER_A}.01MMMMMMMMMMMMMMMMMMMMMMMM`);
+    expect(row?.grp).toBe(ROOM);
+    expect(row?.men).toBe(true);
+    expect(row?.ai).toBe(true);
+  }
+
+  it('a peek shows the unread body and leaves both plaintext fields where they are', () => {
+    const id = '01HXLEGACYLEGACYLEGACY0001';
+    const log = plant('legacy-peek', [id]);
+    const shown = takeInbox(log, { limit: 0, unread: false, peek: true });
+    expect(shown.map(r => [r.id, r.text, r.read])).toEqual([[id, BODY, false]]);
+    // Nothing consumed it, so neither retention pass may touch it.
+    expect(log.applyRetention().redacted).toBe(0);
+    expect(log.purge().redacted).toBe(0);
+    const onDisk = readFileSync(log.path, 'utf8');
+    expect(onDisk).toContain(BODY);
+    expect(onDisk).toContain(DETAIL);
+    expect(log.read()[0]?.read).toBe(false);
+  });
+
+  it('timed redaction takes both plaintext fields off the disk and keeps the routing', () => {
+    const id = '01HXLEGACYLEGACYLEGACY0002';
+    const log = plant('legacy-timed', [id]);
+    log.markRead([id], Date.now() - REDACT_AFTER_MS - 1000); // consumed >24h ago
+    expect(log.applyRetention().redacted).toBe(1);
+    expectBothPlaintextFieldsGone(log.path);
+    expectRoutingKept(log.read()[0]);
+  });
+
+  it('a forced purge after a read takes both plaintext fields off the disk at once', () => {
+    const id = '01HXLEGACYLEGACYLEGACY0003';
+    const log = plant('legacy-forced', [id]);
+    expect(takeInbox(log, { limit: 0, unread: false, peek: false })[0]?.text).toBe(BODY);
+    expect(log.purge().redacted).toBe(1);
+    expectBothPlaintextFieldsGone(log.path);
+    expectRoutingKept(log.read()[0]);
+  });
+});

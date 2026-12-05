@@ -25,6 +25,8 @@ import {
   PickDenied,
   PickTooLarge,
   pickImageFile,
+  releasePickedImageFile,
+  withPhotoPick,
 } from '../media';
 import { ID_LENGTH, idAttempt, idProblem } from '../peerId';
 import { sanitizeDisplayName, spellId } from '../person';
@@ -75,9 +77,8 @@ interface Props {
  * Every pin-neutral string on this screen. (The username class's words live
  * in its own deck and are chosen at render time, only under its pin.)
  *
- * EXPORTED, and for one reason: `ProfileScreen` shows the same QR under the
- * same words, so it reads `qrShow` / `qrHide` from here rather than spelling
- * a second literal that matches until someone rewords one of them.
+ * The profile and start screens share `qrShow` and `qrHide` so they offer
+ * the same words for showing and hiding the QR code.
  */
 export const COPY = {
   title: 'Open a room',
@@ -204,7 +205,7 @@ export const COPY = {
     `This device has sent today’s ${n} searches. Searches are shared by your linked devices and reset at midnight UTC.`,
   // The self clause (D1, 2026-10-08) is said by the shared email deck's
   // last line (ACCOUNTS_COPY.discoverExplain), which this sheet appends —
-  // once, not twice (the gate pass: the lead carried it too and the sheet
+  // once, not twice (the lead carried it too and the sheet
   // read the same rule in two consecutive lines).
   missInfoLeadEmail:
     'A miss can mean the email isn’t on Tacendum, its owner hasn’t chosen to be found or is recovering their account — or your searches for today are used up.',
@@ -862,8 +863,14 @@ export function StartChatScreen({
     setPicking(true);
     void (async () => {
       try {
-        const file = await pickImageFile('library');
-        const peerId = await qr.readIdFromImage(file.uri, profile.userId);
+        const peerId = await withPhotoPick(async () => {
+          const file = await pickImageFile('library');
+          try {
+            return await qr.readIdFromImage(file.uri, profile.userId);
+          } finally {
+            await releasePickedImageFile(file.uri);
+          }
+        });
         // The field, not the chat, under the camera's rules.
         setDraft(groupId(peerId));
         setDraftSource('qr');

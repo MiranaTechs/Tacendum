@@ -51,7 +51,7 @@ interface Props {
  *  - `emailLinked: false` beside a verified local row is a PHANTOM — the
  *    address was removed from another device — cleared once, and said;
  *  - `emailLinked: true` beside a verified local row WRITTEN BEFORE the
- *    account's live email row (`emailSince`, the gate pass 2026-10-08) is
+ *    account's live email row (`emailSince`) is
  *    the same phantom: a sibling removed the address and linked another,
  *    and the switch here would have moved that other address's consent —
  *    cleared once, said, and the held-elsewhere state follows;
@@ -288,7 +288,7 @@ export function AccountEmailScreen({ onBack }: Props) {
         // too — the 403 is about the caller's account (its one email may
         // already be linked, from any of its devices), the 429s about the
         // caller's own budgets: the minute's burst, or the day's allowance
-        // (told apart by Retry-After, the gate pass 2026-10-08).
+        // (told apart by Retry-After).
         setError(
           outcome === 'failed'
             ? ACCOUNTS_COPY.failed
@@ -394,7 +394,7 @@ export function AccountEmailScreen({ onBack }: Props) {
   // THE PHANTOM ROW: this device says "linked", the account says no email —
   // it was removed from another device — or says a DIFFERENT email, linked
   // after this row was written (the live row's `emailSince` later than the
-  // row's `verifiedAt` beyond the skew allowance; the gate pass): a sibling
+  // row's `verifiedAt` beyond the skew allowance): a sibling
   // removed this address and linked its own, and the switch here would
   // have moved that one. Cleared once per mount, and only on an answer
   // asked AFTER the row was written (an older in-flight answer cannot know

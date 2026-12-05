@@ -17,7 +17,7 @@ import { setupDecoy } from '../decoy';
 import * as db from '../db';
 import { DEVICE_NOUN } from '../deviceNoun';
 import {
-  FIELD_VALUES,
+  FIELD_VALUES, defaultFieldModeDeps,
   fieldModeActive,
   fieldModeDuressRows,
   recordFieldModeDuressRows,
@@ -29,7 +29,13 @@ import { LINKING_COPY } from '../linkingCopy';
 import * as lock from '../lock';
 import { LOSS_COPY } from '../lossCopy';
 import { messageSoundEnabled, setMessageSound } from '../messageSound';
-import { previewLevel, setPreviewLevel, type PreviewLevel } from '../previews';
+import {
+  armPreviews,
+  previewLevel,
+  setPreviewLevel,
+  withPreviewsDisarmed,
+  type PreviewLevel,
+} from '../previews';
 import { readReceiptsEnabled, setReadReceipts } from '../readReceipts';
 import {
   setTypingIndicators,
@@ -51,8 +57,9 @@ import { useTheme } from '../theme';
 import { USERNAME_UI_ENABLED } from '../usernameUi';
 import { PRIVACY_URL, SOURCE_URL, TERMS_URL, VERSION_LABEL } from '../version';
 import { ChoiceRow } from '../ui/ChoiceRow';
-import { WritingConnection } from '../ui/WritingConnection';
 import { InfoDisclosure } from '../ui/InfoDisclosure';
+import { LEGACY_AGENTS_COPY, LegacyAgentsSection } from '../ui/LegacyAgentsSection';
+import { hasLeftovers } from '../legacyAgents';
 import { PinPad } from '../ui/PinPad';
 import {
   InlineError,
@@ -132,11 +139,6 @@ const COPY = {
       id: 'appearance',
       title: 'Appearance',
       summary: 'Light, dark or automatic',
-    },
-    {
-      id: 'writing',
-      title: 'Writing assistant',
-      summary: 'Choose how you rewrite and translate',
     },
     {
       id: 'about',
@@ -538,8 +540,19 @@ export type SettingsSection =
   | 'chats'
   | 'notifications'
   | 'appearance'
-  | 'writing'
+  | 'agents'
   | 'about';
+
+/**
+ * What earlier versions set up with AI agents. A category only while
+ * something is left to act on (legacyAgents.hasLeftovers), placed above
+ * About; it leaves the home list once everything is undone.
+ */
+const AGENTS_CATEGORY = {
+  id: 'agents',
+  title: LEGACY_AGENTS_COPY.title,
+  summary: LEGACY_AGENTS_COPY.summary,
+} as const;
 
 type Flow =
   | { step: 'menu' }
@@ -609,6 +622,24 @@ export function SettingsScreen({
   const [section, setSection] = useState<SettingsSection | null>(
     initialSection ?? null,
   );
+  /** Whether the "Old AI connections" category is on the home list. */
+  const [showAgents, setShowAgents] = useState(false);
+  const agentsCheck = useRef(0);
+  const recheckAgents = useCallback(() => {
+    const owner = ++agentsCheck.current;
+    void hasLeftovers().then(
+      found => {
+        if (agentsCheck.current === owner) setShowAgents(found);
+      },
+      () => undefined,
+    );
+  }, []);
+  useEffect(() => {
+    recheckAgents();
+    return () => {
+      agentsCheck.current += 1;
+    };
+  }, [recheckAgents]);
   const scrollRef = useRef<ScrollView>(null);
   const [value, setValue] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -858,6 +889,7 @@ export function SettingsScreen({
         }
         // disable
         await lock.disable();
+        await armPreviews().catch(() => undefined);
         // Never from a duress session: this would delete the decoy world out
         // from under the active session (and the real user's configuration).
         if (session.mode === 'real') await db.clearDecoyState();
@@ -899,7 +931,7 @@ export function SettingsScreen({
         // Decoy FIRST: the lock must never come up guarding a world whose
         // decoy half failed to generate.
         await setupDecoy();
-        await lock.setup(flow.code);
+        await withPreviewsDisarmed(() => lock.setup(flow.code));
         await lock.setAutolock(autolockSec);
         setEnabled(true);
         session.setLockUi({ enabled: true, autolockSec });
@@ -1155,7 +1187,16 @@ export function SettingsScreen({
       await persist(
         'fieldmode',
         async () => {
-          applyRows(await setFieldMode(next, fieldState));
+          let sweepPrivate = next;
+          applyRows(await setFieldMode(next, fieldState, {
+            ...defaultFieldModeDeps,
+            applyPreviewLevel: level => {
+              // Sweep on activation, not when restoring the previous settings.
+              const sweep = sweepPrivate;
+              sweepPrivate = false;
+              return setPreviewLevel(level, sweep);
+            },
+          }));
         },
         () => {
           setPreview(previous.preview);
@@ -1181,8 +1222,15 @@ export function SettingsScreen({
         ? COPY.confirmPrompt
         : COPY.enterPrompt;
 
+  const categories = showAgents
+    ? [
+        ...COPY.categories.filter(item => item.id !== 'about'),
+        AGENTS_CATEGORY,
+        ...COPY.categories.filter(item => item.id === 'about'),
+      ]
+    : COPY.categories;
   const sectionCopy = section
-    ? COPY.categories.find(item => item.id === section)
+    ? [...COPY.categories, AGENTS_CATEGORY].find(item => item.id === section)
     : undefined;
   const headerTitle =
     flow.step === 'licenses'
@@ -1221,7 +1269,7 @@ export function SettingsScreen({
         <View style={[styles.column, { maxWidth: t.layout.contentMax }]}>
           {flow.step === 'menu' && section === null ? (
             <SettingsSheet>
-              {COPY.categories.map((item, index) => (
+              {categories.map((item, index) => (
                 <React.Fragment key={item.id}>
                   {index > 0 ? <RowRule /> : null}
                   <MenuRow
@@ -1640,13 +1688,8 @@ export function SettingsScreen({
             </SettingsSheet>
           ) : null}
 
-          {flow.step === 'menu' && section === 'writing' ? (
-            <View style={styles.detailStart}>
-              <WritingConnection
-                showHeading={false}
-                onDone={() => changeSection(null)}
-              />
-            </View>
+          {flow.step === 'menu' && section === 'agents' ? (
+            <LegacyAgentsSection onChanged={recheckAgents} />
           ) : null}
 
           {flow.step === 'menu' && section === 'about' ? (

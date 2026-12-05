@@ -88,7 +88,6 @@ const CATEGORY_SECTIONS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['settings-category-chats', ['ROOMS', 'CALLS']],
   ['settings-category-notifications', []],
   ['settings-category-appearance', []],
-  ['settings-category-writing', []],
   ['settings-category-about', []],
 ];
 

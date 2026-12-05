@@ -3,6 +3,7 @@
 // call BARREL rather than from `call/controller`, which is the boundary
 // `src/call/index.ts` re-exported the class to keep.
 import type { CallRefusedError } from './call';
+import type { GroupCallRefusedError } from './call/group';
 
 /**
  * WHY A CALL DID NOT HAPPEN.
@@ -21,8 +22,8 @@ import type { CallRefusedError } from './call';
  * 'peer is blocked' for a log, and the class stays the contract while the
  * sentence below is what the screen shows.
  *
- * The sentences avoid device-specific nouns. "Settings" is the app's own
- * screen on both platforms.
+ * The sentences avoid device-specific nouns. The microphone action opens
+ * the app's permissions in system Settings.
  */
 export const CALL_REFUSAL = {
   /**
@@ -36,7 +37,17 @@ export const CALL_REFUSAL = {
   blocked: 'You blocked them. Unblock them from their profile to call.',
   identityChanged:
     'Their safety number changed. Compare it on their profile before you call.',
+  /** The read-only conversation's own words, for the same reason. */
+  aiAgent: 'Tacendum no longer works with AI agents, so this conversation is read-only.',
+  unavailable: 'Couldn’t start the call. Check your connection and try again.',
+  roomBlocked: 'You blocked someone in this call. Unblock them before you try again.',
+  roomChanged: 'Someone is no longer available for this Room call. Try again.',
 } as const;
+
+export type CallStartRefusal = {
+  message: string;
+  openSettings?: true;
+};
 
 /**
  * The sentence for a thrown refusal's reason.
@@ -49,4 +60,15 @@ export const CALL_REFUSAL_FOR: Record<CallRefusedError['reason'], string> = {
   blocked: CALL_REFUSAL.blocked,
   identity_changed: CALL_REFUSAL.identityChanged,
   busy: CALL_REFUSAL.busy,
+  ai_agent: CALL_REFUSAL.aiAgent,
+};
+
+export const ROOM_CALL_REFUSAL_FOR: Record<GroupCallRefusedError['reason'], string> = {
+  duress: CALL_REFUSAL.unavailable,
+  blocked: CALL_REFUSAL.roomBlocked,
+  busy: CALL_REFUSAL.busy,
+  credentials: CALL_REFUSAL.unavailable,
+  not_registered: CALL_REFUSAL.unavailable,
+  not_member: CALL_REFUSAL.roomChanged,
+  ai_agent: CALL_REFUSAL.roomChanged,
 };

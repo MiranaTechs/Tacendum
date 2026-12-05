@@ -23,6 +23,7 @@ import {
   type CallMetricReport,
 } from '@tacendum/shared';
 import { MAX_ATTACHMENT_BYTES } from '@tacendum/shared';
+import { z } from 'zod';
 import { API_BASE } from './config';
 import { currentToken, reauthenticate } from './reauth';
 import { session } from './session';
@@ -83,17 +84,21 @@ export class ApiTimeoutError extends Error {
 
 /**
  * Run `work` with an AbortSignal that fires at the deadline; the timer is
- * cleared the moment the work settles, so a request that answers leaves no
- * handle behind. Abort surfaces as `ApiTimeoutError` whatever the platform's
- * own abort error looks like (RN throws a DOMException-shaped `AbortError`;
- * the whatwg polyfill under jest throws a plain Error).
+ * cleared the moment the work settles. A deadline surfaces as
+ * `ApiTimeoutError`; an explicit withdrawal preserves the cancellation error.
  */
 async function withDeadline<T>(
   timeoutMs: number,
   work: (signal: AbortSignal) => Promise<T>,
+  active?: Set<AbortController>,
 ): Promise<T> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  active?.add(controller);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   // A deadline must never be what keeps a process alive: on Node (jest)
   // `setTimeout` returns a handle that holds the event loop open, and a
   // request some test abandoned mid-flight would then hold the whole run
@@ -104,10 +109,11 @@ async function withDeadline<T>(
   try {
     return await work(controller.signal);
   } catch (err) {
-    if (controller.signal.aborted) throw new ApiTimeoutError(timeoutMs);
+    if (timedOut) throw new ApiTimeoutError(timeoutMs);
     throw err;
   } finally {
     clearTimeout(timer);
+    active?.delete(controller);
   }
 }
 
@@ -178,8 +184,8 @@ export class ApiRequestError extends Error {
     message: string,
     readonly status: number,
     readonly code?: string,
-    /** The server's `Retry-After` in whole seconds, when a 429 carried one
-     * (the gate pass, 2026-10-08): the per-device burst window answers
+    /** The server's `Retry-After` in whole seconds, when a 429 carried one:
+     * the per-device burst window answers
      * with seconds, the per-account DAILY allowance with hours — the two
      * the request step must tell apart to say the right sentence. Null
      * when absent or unreadable. Self-keyed answers only: no address-shaped
@@ -189,6 +195,36 @@ export class ApiRequestError extends Error {
     super(message);
     this.name = 'ApiRequestError';
   }
+}
+
+/**
+ * `DELETE /v1/account`'s refusal for an owner whose account still has
+ * machines: status 409, code `crew_not_empty`. The code is not in the shared
+ * error enum (the server says so beside the refusal), so the strict parse
+ * every error body goes through drops it; this app-side shape reads it from
+ * the same body. The detail names how many machines the server counts.
+ */
+const CrewNotEmptyBody = z.object({
+  error: z.object({
+    code: z.literal('crew_not_empty'),
+    detail: z.string().max(1000),
+  }),
+});
+
+/** Whether an error is account deletion's refusal for an account that still
+ * has machines. Matched by name and code, like every API error check here. */
+export function isCrewNotEmpty(err: unknown): boolean {
+  const e = err as { name?: string; code?: string } | null;
+  return e?.name === 'ApiRequestError' && e.code === 'crew_not_empty';
+}
+
+/** How many machines the server counted in that refusal's detail, or null
+ * when the detail does not say. */
+export function crewCountFromDetail(detail: string): number | null {
+  const match = /crew with (\d+) adopted member/.exec(detail);
+  if (!match) return null;
+  const count = Number(match[1]);
+  return Number.isSafeInteger(count) ? count : null;
 }
 
 const apiAuthRenewedListeners = new Set<() => void>();
@@ -217,7 +253,14 @@ function notifyApiAuthRenewed(listeners: readonly (() => void)[]): void {
 async function request(
   method: string,
   path: string,
-  opts: { body?: unknown; token?: string; allowStatus?: number[] } = {},
+  opts: {
+    body?: unknown;
+    token?: string;
+    allowStatus?: number[];
+    /** "Keep my account"'s `GET /v1/me` (see `apiConfirmAccount`). Honoured
+     * for that route and method only. */
+    accountProbe?: boolean;
+  } = {},
 ): Promise<Response> {
   // The bearer this attempt presents. Starts as the caller's token and is
   // replaced — once — by a freshly minted one.
@@ -228,13 +271,18 @@ async function request(
   // completion from reaching a newly armed replacement callback at all.
   const authRenewedSnapshot = [...apiAuthRenewedListeners];
   const accountGeneration = accountRequestGeneration();
+  // The one other request that may leave while account requests are held for
+  // a pending deletion: the probe that shows the account is still live
+  // before its deletion is forgotten. It is never renewed (below).
+  const heldAccountProbe =
+    opts.accountProbe === true && method === 'GET' && path === '/v1/me';
   const assertAccountCurrent = () => {
     // Deletion must still reach its own route. Every other authenticated
     // request belongs to the identity that began it, including a delayed
     // 200 or a 401 arriving after a NEW identity has already registered.
     if (session.mode === 'duress' || (opts.token !== undefined && (
       accountGeneration !== accountRequestGeneration() ||
-      (accountRequestsSuspended() && path !== '/v1/account')
+      (accountRequestsSuspended() && path !== '/v1/account' && !heldAccountProbe)
     ))) throw new TypeError('Network request failed');
   };
   // ONE retry, never a loop. A second 401 on a token minted seconds ago is a
@@ -289,6 +337,9 @@ async function request(
       // carry no token, so re-auth can never recurse into itself through here.
       opts.token !== undefined &&
       attempt === 0 &&
+      // The account probe asks about the bearer it was given; renewing it
+      // would answer a different question.
+      !heldAccountProbe &&
       // A caller that explicitly asked to SEE a 401 is diagnosing the
       // credential (the WS probe does exactly that); healing it underneath
       // them would hand back a 200 while the socket still holds the dead token.
@@ -314,14 +365,25 @@ async function request(
     if (!res.ok && !opts.allowStatus?.includes(res.status)) {
       let detail = `${res.status}`;
       let code: string | undefined;
+      // The body is read ONCE: a response body can be consumed only once,
+      // and both shapes below are tried against the same value.
+      let body: unknown;
       try {
-        const parsed = ApiError.safeParse(await res.json());
-        if (parsed.success) {
-          code = parsed.data.error.code;
-          detail = `${parsed.data.error.detail}`;
-        }
+        body = await res.json();
       } catch {
         // non-JSON error body; status alone will do
+        body = undefined;
+      }
+      const parsed = ApiError.safeParse(body);
+      if (parsed.success) {
+        code = parsed.data.error.code;
+        detail = `${parsed.data.error.detail}`;
+      } else {
+        const crew = CrewNotEmptyBody.safeParse(body);
+        if (crew.success) {
+          code = crew.data.error.code;
+          detail = crew.data.error.detail;
+        }
       }
       const retryRaw =
         typeof res.headers?.get === 'function' ? res.headers.get('retry-after') : null;
@@ -386,6 +448,36 @@ export async function apiProbeSession(token: string): Promise<number> {
     if (err instanceof ApiRequestError) return err.status;
     throw err;
   }
+}
+
+/** `GET /v1/me`'s answer: the account the presented session belongs to. */
+const AccountProbeResponse = z.object({ userId: z.string().min(1) });
+
+/**
+ * Whether the account behind `token` is live right now, for "Keep my
+ * account": the ID `GET /v1/me` answers for, or null when the server refuses
+ * the bearer (401). Anything else (no answer, a 429, a 5xx, a body without an
+ * ID) throws, and proves nothing.
+ *
+ * The sign-in that names the account answers from a read that is not
+ * strongly consistent, so just after a deletion it can still answer for the
+ * same ID. This route goes through the ordinary bearer check, whose session
+ * and account reads are strongly consistent: a session whose account is gone
+ * is refused there.
+ *
+ * It is sent while account requests are held for the pending deletion, the
+ * only request besides the deletion itself that may be, and a 401 is
+ * returned as it is, never renewed. A later hold or a duress session refuses
+ * it like any other request.
+ */
+export async function apiConfirmAccount(token: string): Promise<string | null> {
+  const res = await request('GET', '/v1/me', {
+    token,
+    allowStatus: [401],
+    accountProbe: true,
+  });
+  if (res.status === 401) return null;
+  return parseDto(AccountProbeResponse, 'AccountProbeResponse', await res.json()).userId;
 }
 
 export async function apiPostCallMetric(
@@ -605,39 +697,8 @@ export async function apiRegisterFcmToken(
 }
 
 /**
- * Adopt a paired machine into this account's crew — `POST /v1/crew/adopt`.
- *
- * OWNER-called, and this app is the owner: adoption is an admission decision,
- * and the server refuses it from any integration however prompted (an
- * injectable node can never be an admission authority — handlers/crew.ts).
- * 204 covers adopted AND already-adopted, indistinguishably; the collapsed
- * `not_integration_owner` refusal covers not-a-machine, someone-else's, and
- * someone-else's-crew, also indistinguishably — the route refuses to be an
- * ownership oracle and the screen must not pretend otherwise.
- */
-export async function apiCrewAdopt(token: string, member: string): Promise<void> {
-  await request('POST', '/v1/crew/adopt', { body: { member }, token });
-}
-
-/**
- * Write the directed consent edge (caller → agent) — `POST /v1/consent`. The human's own act of choosing to
- * share with one agent; the server's send/inbox/typing predicates enforce it.
- *
- * THE 204 IS UNIFORM and this client must claim no more than it says:
- * the same 204 answers a stored edge, an already-stored one, an id that names
- * nothing, a non-integration id, and an over-cap write that was SILENTLY
- * DROPPED. Success and over-cap are indistinguishable on the wire — by rule
- * — so the caller records its own decision locally (the only place it knows
- * it tried) and NEVER treats the 204 as proof the agent can now hear it. The
- * app must never probe the route to learn otherwise: there is no read route,
- * deliberately.
- */
-export async function apiConsentWrite(token: string, agent: string): Promise<void> {
-  await request('POST', '/v1/consent', { body: { agent }, token });
-}
-
-/**
- * Delete the edge — `DELETE /v1/consent/{agentId}`. Revocation IS deletion:
+ * Delete the sharing edge this user gave an agent — `DELETE
+ * /v1/consent/{agentId}`. Revocation IS deletion:
  * the agent's next frame to this human, and this human's next to it, are
  * refused. The same uniform 204 whether or not an edge existed,
  * so "refusing writes nothing" is honest — the app records 'refused' locally
@@ -650,8 +711,8 @@ export async function apiConsentDelete(token: string, agent: string): Promise<vo
 /**
  * Revoke a machine this account paired — `DELETE /v1/integrations/{userId}`.
  * Retires the machine's key permanently (its identity can never sign in
- * again); the same collapsed 403 as adoption for anything that is not a
- * machine this account owns.
+ * again); one collapsed 403 for anything that is not a machine this account
+ * owns.
  */
 export async function apiIntegrationRevoke(token: string, userId: string): Promise<void> {
   await request('DELETE', `/v1/integrations/${userId}`, { token });
@@ -962,8 +1023,8 @@ export async function apiUsernameEligibility(token: string): Promise<UsernameEli
 
 /** What one `GET /v1/identifiers/state` attempt resolved to. The ONE DTO
  * wrapper that reports its own outcome instead of throwing, because the
- * route's ABSENCE is a legitimate answer this build must handle: today's
- * production server (fef7a0dc) has no such route, API Gateway answers the
+ * route's ABSENCE is a legitimate answer this build must handle: on a
+ * server that has no such route, API Gateway answers the
  * routeKey miss with a 404, and the caller then falls back to the
  * eligibility read. 'refused' is every other http-level answer (the frozen
  * 403 above all — never a connection problem); 'failed' is a transport
@@ -1186,6 +1247,21 @@ export async function apiGetAttachmentUrl(
   return parseDto(GetAttachmentResponse, 'GetAttachmentResponse', await res.json());
 }
 
+const activeBlobTransfers = new Set<AbortController>();
+
+export function abortBlobTransfers(): void {
+  for (const controller of activeBlobTransfers) controller.abort();
+  activeBlobTransfers.clear();
+}
+
+function withBlobDeadline<T>(
+  bytes: number,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  if (session.mode === 'duress') return Promise.reject(new TypeError('Network request failed'));
+  return withDeadline(blobTimeoutMs(bytes), work, activeBlobTransfers);
+}
+
 /**
  * Blob transfer against presigned URLs (NOT the API origin — no bearer token;
  * the URL itself is the credential). The body is the base64 TEXT of the
@@ -1195,7 +1271,7 @@ export async function apiGetAttachmentUrl(
 export async function uploadBlob(url: string, bodyB64: string): Promise<void> {
   // Size-scaled (see REQUEST_TIMEOUT_MS): the body is in hand, so the
   // deadline is exact for what is being pushed.
-  const res = await withDeadline(blobTimeoutMs(bodyB64.length), signal =>
+  const res = await withBlobDeadline(bodyB64.length, signal =>
     fetch(url, {
       method: 'PUT',
       headers: { 'content-type': 'application/octet-stream' },
@@ -1218,7 +1294,7 @@ export async function downloadBlob(
   url: string,
   expectedBytes: number = MAX_BLOB_B64_LENGTH,
 ): Promise<string> {
-  return withDeadline(blobTimeoutMs(expectedBytes), async signal => {
+  return withBlobDeadline(expectedBytes, async signal => {
     const res = await fetch(url, { signal });
     if (!res.ok)
       throw new ApiRequestError(

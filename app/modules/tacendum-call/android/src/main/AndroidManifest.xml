@@ -119,9 +119,10 @@
             android:foregroundServiceType="phoneCall|microphone|camera" />
 
         <!--
-          Answer and Decline from the ring's own buttons. NOT exported: an
-          exported receiver here would let any app on the device answer or
-          decline this device's calls.
+          Handles Decline from the ring's own button; the ring's Answer opens
+          the app's launcher activity directly. NOT exported: an exported
+          receiver here would let any app on the device decline this device's
+          calls.
         -->
         <receiver
             android:name="com.miranatechnologies.tacendum.call.CallActionReceiver"

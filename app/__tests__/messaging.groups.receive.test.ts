@@ -14,9 +14,8 @@
  *
  * What this file proves:
  *  - photo / file / voice / location / reply / edit / retraction / reaction
- *    all land in a room THROUGH THE SAME BRANCHES as 1:1 — plus the source
- *    scan asserting the absence of duplicated switch arms, because two
- *    copies pass tests and then drift (it has shipped twice);
+ *    use the same receive branches for direct and Room messages. The
+ *    structure test verifies that each content arm exists once;
  *  - two members reacting to one message are two visible rows;
  *  - a forged `del` from member M naming author A's message is refused AND
  *    does not suppress A's genuine retraction (the writer-keyed park);
@@ -61,6 +60,7 @@ jest.mock('../src/ws', () => {
     stop() {
       calls.stop();
     }
+    suspend() {}
     send(frame: unknown) {
       return calls.send(frame) as boolean;
     }
@@ -86,9 +86,22 @@ jest.mock('../src/decoy', () => ({
   syncDecoyProfile: jest.fn(async () => undefined),
 }));
 
+jest.mock('../src/background', () => ({
+  ...jest.requireActual('../src/background'),
+  announceIncoming: jest.fn(),
+}));
+
+jest.mock('../src/messageSound', () => ({
+  ...jest.requireActual('../src/messageSound'),
+  chimeForArrival: jest.fn(),
+}));
+
 import { foldRoster, effectiveDisappearSec, verdictFor } from '@tacendum/shared/group-fold';
+import { AppState, NativeModules, Platform } from 'react-native';
+import { announceIncoming } from '../src/background';
 import * as db from '../src/db';
 import { MENTION_MARK, previewFor } from '../src/envelope';
+import { chimeForArrival, clearFocusedConversation, setFocusedConversation } from '../src/messageSound';
 import { messaging } from '../src/messaging';
 import { session } from '../src/session';
 
@@ -124,16 +137,20 @@ const crypto = jest.requireMock('tacendum-crypto') as {
   __keychain: Map<string, string>;
   decryptEnvelope: jest.Mock;
   encryptText: jest.Mock;
+  blobDecrypt: jest.Mock;
   hasSession: jest.Mock;
+  readInbox: jest.Mock;
+  clearInboxEntry: jest.Mock;
 };
 const api = jest.requireMock('../src/api') as {
   apiGetAttachmentUrl: jest.Mock;
+  downloadBlob: jest.Mock;
 };
 const ws = (
   jest.requireMock('../src/ws') as {
     __ws: {
-      handlers: { frame?: (f: unknown) => void };
-      calls: { send: jest.Mock };
+      handlers: { frame?: (f: unknown) => void; state?: (s: string) => void };
+      calls: { send: jest.Mock; start: jest.Mock };
     };
   }
 ).__ws;
@@ -178,7 +195,7 @@ const mid = (seed: string): string => pad('M' + seed.toUpperCase());
 
 let wireN = 0;
 async function flush(): Promise<void> {
-  for (let i = 0; i < 50; i++) await Promise.resolve();
+  for (let i = 0; i < 150; i++) await Promise.resolve();
 }
 
 /** Decrypts to `text` and runs the full inbound path. Returns the wire id. */
@@ -265,6 +282,8 @@ beforeEach(async () => {
   crypto.decryptEnvelope.mockReset();
   crypto.hasSession.mockReset();
   crypto.hasSession.mockResolvedValue(true);
+  crypto.readInbox.mockResolvedValue([]);
+  crypto.clearInboxEntry.mockClear();
   ws.calls.send.mockClear();
   api.apiGetAttachmentUrl.mockReset();
   api.apiGetAttachmentUrl.mockRejectedValue(new Error('network in test'));
@@ -308,6 +327,862 @@ describe('the harness itself', () => {
   });
 });
 
+test.each([1, 2])('retries an open socket’s outbox after %i failed reads', async failures => {
+  jest.useFakeTimers();
+  try {
+    const msgId = mid('RETRY');
+    await db.enqueueEnvelopeOnly({ to: BEN, msgId, msgType: 'ciphertext', payload: 'AAAA' });
+    const execute = sqlite.__sqlite.instances.get('tacendum.sqlite')!.execute;
+    const run = execute.getMockImplementation()!;
+    let reads = 0;
+    execute.mockImplementation(async (sql, ...args) => {
+      if (String(sql).includes('FROM outbox ORDER BY priority DESC') && ++reads <= failures) {
+        throw new Error('outbox unavailable');
+      }
+      return run(sql, ...args);
+    });
+    const sends = () => ws.calls.send.mock.calls.map(([frame]) => frame)
+      .filter(frame => frame.type === 'send' && frame.msgId === msgId);
+
+    ws.handlers.state?.('open');
+    await flush();
+    expect(reads).toBe(1);
+    expect(sends()).toHaveLength(0);
+
+    for (let n = 0; n < failures; n++) {
+      await jest.advanceTimersByTimeAsync(14_999);
+      expect(sends()).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+    }
+    expect(sends()).toHaveLength(1);
+    expect(reads).toBe(failures + 1);
+  } finally {
+    messaging.stop();
+    jest.useRealTimers();
+  }
+});
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function sweepOpenRoom(): Promise<void> {
+  const prior = AppState.currentState;
+  AppState.currentState = 'active';
+  setFocusedConversation(ROOM);
+  try {
+    await messaging.sweepDisappearing(ROOM);
+  } finally {
+    clearFocusedConversation(ROOM);
+    AppState.currentState = prior;
+  }
+}
+
+describe('view-triggered writes', () => {
+  const previousAppState = AppState.currentState;
+
+  beforeEach(() => {
+    AppState.currentState = 'active';
+    setFocusedConversation(BEN);
+  });
+
+  afterEach(() => {
+    clearFocusedConversation(BEN);
+    AppState.currentState = previousAppState;
+  });
+
+  test('losing focus during the timer read removes due rows without starting another clock', async () => {
+    const now = Date.now();
+    const waiting = mid('WAIT');
+    const due = mid('DUE');
+    await db.setDisappearTimer(BEN, 60, now);
+    await db.insertMessage({
+      msgId: waiting, peerId: BEN, direction: 'in', body: 'Waiting', ts: now, status: 'received',
+    });
+    await db.insertMessage({
+      msgId: due, peerId: BEN, direction: 'out', body: 'Due', ts: now - 1, status: 'sent', expiresAt: now,
+    });
+    const execute = sqlite.__sqlite.instances.get('tacendum.sqlite')!.execute;
+    const run = execute.getMockImplementation()!;
+    const reading = deferred();
+    const release = deferred();
+    execute.mockImplementation(async (sql, args) => {
+      if (String(sql).includes('FROM chats WHERE peerId = ?') && args?.[0] === BEN) {
+        reading.resolve();
+        await release.promise;
+      }
+      return run(sql, args);
+    });
+
+    const sweep = messaging.sweepDisappearing(BEN);
+    await reading.promise;
+    clearFocusedConversation(BEN);
+    release.resolve();
+    await sweep;
+
+    expect(await db.getMessage(due, 'out')).toBeNull();
+    expect(await db.getMessage(waiting, 'in')).toMatchObject({ expiresAt: null });
+  });
+
+  test.each(['receipt', 'sibling sync'] as const)(
+    'losing focus during encryption suppresses the %s write',
+    async kind => {
+      const msgId = mid('UNREAD');
+      await db.upsertChat(BEN);
+      if (kind === 'sibling sync') {
+        await db.upsertLinkedDevice({
+          userId: DAN, class: 'phone', state: 'linked', updatedAt: Date.now(), certsJson: '',
+        });
+      }
+      await db.insertMessage({
+        msgId, peerId: BEN, direction: 'in', body: 'Unread', ts: Date.now(), status: 'received',
+      });
+      const sealing = deferred();
+      const release = deferred();
+      crypto.encryptText.mockImplementationOnce(async () => {
+        sealing.resolve();
+        await release.promise;
+        return { msgType: 'ciphertext', payload: 'AAAA' };
+      });
+
+      const sending = kind === 'receipt' ? messaging.sendReadReceipt(BEN) : messaging.syncThreadRead(BEN);
+      await sealing.promise;
+      clearFocusedConversation(BEN);
+      release.resolve();
+      await sending;
+
+      expect(await db.listOutbox()).toEqual([]);
+      expect(await db.unreadInboundIds(BEN)).toEqual([msgId]);
+    },
+  );
+
+  test('losing focus during the outbox flush leaves the inbound read flag unchanged', async () => {
+    const msgId = mid('UNREAD');
+    await db.upsertChat(BEN);
+    await db.insertMessage({
+      msgId, peerId: BEN, direction: 'in', body: 'Unread', ts: Date.now(), status: 'received',
+    });
+    crypto.encryptText.mockResolvedValueOnce({ msgType: 'ciphertext', payload: 'AAAA' });
+    const execute = sqlite.__sqlite.instances.get('tacendum.sqlite')!.execute;
+    const run = execute.getMockImplementation()!;
+    const flushing = deferred();
+    const release = deferred();
+    execute.mockImplementation(async (sql, args) => {
+      if (String(sql).includes('FROM outbox ORDER BY priority DESC')) {
+        flushing.resolve();
+        await release.promise;
+      }
+      return run(sql, args);
+    });
+
+    const sending = messaging.sendReadReceipt(BEN);
+    await flushing.promise;
+    const enqueued = q('SELECT peerId FROM outbox');
+    clearFocusedConversation(BEN);
+    release.resolve();
+    await sending;
+
+    expect(enqueued).toEqual([{ peerId: BEN }]);
+    expect(await db.unreadInboundIds(BEN)).toEqual([msgId]);
+  });
+});
+
+test('an inbound message waits for an unrelated rollback before storing or acknowledging', async () => {
+  const now = Date.now();
+  await db.insertMessage({
+    msgId: mid('EXP'), peerId: BEN, direction: 'in',
+    body: 'Expiring words', ts: now - 1, status: 'received', expiresAt: now,
+  });
+  const execute = sqlite.__sqlite.instances.get('tacendum.sqlite')!.execute;
+  const run = execute.getMockImplementation()!;
+  const opened = deferred();
+  const rollback = deferred();
+  execute.mockImplementation(async (sql, ...args) => {
+    if (String(sql).includes('SELECT DISTINCT c.peerId, c.lastMessageAt')) {
+      opened.resolve();
+      await rollback.promise;
+      throw new Error('sweep interrupted');
+    }
+    return run(sql, ...args);
+  });
+  const sweep = expect(db.sweepExpired(now)).rejects.toThrow('sweep interrupted');
+  await opened.promise;
+  let wire: string;
+  let beforeRollback: { messages: Row[]; seen: boolean; acks: unknown[] };
+  try {
+    wire = await deliver('New words', CARA);
+    beforeRollback = { messages: messageRows(CARA), seen: seen(wire), acks: acksFor(wire) };
+  } finally {
+    rollback.resolve();
+    await sweep;
+    await flush();
+  }
+  expect(beforeRollback).toEqual({ messages: [], seen: false, acks: [] });
+  expect(messageRows(CARA)).toEqual([expect.objectContaining({ body: 'New words' })]);
+  expect(seen(wire)).toBe(true);
+  expect(acksFor(wire)).toHaveLength(1);
+});
+
+describe('Room messages that arrive before the invitation', () => {
+  const texts = () => messageRows(ROOM).filter(row => row.authorId === CARA).map(row => row.body);
+
+  test('a later drain can deliver the invitation after a restart without losing or duplicating earlier messages', async () => {
+    jest.mocked(announceIncoming).mockClear();
+    const first = await deliver(gMsg(ROOM, mid('A7'), 'First words'), CARA);
+    const second = await deliver(gMsg(ROOM, mid('B7'), 'Second words', 2), CARA);
+    expect(acksFor(first)).toHaveLength(1);
+    expect(acksFor(second)).toHaveLength(1);
+    expect(texts()).toEqual([]);
+    expect(roomPresent(ROOM)).toBe(false);
+    expect(announceIncoming).not.toHaveBeenCalled();
+
+    messaging.stop();
+    await messaging.start(ME);
+    await acceptRoom();
+    await flush();
+    await deliver(gMsg(ROOM, mid('A7'), 'First words'), CARA, first);
+    await deliver(gMsg(ROOM, mid('B7'), 'Second words', 2), CARA);
+
+    expect(texts()).toEqual(['First words', 'Second words']);
+    expect((await db.getChat(ROOM))?.lastMessageText).toBe('Second words');
+    expect(jest.mocked(announceIncoming).mock.calls.map(([entry]) => entry.msgId)).toEqual([first, second]);
+  });
+
+  test('the pre-decrypted inbox keeps early messages and discards wrapped controls', async () => {
+    const first = { from: CARA, msgId: mid('W1'), ts: 100, body: gMsg(ROOM, mid('A8'), 'First words') };
+    const second = { from: CARA, msgId: mid('W2'), ts: 101, body: gMsg(ROOM, mid('B8'), 'Second words', 2) };
+    const control = { from: CARA, msgId: mid('W3'), ts: 102,
+      body: gMsg(ROOM, mid('C8'), JSON.stringify({ tcm: 'timer', s: 60, v: 1 })) };
+    messaging.stop();
+    crypto.readInbox.mockResolvedValueOnce([first, second, first, control]);
+    await messaging.start(ME);
+    expect(crypto.clearInboxEntry).toHaveBeenCalledWith(first.msgId);
+    expect(roomPresent(ROOM)).toBe(false);
+    expect(q('SELECT wireId FROM pending_room_traffic ORDER BY rowid')).toEqual([
+      { wireId: first.msgId }, { wireId: second.msgId },
+    ]);
+
+    messaging.stop();
+    crypto.readInbox.mockResolvedValueOnce([
+      { from: ANA, msgId: mid('W4'), ts: 103, body: gNew(ROOM, [ANA, ME, CARA]) },
+    ]);
+    await messaging.start(ME);
+
+    expect(texts()).toEqual(['First words', 'Second words']);
+    expect(settingsRows(ROOM)).toEqual([]);
+  });
+
+  test.each([
+    ['decrypt failed', true],
+    ['DuplicatedMessage', false],
+  ] as const)(
+    'a failed parking write followed by a spent-key rejection (%s)',
+    async (message, showsError) => {
+      const execute = sqlite.__sqlite.instances.get('tacendum.sqlite')!.execute;
+      const run = execute.getMockImplementation()!;
+      execute.mockImplementation((sql, ...args) => {
+        if (String(sql).includes('INSERT INTO pending_room_traffic')) throw new Error('storage unavailable');
+        return run(sql, ...args);
+      });
+      const wire = await deliver(gMsg(ROOM, mid('A9'), 'Early words'), CARA);
+      expect(acksFor(wire)).toEqual([]);
+      expect(seen(wire)).toBe(false);
+      expect(texts()).toEqual([]);
+
+      execute.mockImplementation(run);
+      const ciphertext = crypto.decryptEnvelope.mock.calls.at(-1);
+      crypto.decryptEnvelope.mockRejectedValueOnce(Object.assign(new Error(message), { code: 'crypto_error' }));
+      await deliver('', CARA, wire);
+
+      expect(crypto.decryptEnvelope.mock.calls.at(-1)).toEqual(ciphertext);
+      expect(texts()).toEqual([]);
+      expect(q('SELECT wireId FROM pending_room_traffic')).toEqual([]);
+      expect(seen(wire)).toBe(showsError);
+      expect(acksFor(wire)).toHaveLength(showsError ? 1 : 0);
+      expect(messageRows(CARA)).toEqual(showsError
+        ? [expect.objectContaining({ msgId: wire, status: 'error', body: '' })]
+        : []);
+    },
+  );
+
+  test('accepting a held device replays its parked Room messages', async () => {
+    const wire = await deliver(gMsg(ROOM, mid('HAD'), 'Waiting words'), CARA);
+    await db.upsertPeerDevice({
+      userId: CARA, anchorId: DAN, class: 'unknown', state: 'pending',
+      identityKeyPub: '', certsJson: '', updatedAt: Date.now(),
+    });
+    await acceptRoom();
+    expect(texts()).toEqual([]);
+    expect(q('SELECT wireId FROM pending_room_traffic')).toEqual([{ wireId: wire }]);
+
+    await messaging.acceptIdentityChange(DAN);
+
+    expect((await db.getPeerDevice(CARA))?.state).toBe('linked');
+    expect(texts()).toEqual(['Waiting words']);
+    expect(q('SELECT wireId FROM pending_room_traffic')).toEqual([]);
+  });
+
+  test('foreground resume replays without redialing an unpaused socket', async () => {
+    await acceptRoom();
+    await db.parkRoomTraffic({
+      groupId: ROOM, wireId: mid('WAKE'), senderId: CARA, ts: Date.now(),
+      body: gMsg(ROOM, mid('WAK2'), 'Waiting words'),
+    }, Date.now());
+    const starts = ws.calls.start.mock.calls.length;
+    await messaging.resume();
+    expect(texts()).toEqual(['Waiting words']);
+    expect(ws.calls.start).toHaveBeenCalledTimes(starts);
+  });
+
+  test('one parked read failure and an unparseable body leave later entries and Rooms able to replay', async () => {
+    jest.useFakeTimers();
+    try {
+      await acceptRoom();
+      await acceptRoom(ROOM2, [ANA, ME, CARA]);
+      const badWire = mid('BAD');
+      const retryWire = mid('TRY');
+      const park = (groupId: string, wireId: string, senderId: string, body: string) =>
+        db.parkRoomTraffic({ groupId, wireId, senderId, ts: Date.now(), body }, Date.now());
+      await park(ROOM, badWire, CARA, '{"tcm":"grp.msg"');
+      await park(ROOM, retryWire, DAN, gMsg(ROOM, mid('TR8D'), 'Retry words'));
+      await park(ROOM, mid('M0RE'), CARA, gMsg(ROOM, mid('SAME'), 'Same Room words'));
+      await park(ROOM2, mid('NEXT'), CARA, gMsg(ROOM2, mid('0THER'), 'Other Room words'));
+      const execute = sqlite.__sqlite.instances.get('tacendum.sqlite')!.execute;
+      const run = execute.getMockImplementation()!;
+      let failRead = true;
+      execute.mockImplementation(async (sql, ...args) => {
+        if (failRead && String(sql).includes('FROM peer_devices WHERE userId') && args[0]?.[0] === DAN) {
+          failRead = false;
+          throw new Error('device row unavailable');
+        }
+        return run(sql, ...args);
+      });
+
+      messaging.pauseForIdle();
+      await messaging.resume();
+
+      expect(texts()).toEqual(['Same Room words']);
+      expect(messageRows(ROOM2).map(row => row.body)).toContain('Other Room words');
+      expect(q('SELECT wireId FROM pending_room_traffic ORDER BY rowid')).toEqual([
+        { wireId: badWire }, { wireId: retryWire },
+      ]);
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(messageRows(ROOM).map(row => row.body)).toContain('Retry words');
+      expect(q('SELECT wireId FROM pending_room_traffic')).toEqual([{ wireId: badWire }]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('replay repairs an already stored message and links its notice before retiring the parked copy', async () => {
+    const saved = NativeModules.TacendumMessaging;
+    const linking = deferred();
+    const linked = deferred();
+    const linkMessageNotice = jest.fn(async () => {
+      linking.resolve();
+      await linked.promise;
+    });
+    await acceptRoom();
+    NativeModules.TacendumMessaging = { linkMessageNotice };
+    try {
+      const m = mid('ST0RED');
+      const msgId = CARA + '.' + m;
+      const wireId = mid('EDGE');
+      const body = 'Stored words';
+      const ts = Date.now();
+      await db.parkRoomTraffic({
+        groupId: ROOM, wireId, senderId: CARA, ts, body: gMsg(ROOM, m, body),
+      }, ts);
+      await db.insertMessage({
+        msgId, peerId: ROOM, direction: 'in', authorId: CARA, body, ts, status: 'received',
+      });
+      jest.mocked(announceIncoming).mockClear();
+
+      const replay = messaging.resume();
+      try {
+        await Promise.race([linking.promise, replay]);
+        expect((await db.getChat(ROOM))?.lastMessageText).toBe(body);
+        expect(linkMessageNotice).toHaveBeenCalledWith(CARA, wireId, ROOM, msgId);
+        expect(q('SELECT wireId FROM pending_room_traffic')).toEqual([{ wireId }]);
+      } finally {
+        linked.resolve();
+        await replay;
+      }
+      expect(q('SELECT wireId FROM pending_room_traffic')).toEqual([]);
+      expect(announceIncoming).not.toHaveBeenCalled();
+    } finally {
+      NativeModules.TacendumMessaging = saved;
+    }
+  });
+
+  test('a closed Room does not park stragglers and a decoy cannot read the real queue', async () => {
+    await acceptRoom();
+    await deliver(gDel(ROOM), ANA);
+    await deliver(gMsg(ROOM, mid('B9'), 'Straggler'), CARA);
+    await deliver(gMsg(ROOM2, mid('C9'), 'Waiting for another invitation'), CARA);
+    expect(q('SELECT groupId FROM pending_room_traffic')).toEqual([{ groupId: ROOM2 }]);
+    expect(roomPresent(ROOM)).toBe(false);
+
+    messaging.stop();
+    await db.close();
+    session.setMode('duress');
+    db.setWorkspace('decoy');
+    await expect(db.listPendingRoomTraffic(Date.now())).resolves.toEqual([]);
+    await expect(db.parkRoomTraffic({
+      groupId: ROOM, wireId: mid('W9'), senderId: CARA, ts: 9, body: 'Early words',
+    }, Date.now())).rejects.toThrow();
+    expect(sqlite.__sqlite.instances.has('tacendum-decoy.sqlite')).toBe(false);
+  });
+
+  test('refusing a full Room is final and quiet even on ciphertext redelivery', async () => {
+    for (let n = 0; n < db.PENDING_ROOM_TRAFFIC_PER_ROOM; n++) {
+      await db.parkRoomTraffic({
+        groupId: ROOM, wireId: mid(String(n).padStart(4, '0')), senderId: CARA, ts: 10, body: 'Parked words',
+      }, Date.now());
+    }
+    const parked = q('SELECT * FROM pending_room_traffic ORDER BY rowid');
+    const wire = mid('FULL');
+    crypto.decryptEnvelope
+      .mockResolvedValueOnce(gMsg(ROOM, mid('RF'), 'Refused words'))
+      .mockRejectedValueOnce(new Error('DuplicatedMessage'));
+    const decrypts = crypto.decryptEnvelope.mock.calls.length;
+    jest.mocked(announceIncoming).mockClear();
+
+    await deliver('', CARA, wire);
+    expect(acksFor(wire)).toHaveLength(1);
+    await deliver('', CARA, wire);
+
+    expect(acksFor(wire)).toHaveLength(2);
+    expect(crypto.decryptEnvelope).toHaveBeenCalledTimes(decrypts + 1);
+    expect(q('SELECT * FROM pending_room_traffic ORDER BY rowid')).toEqual(parked);
+    expect(messageRows(CARA)).toEqual([]);
+    expect(messageRows(ROOM)).toEqual([]);
+    expect(announceIncoming).not.toHaveBeenCalled();
+  });
+
+  test('a sweep clamps parked deadlines after a backward clock adjustment', async () => {
+    jest.useFakeTimers();
+    try {
+      const start = Date.now();
+      await deliver(gMsg(ROOM, mid('A17'), 'Parked words'), CARA);
+      const rollback = start - 60_000;
+      jest.setSystemTime(rollback);
+      await db.sweepExpired(Date.now());
+      expect(q('SELECT expiresAt FROM pending_room_traffic')).toEqual([
+        { expiresAt: rollback + db.PENDING_ROOM_TRAFFIC_TTL_MS },
+      ]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test.each(['admission', 'sweep', 'Room deletion'] as const)(
+    '%s withdraws only the removed parked wakes, after the deletion',
+    async method => {
+      jest.useFakeTimers();
+      const platform = jest.replaceProperty(Platform, 'OS', 'android');
+      const saved = NativeModules.TacendumMessaging;
+      const removed = jest.fn(async (_sender: string, wireId: string) => ({
+        wireId,
+        present: q('SELECT wireId FROM pending_room_traffic WHERE wireId = ?', wireId),
+        lastStatement: sqlite.__sqlite.instances.get('tacendum.sqlite')!.execute.mock.calls.at(-1)?.[0],
+      }));
+      NativeModules.TacendumMessaging = { removeMessageWake: removed };
+      try {
+        const expired = mid('END');
+        const remaining = mid('KEPT');
+        const park = (groupId: string, senderId: string, wireId: string, now: number) =>
+          db.parkRoomTraffic({ groupId, senderId, wireId, ts: now, body: 'Parked words' }, now);
+        const now = Date.now();
+        await park(ROOM, CARA, expired, now - db.PENDING_ROOM_TRAFFIC_TTL_MS + 1);
+        await park(ROOM2, BEN, remaining, now);
+        jest.setSystemTime(now + 1);
+        if (method === 'admission') await park(ROOM2, ANA, mid('ADD'), Date.now());
+        if (method === 'sweep') await db.sweepExpired(Date.now());
+        if (method === 'Room deletion') await db.deleteGroup(ROOM);
+
+        expect(removed.mock.calls).toEqual([[CARA, expired]]);
+        expect(await removed.mock.results[0]!.value).toMatchObject({
+          wireId: expired, present: [], ...(method === 'Room deletion' ? { lastStatement: 'COMMIT' } : {}),
+        });
+        expect(q('SELECT wireId FROM pending_room_traffic WHERE wireId = ?', remaining))
+          .toEqual([{ wireId: remaining }]);
+      } finally {
+        NativeModules.TacendumMessaging = saved;
+        platform.restore();
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  test('replay does not publish an entry whose deadline passes while waiting for its sender read', async () => {
+    jest.useFakeTimers();
+    const platform = jest.replaceProperty(Platform, 'OS', 'android');
+    const saved = NativeModules.TacendumMessaging;
+    const removed = jest.fn(async () => undefined);
+    NativeModules.TacendumMessaging = { removeMessageWake: removed };
+    try {
+      const now = Date.now();
+      const expired = mid('EXPR');
+      await db.parkRoomTraffic({
+        groupId: ROOM, senderId: CARA, wireId: expired, ts: now,
+        body: gMsg(ROOM, mid('A18'), 'Expired words'),
+      }, now - db.PENDING_ROOM_TRAFFIC_TTL_MS + 1);
+      const execute = sqlite.__sqlite.instances.get('tacendum.sqlite')!.execute;
+      const run = execute.getMockImplementation()!;
+      execute.mockImplementation(async (sql, ...args) => {
+        if (String(sql).includes('FROM peer_devices WHERE userId') && args[0]?.[0] === CARA) {
+          jest.setSystemTime(now + 1);
+        }
+        return run(sql, ...args);
+      });
+      await acceptRoom();
+
+      expect(texts()).toEqual([]);
+      expect(removed.mock.calls).toEqual([[CARA, expired]]);
+      expect(q('SELECT wireId FROM pending_room_traffic')).toEqual([]);
+    } finally {
+      NativeModules.TacendumMessaging = saved;
+      platform.restore();
+      jest.useRealTimers();
+    }
+  });
+
+  test('a full Room keeps acknowledged entries until their expiry', async () => {
+    jest.useFakeTimers();
+    try {
+      const park = (id: number, body = 'Early words') => db.parkRoomTraffic({
+        groupId: ROOM, wireId: mid(`W${String(id).padStart(4, '0')}`), senderId: CARA,
+        ts: Date.now(), body,
+      }, Date.now());
+      const limit = db.PENDING_ROOM_TRAFFIC_PER_ROOM;
+      for (let n = 0; n < limit; n++) expect(await park(n)).toBe('parked');
+      expect(await park(limit)).toBe('full');
+      expect(await park(0)).toBe('parked');
+      expect(q('SELECT 1 FROM pending_room_traffic')).toHaveLength(limit);
+      jest.advanceTimersByTime(db.PENDING_ROOM_TRAFFIC_TTL_MS);
+      expect(await park(limit, 'Next invitation')).toBe('parked');
+      expect(q('SELECT body FROM pending_room_traffic')).toEqual([{ body: 'Next invitation' }]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('terminal Android wake cleanup', () => {
+  const removeMessageWake = jest.fn(async () => undefined);
+  let restore: () => void;
+
+  beforeEach(() => {
+    const saved = NativeModules.TacendumMessaging;
+    const platform = jest.replaceProperty(Platform, 'OS', 'android');
+    removeMessageWake.mockClear();
+    NativeModules.TacendumMessaging = { removeMessageWake };
+    restore = () => {
+      NativeModules.TacendumMessaging = saved;
+      platform.restore();
+    };
+  });
+  afterEach(() => restore());
+
+  test('a blocked frame that fails to decrypt still withdraws its wake', async () => {
+    await messaging.blockPeer(CARA);
+    crypto.decryptEnvelope.mockRejectedValueOnce(new Error('invalid ciphertext'));
+    const wire = await deliver('', CARA);
+
+    expect(acksFor(wire)).toHaveLength(1);
+    expect(messageRows(CARA)).toEqual([]);
+    expect(removeMessageWake.mock.calls).toEqual([[CARA, wire]]);
+  });
+
+  test('redelivery repeats withdrawal for a seen control but not a still parked message', async () => {
+    const control = '{"tcm":"x.unknown"}';
+    const wire = await deliver(control, CARA);
+    const early = gMsg(ROOM, mid('A23'), 'Parked words');
+    const parkedWire = await deliver(early, BEN);
+    expect(removeMessageWake.mock.calls).toEqual([[CARA, wire]]);
+    await deliver(control, CARA, wire);
+    await deliver(early, BEN, parkedWire);
+
+    expect(acksFor(wire)).toHaveLength(2);
+    expect(acksFor(parkedWire)).toHaveLength(2);
+    expect(removeMessageWake.mock.calls).toEqual([[CARA, wire], [CARA, wire]]);
+  });
+
+  test('an acknowledged receipt with a failed status write still withdraws its wake', async () => {
+    const outgoing = mid('B23');
+    await db.insertMessage({
+      msgId: outgoing, peerId: CARA, direction: 'out', body: 'Delivered words',
+      status: 'delivered', ts: Date.now(),
+    });
+    const execute = sqlite.__sqlite.instances.get('tacendum.sqlite')!.execute;
+    const run = execute.getMockImplementation()!;
+    execute.mockImplementation(async (sql, ...args) => {
+      if (String(sql).includes("UPDATE messages SET status = 'read'")) {
+        throw new Error('receipt write unavailable');
+      }
+      return run(sql, ...args);
+    });
+
+    const wire = await deliver(JSON.stringify({ tcm: 'read', ids: [outgoing] }), CARA);
+
+    expect((await db.getMessage(outgoing, 'out'))?.status).toBe('delivered');
+    expect(acksFor(wire)).toHaveLength(1);
+    expect(removeMessageWake.mock.calls).toEqual([[CARA, wire]]);
+  });
+});
+
+test.each(['call.offer', 'call.ginvite'] as const)(
+  'a relock at acknowledgement prevents dispatch of %s',
+  async tcm => {
+    const receive = jest.fn();
+    const off = messaging.onEnvelope(receive);
+    const send = ws.calls.send.getMockImplementation()!;
+    const body = JSON.stringify({
+      tcm, cid: mid('C8'), sdp: 'v=0\r\na=fingerprint:sha-256 AA',
+      vid: false, exp: Date.now() + 60_000,
+      ...(tcm === 'call.ginvite' ? { sid: mid('S8'), r: [CARA, ME] } : {}),
+    });
+    try {
+      await deliver(body, CARA);
+      expect(receive).toHaveBeenCalledTimes(1);
+      receive.mockClear();
+
+      const wire = mid('A8');
+      ws.calls.send.mockImplementation((frame: { type: string; msgId?: string }) => {
+        if (frame.type === 'ack' && frame.msgId === wire) messaging.stop();
+        return send(frame);
+      });
+      await deliver(body, CARA, wire);
+
+      expect(acksFor(wire)).toHaveLength(1);
+      expect(session.mode).toBe('real');
+      expect(receive).not.toHaveBeenCalled();
+    } finally {
+      ws.calls.send.mockImplementation(send);
+      off();
+    }
+  },
+);
+
+describe('disappearing messages with no thread open', () => {
+  async function queue(expiresAt: number): Promise<void> {
+    const direct = { msgId: mid('D1'), peerId: BEN, direction: 'out' as const,
+      body: 'Direct words', ts: Date.now(), status: 'pending' as const, expiresAt };
+    await db.enqueueOutgoing(direct, { msgType: 'ciphertext', payload: 'AAAA' });
+    await db.enqueueOutgoingFanout({
+      ...direct, msgId: `${ME}.${mid('D2')}`, peerId: ROOM, authorId: ME, sq: 1,
+    }, [{ msgId: mid('D3'), peerId: CARA, msgType: 'ciphertext', payload: 'AAAA' }]);
+  }
+
+  test('start and resume remove expired content without starting a timer on unread messages', async () => {
+    jest.useFakeTimers();
+    try {
+      await queue(Date.now() - 1);
+      await db.setDisappearTimer(BEN, 60, 1);
+      await deliver('Unread words', BEN);
+      messaging.stop();
+      await messaging.start(ME);
+      expect(q(`SELECT msgId FROM messages WHERE direction = 'out'`)).toEqual([]);
+      expect(await db.listOutbox()).toEqual([]);
+      expect(q(`SELECT expiresAt FROM messages WHERE direction = 'in'`)).toEqual([{ expiresAt: null }]);
+
+      messaging.pauseForIdle();
+      await queue(Date.now() - 1);
+      await messaging.resume();
+      expect(q(`SELECT msgId FROM messages WHERE direction = 'out'`)).toEqual([]);
+      expect(await db.listOutbox()).toEqual([]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('a stored deadline wakes the app without opening a thread', async () => {
+    jest.useFakeTimers();
+    try {
+      await queue(Date.now() + 1000);
+      messaging.stop();
+      await messaging.start(ME);
+      expect(await db.listOutbox()).toHaveLength(2);
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(await db.listOutbox()).toEqual([]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test.each(['the sweep', 'the next deadline read'] as const)(
+    'a failure in %s gets a delayed retry on the same generation',
+    async failure => {
+      jest.useFakeTimers();
+      try {
+        const first = mid('A22');
+        const second = mid('B22');
+        for (const [msgId, delay] of [[first, 1000], [second, 2000]] as const) {
+          await db.insertMessage({
+            msgId, peerId: BEN, direction: 'in', body: 'Timed words', status: 'received',
+            ts: Date.now(), expiresAt: Date.now() + delay,
+          });
+        }
+        messaging.stop();
+        await messaging.start(ME);
+        const execute = sqlite.__sqlite.instances.get('tacendum.sqlite')!.execute;
+        const run = execute.getMockImplementation()!;
+        const sqlMarker = failure === 'the sweep'
+          ? 'DELETE FROM pending_revisions WHERE ts <=' : 'SELECT MIN(deadline)';
+        let fails = true;
+        execute.mockImplementation(async (sql, ...args) => {
+          if (fails && String(sql).includes(sqlMarker)) {
+            fails = false;
+            throw new Error('expiry store unavailable');
+          }
+          return run(sql, ...args);
+        });
+        const stranded = failure === 'the sweep' ? first : second;
+
+        await jest.advanceTimersByTimeAsync(1000);
+        expect(fails).toBe(false);
+        expect(await db.getMessage(stranded, 'in')).not.toBeNull();
+        await jest.advanceTimersByTimeAsync(4999);
+        expect(await db.getMessage(stranded, 'in')).not.toBeNull();
+        await jest.advanceTimersByTimeAsync(1);
+        expect(await db.getMessage(stranded, 'in')).toBeNull();
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  test('stopping messaging cancels an armed expiry retry', async () => {
+    jest.useFakeTimers();
+    try {
+      const execute = sqlite.__sqlite.instances.get('tacendum.sqlite')!.execute;
+      const run = execute.getMockImplementation()!;
+      let sweeps = 0;
+      execute.mockImplementation(async (sql, ...args) => {
+        if (String(sql).includes('DELETE FROM pending_revisions WHERE ts <=')) {
+          sweeps++;
+          throw new Error('expiry store unavailable');
+        }
+        return run(sql, ...args);
+      });
+      await expect(messaging.sweepDisappearing()).rejects.toThrow('expiry store unavailable');
+      messaging.stop();
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(sweeps).toBe(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('the flush skips direct and fan-out content expiring during its snapshot, but sends an untimed control', async () => {
+    jest.useFakeTimers();
+    try {
+      // Start the fan-out pacer's refill clock, then remove that fixture so
+      // a ready token cannot mask an expired leg behind an empty bucket.
+      const warmup = `${ME}.${mid('D5')}`;
+      await db.enqueueOutgoingFanout({
+        msgId: warmup, peerId: ROOM, direction: 'out', body: 'Earlier words',
+        ts: Date.now(), status: 'pending', authorId: ME, sq: 1,
+      }, [{ msgId: mid('D6'), peerId: CARA, msgType: 'ciphertext', payload: 'AAAA' }]);
+      ws.handlers.state?.('open');
+      await flush();
+      await db.deleteMessage(warmup, 'out');
+      await jest.advanceTimersByTimeAsync(1000);
+      const control = mid('D4');
+      await db.enqueueEnvelopeOnly({ msgId: control, to: BEN, msgType: 'ciphertext', payload: 'AAAA' });
+      await queue(Date.now() + 1);
+      ws.calls.send.mockImplementation((frame: { msgId?: string }) => {
+        if (frame.msgId === control) jest.advanceTimersByTime(1);
+        return true;
+      });
+      ws.handlers.state?.('open');
+      await flush();
+      const sent = ws.calls.send.mock.calls.map(([f]) => f).filter(f => f.type === 'send');
+      expect(sent.map(f => f.msgId)).toEqual([control]);
+    } finally {
+      ws.calls.send.mockImplementation(() => true);
+      jest.useRealTimers();
+    }
+  });
+});
+
+test('the Room timer starts on first view, leaves older history alone and expires without reopening', async () => {
+  jest.useFakeTimers();
+  try {
+    await acceptRoom();
+    const old = `${CARA}.${mid('A5')}`;
+    const recent = `${CARA}.${mid('B5')}`;
+    await db.insertMessage({ msgId: old, peerId: ROOM, direction: 'in', body: 'Older words',
+      ts: Date.now(), status: 'received', authorId: CARA });
+    await deliver(gSet(ROOM, 60, 1), ANA);
+    await deliver(gMsg(ROOM, mid('B5'), 'New words'), CARA);
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect((await db.getMessage(recent, 'in'))?.expiresAt).toBeNull();
+
+    await sweepOpenRoom();
+    expect((await db.getMessage(recent, 'in'))?.expiresAt).toBe(Date.now() + 60_000);
+    expect((await db.getMessage(old, 'in'))?.expiresAt).toBeNull();
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(await db.getMessage(recent, 'in')).toBeNull();
+    expect((await db.getMessage(old, 'in'))?.body).toBe('Older words');
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test('a message first shown in an already open Room starts its clock, unlike background arrivals', async () => {
+  jest.useFakeTimers();
+  const originalState = AppState.currentState;
+  try {
+    await acceptRoom();
+    await deliver(gSet(ROOM, 60, 1), ANA);
+    setFocusedConversation(ROOM);
+    AppState.currentState = 'background';
+    await deliver(gMsg(ROOM, mid('C5'), 'While away'), CARA);
+    expect((await db.getMessage(`${CARA}.${mid('C5')}`, 'in'))?.expiresAt).toBeNull();
+
+    AppState.currentState = 'active';
+    await deliver(gMsg(ROOM, mid('D5'), 'On screen'), CARA);
+    expect((await db.getMessage(`${CARA}.${mid('D5')}`, 'in'))?.expiresAt).toBe(Date.now() + 60_000);
+  } finally {
+    clearFocusedConversation(ROOM);
+    AppState.currentState = originalState;
+    jest.useRealTimers();
+  }
+});
+
+test.each(['retracted', 'expired'] as const)('a photo download cannot restore the attachment after its message is %s', async removed => {
+  await acceptRoom();
+  let finish!: (value: string) => void;
+  let fail!: (reason: Error) => void;
+  const pending = new Promise<string>((resolve, reject) => { finish = resolve; fail = reject; });
+  api.apiGetAttachmentUrl.mockResolvedValueOnce({ downloadUrl: 'https://example.com/blob' });
+  api.downloadBlob.mockImplementationOnce(() => pending);
+  const ref = `${CARA}.${mid('P9')}`;
+  await deliver(gMsg(ROOM, mid('P9'), JSON.stringify({
+    tcm: 'image', att: 'test-photo', key: 'a2V5', w: 20, h: 10,
+  })), CARA);
+  expect(api.downloadBlob).toHaveBeenCalledWith('https://example.com/blob');
+  expect((await db.getAttachment(ref, 'in'))?.state).toBe('pending');
+
+  if (removed === 'retracted') {
+    await deliver(gMsg(ROOM, mid('D9'), JSON.stringify({ tcm: 'del', ref })), CARA);
+    crypto.blobDecrypt.mockResolvedValueOnce('QUJD');
+    finish('Y2lwaGVy');
+  } else {
+    const now = Date.now();
+    q('UPDATE messages SET expiresAt = ? WHERE msgId = ?', now, ref);
+    await db.sweepExpired(now);
+    fail(new Error('download unavailable'));
+  }
+  await flush();
+
+  expect(await db.getAttachment(ref, 'in')).toBeNull();
+});
+
 describe('one switch, not two (the structural half)', () => {
   const src = readFileSync(`${__dirname}/../src/messaging.ts`, 'utf8');
   const count = (needle: string): number => src.split(needle).length - 1;
@@ -321,7 +1196,7 @@ describe('one switch, not two (the structural half)', () => {
     expect(count('this.applyContent({')).toBe(3);
   });
 
-  test('the content arms exist exactly once each — a second copy is the defect that shipped twice', () => {
+  test('each content arm exists once', () => {
     // The inbound revision arm and the inbound reaction arm. The outbox
     // reconcile path matches on row.direction === 'out' and is not an arm of
     // this switch.
@@ -662,6 +1537,46 @@ describe('Verify 3 — a forged del is refused and does not suppress the genuine
     expect(row.body).toBe('');
     expect(heldRows()).toHaveLength(0); // consumed, not lingering
   });
+
+  test('a retraction arriving first leaves a quiet tombstone, not a photo', async () => {
+    await deliver(gMsg(ROOM, mid('B4'), 'Still here'), ANA);
+    const ref = `${ANA}.${mid('P4')}`;
+    await deliver(gMsg(ROOM, mid('D4'), JSON.stringify({ tcm: 'del', ref })), ANA);
+    jest.mocked(announceIncoming).mockClear();
+    jest.mocked(chimeForArrival).mockClear();
+
+    const wire = await deliver(gMsg(ROOM, mid('P4'), JSON.stringify({
+      tcm: 'image', att: 'test-blob', key: 'a2V5', w: 320, h: 200,
+    })), ANA);
+
+    expect(messageRows(ROOM).find(row => row.msgId === ref)).toMatchObject({
+      body: '', deletedAt: expect.any(Number),
+    });
+    expect(acksFor(wire)).toHaveLength(1);
+    expect(q('SELECT 1 FROM attachments WHERE msgId = ?', ref)).toEqual([]);
+    expect(api.apiGetAttachmentUrl).not.toHaveBeenCalled();
+    expect((await db.getChat(ROOM))?.lastMessageText).toBe('Still here');
+    expect(announceIncoming).not.toHaveBeenCalled();
+    expect(chimeForArrival).not.toHaveBeenCalled();
+  });
+
+  test('an edit arriving first supplies the stored, previewed and announced words', async () => {
+    const ref = `${ANA}.${mid('T4')}`;
+    await deliver(gMsg(ROOM, mid('E4'), JSON.stringify({
+      tcm: 'edit', ref, text: 'Edited words',
+    })), ANA);
+    jest.mocked(announceIncoming).mockClear();
+
+    const wire = await deliver(gMsg(ROOM, mid('T4'), 'Original words'), ANA);
+
+    expect(messageRows(ROOM).find(row => row.msgId === ref)).toMatchObject({
+      body: 'Edited words', editedAt: expect.any(Number),
+    });
+    expect((await db.getChat(ROOM))?.lastMessageText).toBe('Edited words');
+    expect(announceIncoming).toHaveBeenCalledWith(expect.objectContaining({
+      msgId: wire, body: 'Edited words',
+    }));
+  });
 });
 
 describe('Verify 4 — a sender the fold says is out renders tagged, attributed, never dropped', () => {
@@ -824,14 +1739,12 @@ describe('Verify — the consent announcement (grp.consent)', () => {
     });
   });
 
-  test('a member’s own consent stance stores an attributed, inbound event row', async () => {
+  test('a member’s own sharing announcement is acknowledged and stores no row', async () => {
+    // Builds up to 34 still send it; this build shows no sharing line.
+    const before = messageRows(ROOM).length;
     const wire = await deliver(gConsent(ROOM, DAN, 'hold', 1), CARA);
-    const rows = messageRows(ROOM).filter(r => r.authorId === CARA);
-    expect(rows).toHaveLength(1);
-    // The body is the envelope verbatim; the SUBJECT is the authenticated
-    // sender (authorId = frame.from), never a payload field.
-    expect(rows[0]!.body).toBe(gConsent(ROOM, DAN, 'hold', 1));
-    expect(rows[0]!.direction).toBe('in');
+    expect(messageRows(ROOM)).toHaveLength(before);
+    expect(messageRows(ROOM).filter(r => r.authorId === CARA)).toHaveLength(0);
     expect(acksFor(wire)).toHaveLength(1);
   });
 
@@ -895,15 +1808,13 @@ describe('Verify — the consent announcement (grp.consent)', () => {
     expect(acksFor(wire)).toHaveLength(1); // still drained
   });
 
-  test('a consent announcement never raises an unread count — an event, not a message', async () => {
-    await deliver(gConsent(ROOM, DAN, 'share', 1), CARA);
-    const arrived = q(
-      `SELECT arrivedAt FROM messages WHERE peerId = ? AND authorId = ?`,
-      ROOM,
-      CARA,
-    );
-    expect(arrived).toHaveLength(1);
-    expect(arrived[0]!.arrivedAt).toBeNull();
+  test('a sharing announcement leaves no row, so it raises no unread count', async () => {
+    const wire = await deliver(gConsent(ROOM, DAN, 'share', 1), CARA);
+    expect(
+      q(`SELECT arrivedAt FROM messages WHERE peerId = ? AND authorId = ?`, ROOM, CARA),
+    ).toEqual([]);
+    expect((await db.unreadCounts())[ROOM] ?? 0).toBe(0);
+    expect(acksFor(wire)).toHaveLength(1);
   });
 });
 
@@ -971,19 +1882,17 @@ describe('the roster-write class', () => {
     expect(fold.classes[EVE]).toBeUndefined();
   });
 
-  test('THE DEADLOCK, inverted: grp.consent about a CLASS-ONLY agent — zero ai rows — now stores its row', async () => {
-    // The stranger's phone: the agent DAN has NEVER spoken here (no messages,
-    // no machine_peers), only the owner's classed roster names it. Before the
-    // rule this stance was dropped (the subject gate read marker-OR-record
-    // alone) — the exact loop that made the consent surface unreachable.
+  test('a sharing announcement about an agent known only from the roster class is acknowledged and stores no row', async () => {
+    // The agent DAN has never spoken here (no messages, no machine_peers);
+    // only the owner's classed roster names it. The class stays stored, and
+    // the announcement about it is dropped like every other.
     await deliver(
       JSON.stringify({ tcm: 'grp.new', g: ROOM, nm: 'Kitchen', ms: [ANA, ME, CARA, DAN], n: 1, ic: [DAN] }),
       ANA,
     );
+    expect(slotClass(ROOM, DAN, ANA)).toBe('integration');
     const wire = await deliver(gConsent(ROOM, DAN, 'hold', 1), CARA);
-    const rows = messageRows(ROOM).filter(r => r.authorId === CARA);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.body).toBe(gConsent(ROOM, DAN, 'hold', 1));
+    expect(messageRows(ROOM).filter(r => r.authorId === CARA)).toHaveLength(0);
     expect(acksFor(wire)).toHaveLength(1);
   });
 
@@ -1167,20 +2076,17 @@ describe('Verify 7 — grp.del', () => {
     expect(roomPresent(ROOM2)).toBe(true);
   });
 
-  test('a REPLAYED genuine delete cannot re-purge a re-anchored room (the transport backstop the fold defers to)', async () => {
+  test('a fresh invitation cannot recreate a Room ended by its owner', async () => {
     await acceptRoom(ROOM, [ANA, ME]);
     const delWire = await deliver(gDel(ROOM), ANA);
     expect(anchor(ROOM)).toBeUndefined();
-    // The owner re-creates a room under the same id (dishonest composers can;
-    // the fold's classifier is memoryless by design).
-    await acceptRoom(ROOM, [ANA, ME], 2);
-    expect(roomPresent(ROOM)).toBe(true);
-    // The old delete frame is REPLAYED: same wire msgId. hasSeen re-acks and
-    // changes nothing.
+    const inviteWire = await acceptRoom(ROOM, [ANA, ME], 2);
+    expect(acksFor(inviteWire)).toHaveLength(1);
+    expect(anchor(ROOM)).toBeUndefined();
+    expect(roomPresent(ROOM)).toBe(false);
+    expect(messageRows(ROOM)).toEqual([]);
     await deliver(gDel(ROOM), ANA, delWire);
-    expect(roomPresent(ROOM)).toBe(true);
-    expect(anchor(ROOM)).toMatchObject({ ownerId: ANA });
-    expect(acksFor(delWire)).toHaveLength(2); // re-acked, byte-identically
+    expect(acksFor(delWire)).toHaveLength(2);
   });
 });
 
@@ -1239,6 +2145,11 @@ describe('Verify 8 — local delete follows deleteChat’s precedent through the
     await deliver(gRoster(ROOM, DAN, 'in', 5), ANA);
     expect(roomPresent(ROOM)).toBe(false);
     expect(q(`SELECT * FROM blocked_peers WHERE peerId = ?`, EVE)).toHaveLength(1);
+    expect(q('SELECT groupId FROM ended_rooms WHERE groupId = ?', ROOM)).toEqual([]);
+    await acceptRoom(ROOM, [ANA, ME, DAN], 6);
+    expect(slots(ROOM)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ memberId: DAN, writerId: ANA, seq: 6 }),
+    ]));
   });
 });
 
@@ -1584,6 +2495,41 @@ describe('grp.hist — the owner relays history, and only the owner', () => {
     ]);
   });
 
+  it.each([
+    ['edit', 'before'],
+    ['del', 'before'],
+    ['edit', 'after'],
+    ['del', 'after'],
+  ] as const)('preserves an author’s %s made %s the owner’s history copy', async (kind, order) => {
+    await acceptRoom();
+    const m = pad('5PAST');
+    const ref = CARA + '.' + m;
+    const revised = kind === 'edit' ? 'Revised words' : '';
+    const revision = gMsg(ROOM, mid('REV'), JSON.stringify({
+      tcm: kind, ref, ...(kind === 'edit' ? { text: revised } : {}),
+    }));
+    if (order === 'before') await deliver(revision, CARA);
+    await deliver(gHist({}, {}), ANA);
+    if (order === 'after') await deliver(revision, CARA);
+    expect(await db.getMessage(ref, 'in')).toMatchObject({ body: revised, sharedBy: ANA });
+    expect(heldRows()).toEqual([]);
+
+    jest.mocked(announceIncoming).mockClear();
+    await deliver(gMsg(ROOM, m, 'Original words'), CARA);
+    expect(await db.getMessage(ref, 'in')).toMatchObject({
+      body: revised,
+      sharedBy: null,
+      ...(kind === 'edit' ? { editedAt: expect.any(Number) } : { deletedAt: expect.any(Number) }),
+    });
+    if (kind === 'edit') {
+      expect((await db.getChat(ROOM))?.lastMessageText).toBe(revised);
+      expect(announceIncoming).toHaveBeenCalledWith(expect.objectContaining({ body: revised }));
+    } else {
+      expect((await db.getChat(ROOM))?.lastMessageText).not.toBe('Original words');
+      expect(announceIncoming).not.toHaveBeenCalled();
+    }
+  });
+
   it('a NON-OWNER cannot inject history — declined row, nothing stored', async () => {
     await acceptRoom(); // Ana owns it; Cara is an ordinary member
     await deliver(gHist({}, {}), CARA);
@@ -1634,6 +2580,31 @@ describe('grp.hist — the owner relays history, and only the owner', () => {
     const row = messageRows(ROOM).find(r => r.msgId === `${CARA}.${pad('5PAST')}`);
     expect(row?.body).toBe('what Cara really said');
     expect(relayed()).toEqual([]); // provenance upgraded, never downgraded
+  });
+
+  it('starts the Room timer only on witnessed history and preserves an existing deadline', async () => {
+    jest.useFakeTimers();
+    try {
+      await acceptRoom();
+      await deliver(gSet(ROOM, 60, 1), ANA);
+      const untimed = mid('A20');
+      const timed = mid('B20');
+      const historyOnly = mid('C20');
+      const deadline = Date.now() + 30_000;
+      await deliver(gHist({}, { m: untimed }), ANA);
+      await deliver(gHist({}, { m: timed, x: deadline }), ANA);
+      await deliver(gHist({}, { m: historyOnly }), ANA);
+      await deliver(gMsg(ROOM, untimed, 'Witnessed words'), CARA);
+      await deliver(gMsg(ROOM, timed, 'Already timed'), CARA);
+
+      await sweepOpenRoom();
+
+      expect((await db.getMessage(CARA + '.' + untimed, 'in'))?.expiresAt).toBe(Date.now() + 60_000);
+      expect((await db.getMessage(CARA + '.' + timed, 'in'))?.expiresAt).toBe(deadline);
+      expect((await db.getMessage(CARA + '.' + historyOnly, 'in'))?.expiresAt).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('supersede only ever UPGRADES provenance — it is not a silent edit channel', async () => {
@@ -1711,6 +2682,49 @@ describe('mentions in the chat list — the receive side resolves names', () => 
         .lastMessageText,
     ).toBe('@Cara lunch? @you');
   });
+
+  it.each(['expires', 'is retracted'] as const)(
+    'a mention that %s during name lookup cannot write its words to the list',
+    async disposition => {
+      await acceptRoom();
+      await db.upsertChat(CARA, 'Cara');
+      const entered = deferred();
+      const resume = deferred();
+      const execute = sqlite.__sqlite.instances.get('tacendum.sqlite')!.execute;
+      const run = execute.getMockImplementation()!;
+      execute.mockImplementation(async (sql, ...args) => {
+        if (String(sql).includes('FROM chats WHERE peerId') && args[0]?.[0] === CARA) {
+          entered.resolve();
+          await resume.promise;
+        }
+        return run(sql, ...args);
+      });
+      const m = mid('A21');
+      const msgId = ANA + '.' + m;
+      const mention = JSON.stringify({ tcm: 'mention', text: MENTION_MARK + ' private words', who: [CARA] });
+      jest.mocked(announceIncoming).mockClear();
+      const wire = await deliver(gMsg(ROOM, m, mention), ANA);
+      await entered.promise;
+      try {
+        const now = Date.now();
+        if (disposition === 'expires') {
+          await db.armRoomExpiry(ROOM, now);
+          await db.sweepExpired(now);
+          expect(await db.getMessage(msgId, 'in')).toBeNull();
+        } else {
+          await db.tombstoneMessage(ROOM, msgId, 'in', now);
+          expect((await db.getMessage(msgId, 'in'))?.deletedAt).toBe(now);
+        }
+      } finally {
+        resume.resolve();
+        await flush();
+      }
+
+      expect((await db.getChat(ROOM))?.lastMessageText).toBe('New group');
+      expect(announceIncoming).not.toHaveBeenCalled();
+      expect(acksFor(wire)).toHaveLength(1);
+    },
+  );
 
   it('an inbound edit of an OLDER row keeps the newest (mention) preview resolved — refreshPreview carries the resolver too', async () => {
     await acceptRoom();

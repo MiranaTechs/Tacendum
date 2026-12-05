@@ -36,24 +36,19 @@ import { redactCredentials, redactValues } from './render.js';
  *
  * What is NOT a Reporter, and therefore still owns its own belt — RE-DERIVED
  * by reading every `process.stdout.write` and `console.log` in
- * packages/cli/src, because the previous inventory named four exceptions and
- * there were five:
+ * packages/cli/src:
  *   - the top-level error printer in main.ts, which cannot use a Reporter
  *     because it has to work when constructing one is what threw. It calls
  *     `sanitizeForTerminal`, which redacts.
  *   - `cmdDoctor`'s two arms, which redact/sanitize explicitly and say so.
- *   - the fixed-prose `console.log`s (the help text, the version banner, the
- *     safety-number lines, `mcp install`'s snippet): no server- or
- *     profile-derived value reaches them.
- *   - **the MCP transport (mcp.ts), which the last inventory missed entirely.**
- *     stdout there IS the JSON-RPC stream, so it cannot be a Reporter — a
- *     framing byte of ours would corrupt it. It was therefore serializing
- *     tool results outside every boundary this class installs, and
- *     `tacendum_whoami` returned the bearer in BOTH `content[0].text` and
- *     `structuredContent` under the same `userId === authToken` response the
- *     structured gate reproduces. mcp.ts now puts every frame through
- *     `redactValues` at its own single serialization point, which is this
- *     class's rule rather than a copy of its code.
+ *   - the fixed-prose `console.log`s (the help texts, the room usage, the
+ *     version banner, the safety-number lines): no server- or profile-derived
+ *     value reaches them.
+ *   - a live call's CALL and GCALL lines (call.ts, group-call.ts), each through
+ *     its one `emit` gate, which prints only values this CLI computed and ids
+ *     in strict ULID grammar; and the chat lines `listen --calls` prints
+ *     (call-session.ts), which are rendered text through `prefixLines`, as
+ *     `listen`'s are.
  * Every other structured printer in main.ts (`calllog`, `gcall`, `whoami`)
  * routes through this class rather than calling `console.log` with a
  * `JSON.stringify` of its own.
@@ -186,12 +181,11 @@ export class Reporter {
   }
 
   /**
-   * The awaited form for a protocol boundary whose durable state may advance
-   * only after stdout has accepted the complete record. Ordinary CLI results
-   * do not need this — main keeps the event loop alive while stdout drains —
-   * but a blocking provider hook hard-exits on a deadline, so its approval
-   * journal must not say “returned” while bytes are still buffered or a
-   * write callback has reported failure.
+   * The awaited form for a caller whose durable state may advance only after
+   * stdout has accepted the complete record. Ordinary CLI results do not need
+   * this — main keeps the event loop alive while stdout drains — but a caller
+   * that exits on a deadline must not record a result as returned while bytes
+   * are still buffered or a write callback has reported failure.
    */
   emitRecordAsync(record: Record<string, unknown>, opts: { pretty?: boolean } = {}): Promise<void> {
     this.clear();

@@ -26,10 +26,11 @@ import {
 } from '../media';
 import { messaging } from '../messaging';
 import { shareIdMessage } from '../peerId';
-import { deleteAccount } from '../registration';
+import { deleteAccount, pendingDeletionPhase } from '../registration';
 import { session } from '../session';
 import { useTheme } from '../theme';
 import { Avatar } from '../ui/Avatar';
+import { MachineDeletionPanel } from '../ui/LegacyAgentsSection';
 import { PinPad } from '../ui/PinPad';
 import {
   IdentityRow,
@@ -51,7 +52,10 @@ interface Props {
   onProfileChanged: (profile: ProfileRow) => void;
   onOpenSettings: () => void;
   onSignedOut: () => void;
-  onDeletionPending?: () => void;
+  /** The delete left its request stored, so the next unlock would carry it
+   * on: the app takes over with its protected cover. `cause` is what the
+   * delete failed with. */
+  onDeletionPending?: (cause: unknown) => void;
 }
 
 const NAME_MAX = 40;
@@ -128,7 +132,22 @@ const COPY = {
   deleteWrongCode: 'Wrong code.',
   deleteCooldown: 'Too many tries. Wait a bit, then try again.',
   deleteCheckFailed: 'Something went wrong. Nothing was deleted — try again.',
+  /** A 429 on the delete: account deletion and machine disconnects share one
+   * allowance on the server. The server's wait, held to at least a second,
+   * and a minute when it gave none. */
+  deleteRateLimited: (seconds: number | null) =>
+    `Wait ${Math.max(1, seconds ?? 60)} s before deleting again.`,
 } as const;
+
+/** Whether a failed delete left its request stored and armed, so that the
+ * next unlock would carry it on. A read that fails counts as stored. */
+async function deletionRequestStored(): Promise<boolean> {
+  try {
+    return (await pendingDeletionPhase()) === 'requested';
+  } catch {
+    return true;
+  }
+}
 
 /**
  * What a peer will actually receive: one line, no leading or trailing space.
@@ -188,6 +207,14 @@ export function ProfileScreen({
    * LockScreen precedent before it. `signingOut` stays, for the UI. */
   const signingOutRef = useRef(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
+  /** The server refused the delete because the account still has machines:
+   * the count it gave in its latest refusal, and how many refusals this
+   * confirm panel has had. Null until the first one; cleared when the panel
+   * closes. */
+  const [crewBlock, setCrewBlock] = useState<{
+    serverCount: number | null;
+    refusals: number;
+  } | null>(null);
   /**
    * Whether App Lock guards the delete: read at mount and again when the
    * panel opens; the session override wins over the Keychain so a duress
@@ -315,6 +342,7 @@ export function ProfileScreen({
           if (signingOutRef.current) return true;
           setConfirmingSignOut(false);
           setSignOutError(null);
+          setCrewBlock(null);
           return true;
         }
         if (editingRef.current) {
@@ -431,11 +459,43 @@ export function ProfileScreen({
       await deleteAccount();
       onSignedOut();
     } catch (error) {
-      // A lost response does not prove that DELETE never reached the server.
-      // Essential local cleanup has its own retry state after confirmation.
-      const cleanupPending = error instanceof Error && error.name === 'AccountCleanupPendingError';
-      setSignOutError(cleanupPending ? COPY.cleanupPending : COPY.signOutFailed);
-      if (cleanupPending) onDeletionPending?.();
+      const failure = error as {
+        name?: string;
+        status?: number;
+        retryAfterSeconds?: number | null;
+        serverCount?: number | null;
+        disarmed?: boolean;
+      } | null;
+      if (failure?.name === 'CrewNotEmptyError' && failure.disarmed !== false) {
+        // Nothing was deleted and nothing is pending: the panel below lists
+        // the machines to disconnect first.
+        const serverCount = failure.serverCount ?? null;
+        setCrewBlock(prev => ({ serverCount, refusals: (prev?.refusals ?? 0) + 1 }));
+        setSignOutError(null);
+      } else if (failure?.name === 'CrewNotEmptyError') {
+        // Refused for machines, but this device could not record that, so
+        // the request is still armed: retiring machines now could let it
+        // delete the account at a later unlock. No machine action here; the
+        // app's protected cover takes over until the request is disarmed.
+        setSignOutError(null);
+        onDeletionPending?.(error);
+      } else {
+        // A lost response does not prove that DELETE never reached the server.
+        // Essential local cleanup has its own retry state after confirmation.
+        const cleanupPending = failure?.name === 'AccountCleanupPendingError';
+        const rateLimited = failure?.name === 'ApiRequestError' && failure.status === 429;
+        setSignOutError(
+          cleanupPending
+            ? COPY.cleanupPending
+            : rateLimited
+              ? COPY.deleteRateLimited(failure.retryAfterSeconds ?? null)
+              : COPY.signOutFailed,
+        );
+        // A request still stored is one the next unlock would carry on:
+        // closing this panel would not keep the account. The app's cover
+        // takes over, with Try again and Keep my account.
+        if (cleanupPending || (await deletionRequestStored())) onDeletionPending?.(error);
+      }
       signingOutRef.current = false;
       setSigningOut(false);
     }
@@ -978,6 +1038,7 @@ export function ProfileScreen({
                         onPress={() => {
                           setConfirmingSignOut(false);
                           setSignOutError(null);
+                          setCrewBlock(null);
                         }}
                         disabled={signingOut}
                         accessibilityRole="button"
@@ -1054,6 +1115,14 @@ export function ProfileScreen({
                         testID="sign-out-error"
                         // A sheet on the confirm panel.
                         surface={t.color.paperSheet}
+                      />
+                    ) : null}
+                    {crewBlock !== null ? (
+                      <MachineDeletionPanel
+                        serverCount={crewBlock.serverCount}
+                        lockOn={deleteLockOn === true}
+                        refusals={crewBlock.refusals}
+                        onAllDisconnected={() => setSignOutError(null)}
                       />
                     ) : null}
                   </View>

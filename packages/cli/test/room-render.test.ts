@@ -10,7 +10,6 @@ const { renderBody, maySpool, UNSUPPORTED_TEXT } = await import('../src/render.j
 const { groupBodyRenderer } = await import('../src/room-render.js');
 const { FileGroupStore } = await import('../src/rooms.js');
 const { FileStores } = await import('../src/stores.js');
-const { MessageLog } = await import('../src/msglog.js');
 const { saveProfile } = await import('../src/profile.js');
 const { foldRoster, ownerOnlyPolicy, verdictFor } = await import(
   '@tacendum/shared/group-fold'
@@ -342,127 +341,34 @@ describe('grp.hist — announcements are room events; transcript entries are CLA
   });
 });
 
-describe('grp.consent — the member-consent announcement', () => {
+describe('grp.consent — a sharing stance builds up to 34 still send', () => {
   const consent = (a: string, s: 'share' | 'hold', n = 1) =>
     JSON.stringify({ tcm: 'grp.consent', g: ROOM, a, s, n });
-  // The subject `a` is an AGENT-CLASS room co-member. Since the roster-class
-  // ruling the CLI holds the same marker-OR-class signal the
-  // app's handleGroupConsent reads, so the old member-only ceiling — the
-  // recorded residual under which a stance about a NON-agent co-member still
-  // rendered — is closed: the subject must be a member AND (fold-classed
-  // 'integration' OR heard AI-marked here). Scenarios therefore admit the
-  // agent WITH the owner's class claim.
-  const admit = (c: string, id: string, n = 2, cls?: 'integration') =>
+
+  it('renders nothing, changes no room state, and is never spooled', () => {
+    const c = 'consent';
+    anchor(c); // room [ANA, BEN, CARA], owner ANA
     render(
       c,
       ANA,
-      JSON.stringify({
-        tcm: 'grp.roster',
-        g: ROOM,
-        m: id,
-        s: 'in',
-        n,
-        ...(cls !== undefined ? { c: cls } : {}),
-      }),
+      JSON.stringify({ tcm: 'grp.roster', g: ROOM, m: DAVE, s: 'in', n: 2, c: 'integration' }),
     );
-
-  it('a member’s own stance about a CLASS-marked agent member renders as the sentence', () => {
-    const c = 'consent';
-    anchor(c); // room [ANA, BEN, CARA], owner ANA
-    admit(c, DAVE, 2, 'integration'); // the owner's write says what DAVE is
-    // CARA (a member) shares with, then holds back from, DAVE (the agent). The
-    // subject is the authenticated writer, carried by the caller's [from]
-    // prefix (the roster case's rule), so the sentence is object-focused.
-    expect(render(c, CARA, consent(DAVE, 'share')).text).toBe(
-      `[Kitchen] [is sharing with ${DAVE}]`,
-    );
-    expect(render(c, CARA, consent(DAVE, 'hold', 2)).text).toBe(
-      `[Kitchen] [isn’t sharing with ${DAVE}]`,
-    );
+    const store = FileGroupStore.load(c, ROOM);
+    const slotsBefore = JSON.stringify(store.listSlots());
+    for (const [from, stance] of [
+      [CARA, consent(DAVE, 'share')],
+      [CARA, consent(DAVE, 'hold', 2)],
+      [ANA, consent(DAVE, 'share', 3)],
+    ] as const) {
+      const r = render(c, from, stance);
+      expect(r.text).toBe('');
+      expect(maySpool(r)).toBe(false);
+    }
+    expect(JSON.stringify(FileGroupStore.load(c, ROOM).listSlots())).toBe(slotsBefore);
   });
 
-  it('a stance about a MARKER-heard agent member renders too — pre-field rooms keep their sentence', () => {
-    const c = 'consent-marker';
-    anchor(c);
-    admit(c, DAVE); // unclassed roster (an old-build owner)…
-    new FileStores(c); // ensure the client dir exists for the spool
-    // …but this client HAS heard DAVE speak AI-marked in this room.
-    new MessageLog(c).append({
-      id: '01AGENTROWAAAAAAAAAAAAAA01',
-      dir: 'in',
-      peer: DAVE,
-      ts: Date.now(),
-      tcm: 'grp.msg',
-      text: 'hi',
-      read: true,
-      grp: ROOM,
-      ai: true,
-    });
-    expect(render(c, CARA, consent(DAVE, 'share')).text).toBe(
-      `[Kitchen] [is sharing with ${DAVE}]`,
-    );
-  });
-
-  it('once ANY class exists, a stance about a NON-AGENT co-member renders NOTHING — the ceiling is closed', () => {
-    const c = 'consent-nonagent';
-    anchor(c);
-    admit(c, DAVE, 2, 'integration'); // the room HAS a classed agent…
-    // …so the strict gate applies: CARA and BEN are genuine members, but a
-    // stance naming the un-classed, never-marked BEN is meaningless and a
-    // spoof vector ("Mallory isn't sharing with Bob") — dropped, as the app
-    // drops it. Remove the strict gate and this reddens.
-    expect(render(c, CARA, consent(BEN, 'hold')).text).toBe('');
-    expect(render(c, CARA, consent(BEN, 'share')).text).toBe('');
-  });
-
-  it('a room whose fold carries NO class keeps the member-only ceiling — the legitimate stance still renders', () => {
-    const c = 'consent-classless';
-    anchor(c);
-    admit(c, DAVE); // an old-build or fresh-CLI owner: no class was ever written
-    // No marker either: pre-consent the agent structurally CANNOT have spoken
-    // to this client (the server refuses those legs), so member ∧ (class ∨
-    // marker) would render NOTHING legitimate in this room — the deadlock
-    // shape again, at the render seam. The fallback keeps the pre-ruling
-    // member-only ceiling until the owner's first class write arrives.
-    // Delete the class-less fallback and this reddens.
-    expect(render(c, CARA, consent(DAVE, 'share')).text).toBe(
-      `[Kitchen] [is sharing with ${DAVE}]`,
-    );
-    expect(render(c, CARA, consent(DAVE, 'hold', 2)).text).toBe(
-      `[Kitchen] [isn’t sharing with ${DAVE}]`,
-    );
-  });
-
-  it('a stance about a subject who is NOT a room member is DROPPED — a spoofed line about an arbitrary account renders nothing', () => {
-    const c = 'consent-spoof';
-    anchor(c); // DAVE is NOT admitted
-    // CARA is a genuine member, but the SUBJECT — DAVE — is not in
-    // [ANA, BEN, CARA]. Membership is still the floor: a class or marker for
-    // a non-member could not save the line, and none exists anyway.
-    expect(render(c, CARA, consent(DAVE, 'hold')).text).toBe('');
-    expect(render(c, CARA, consent(DAVE, 'share')).text).toBe('');
-  });
-
-  it('a NON-member cannot narrate the room’s sharing — nothing renders', () => {
-    const c = 'consent-nonmember';
-    anchor(c);
-    admit(c, DAVE, 2, 'integration'); // a genuine agent member as the subject
-    // The WRITER is the outsider here: a stranger who learned the gid.
-    const STRANGER = '01GGGGGGGGGGGGGGGGGGGGGGGG';
-    expect(render(c, STRANGER, consent(DAVE, 'hold')).text).toBe('');
-  });
-
-  it('an unanchored room says nothing — no surface to announce into', () => {
+  it('says nothing about a room this client does not hold either', () => {
     expect(render('consent-unknown', CARA, consent(DAVE, 'share')).text).toBe('');
-  });
-
-  it('is not spooled and is not a carrier — an announcement, never conversation', () => {
-    const c = 'consent-spool';
-    anchor(c);
-    admit(c, DAVE, 2, 'integration'); // a genuine agent member, so the line renders
-    const r = render(c, CARA, consent(DAVE, 'hold'));
-    expect(r.carrier).toBe(false);
-    expect(maySpool(r)).toBe(false);
   });
 });
 
@@ -643,48 +549,8 @@ describe('PEOPLE in room sentences resolve through the stored names', () => {
   });
 });
 
-describe('the agent-side wall — a bound integration anchors rooms from its OWNER alone (the consent remediation)', () => {
-  function saveAgentProfile(name: string, ownerUserId?: string): void {
-    saveProfile({
-      name, identityKey: 'AAAA', userId: BEN,
-      deviceId: 1, authToken: 'tok', registrationId: 1,
-      accountClass: 'integration',
-      ...(ownerUserId !== undefined ? { ownerUserId } : {}),
-    });
-  }
-
-  it('a grp.new from a NON-owner is refused loudly and anchors NOTHING — a consented stranger cannot build a room inside the agent', () => {
-    const c = 'agent-wall';
-    saveAgentProfile(c, ANA); // bound to ANA
-    const r = render(c, CARA, newRoom); // CARA is not the agent's owner
-    expect(r.carrier).toBe(false);
-    expect(r.text).toContain('refused');
-    expect(r.text).toContain('joins only');
-    // Nothing applied: the gid stays unanchored, so the stranger's
-    // follow-up room traffic renders as silence, not as a room.
-    expect(FileGroupStore.load(c, ROOM).getOwner()).toBeUndefined();
-    expect(render(c, CARA, groupMsg('into the void')).text).toBe('');
-    // And the refusal is a room EVENT, never spooled conversation.
-    expect(maySpool(r)).toBe(false);
-  });
-
-  it('the OWNER’s grp.new anchors exactly as before — the wall gates senders, not the feature', () => {
-    const c = 'agent-owner-ok';
-    saveAgentProfile(c, ANA);
-    const r = render(c, ANA, newRoom);
-    expect(r.text).toBe(`[Kitchen] [started this room — ${ROOM}]`);
-    expect(FileGroupStore.load(c, ROOM).getOwner()).toBe(ANA);
-  });
-
-  it('an UNBOUND integration anchors nothing from anyone (fail closed: no owner, no rooms)', () => {
-    const c = 'agent-unbound';
-    saveAgentProfile(c); // integration class, no ownerUserId
-    const r = render(c, ANA, newRoom);
-    expect(r.text).toContain('refused');
-    expect(FileGroupStore.load(c, ROOM).getOwner()).toBeUndefined();
-  });
-
-  it('a HUMAN client is untouched: anyone may still invite a human (today’s behaviour, byte-identical)', () => {
+describe('who may start a room on this client', () => {
+  it('anyone may invite this client: a grp.new from any sender anchors the room', () => {
     const c = 'human-unwalled';
     saveProfile({
       name: c, identityKey: 'AAAA', userId: BEN,

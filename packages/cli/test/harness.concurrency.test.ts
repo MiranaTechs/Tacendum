@@ -10,17 +10,18 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 /**
  * INVARIANT HARNESS — N processes, one account directory, nothing lost.
  *
- * Every invariant below was violated by code that shipped, and each was found
- * by a human reviewer rather than by a test:
+ * Each invariant below names what goes wrong when processes sharing one
+ * account directory are not coordinated:
  *
- *  1. Two concurrent registrations minted OVERLAPPING prekey batches and
- *     clobbered each other's files, so the server was handed public keys whose
- *     private halves no longer existed — a sender given one of those can never
+ *  1. Two concurrent registrations that mint OVERLAPPING prekey batches
+ *     clobber each other's files, so the server is handed public keys whose
+ *     private halves no longer exist — a sender given one of those can never
  *     be decrypted, and the inbound path acks that message away as poison.
- *  2. Two concurrent renewals both minted, and `POST /v1/auth` revokes all
- *     prior sessions (one account, one live token), so whichever process
- *     retried held a dead token — and a late profile write could leave the
- *     REVOKED token on disk for every later invocation.
+ *  2. Two concurrent renewals that both mint leave the earlier token dead,
+ *     because `POST /v1/auth` revokes all prior sessions (one account, one
+ *     live token): the process holding the earlier token finds it refused on
+ *     any request it makes after the later mint — and a late profile write
+ *     can leave the REVOKED token on disk for every later invocation.
  *  3. A lock left behind wedges the account; a lock held by two processes at
  *     once corrupts the thing it guards.
  *
@@ -71,13 +72,11 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
  *     key". Against the previous revision's `publicKey()` derivation the same
  *     sabotage was invisible: the embedded half IS the wire bytes, so it
  *     passed with a whole account's worth of unanswerable keys published.
- *  - `auth.lock` removed from `AuthSession.mint()`: the renewal fleet failed
- *     with "3 of 4 processes came out of a shared renewal with dead
- *     credentials (server saw 5 mints, rejected 7 binds)", each failure's
- *     stderr showing `POST /v1/integrations/bind failed: 401 unauthorized:
- *     stale token` after its one retry. The previous revision only ever
- *     renewed under `register`, whose own lock serialized the mints
- *     upstream, so removing auth.lock kept it green.
+ *  - `auth.lock` removed from `AuthSession.mint()`: the renewal fleet fails
+ *     with "N of 4 processes came out of a shared renewal with dead
+ *     credentials", each failure's stderr showing a 401 `stale token` after
+ *     its one retry. Renewing only under `register` would not catch it:
+ *     register's own lock serializes the mints upstream.
  *  - `register.lock` pointed at a per-pid path (every acquisition succeeds,
  *     none excludes): failed with "800 published keys have no private half
  *     on disk: [101, 102, …]" — the unpublished-batch reclaim deletes a
@@ -97,6 +96,8 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
  */
 
 const CLI = join(process.cwd(), 'packages/cli/src/main.ts');
+/** One authenticated request through `AuthSession`, as its own process. */
+const AUTHED_CALL = join(process.cwd(), 'packages/cli/test/fixtures/authed-call.ts');
 const NAME = 'fleetbot';
 const USER_ID = '01HFLEETAAAAAAAAAAAAAAAAAA';
 
@@ -136,10 +137,7 @@ interface PublishedKey {
  * enough that unserialized mints would certainly overlap, without slowing
  * every other route to match.
  */
-function makeApi(
-  delayFor: (url: string) => number,
-  opts: { accountClass?: 'integration' } = {},
-) {
+function makeApi(delayFor: (url: string) => number) {
   let live = '';
   let expiries = 0;
   const mints: Mint[] = [];
@@ -147,7 +145,7 @@ function makeApi(
    * "success without publication" is detectable, not just duplicates. */
   const batches: PublishedKey[][] = [];
   let keysRejected = 0;
-  let bindsRejected = 0;
+  let ticketsRejected = 0;
 
   const server = createServer((req, res) => {
     let body = '';
@@ -177,11 +175,7 @@ function makeApi(
       if (req.url === '/v1/auth') {
         live = `tok-${mints.length + 1}`;
         mints.push({ token: live, at: Date.now() });
-        reply(200, {
-          userId: USER_ID,
-          authToken: live,
-          ...(opts.accountClass ? { accountClass: opts.accountClass } : {}),
-        });
+        reply(200, { userId: USER_ID, authToken: live });
         return;
       }
       if (req.url === '/v1/keys') {
@@ -209,16 +203,16 @@ function makeApi(
         reply(200, {});
         return;
       }
-      if (req.url === '/v1/integrations/bind') {
+      if (req.url === '/v1/ws-ticket') {
         // Same live-token rule as /v1/keys: this is the authed route the
         // renewal fleet exercises, and a stale bearer here is exactly what a
         // process holds after a sibling's mint revoked it.
         if (!bearerIsLive) {
-          bindsRejected += 1;
+          ticketsRejected += 1;
           reply(401, { error: { code: 'unauthorized', detail: 'stale token' } });
           return;
         }
-        reply(200, {});
+        reply(200, { ticket: 'dGlja2V0LWZvci10aGUtZmxlZXQ' });
         return;
       }
       reply(404, { error: { code: 'not_found', detail: 'unmocked' } });
@@ -232,7 +226,7 @@ function makeApi(
     publishedIds: (): number[] => batches.flat().map((k) => k.keyId),
     liveToken: () => live,
     rejected: () => keysRejected,
-    bindsRejected: () => bindsRejected,
+    ticketsRejected: () => ticketsRejected,
     /** Revoke the live token out from under everyone — the day-31 expiry. */
     expire: (): void => {
       expiries += 1;
@@ -251,6 +245,34 @@ function runCli(
     // (its claimed prekey count) back off stdout to bind it to what the mock
     // actually accepted.
     const child = spawn(process.execPath, ['--import', 'tsx', CLI, ...args, '--json'], {
+      env: {
+        ...process.env,
+        TACENDUM_HOME: homeDir,
+        TACENDUM_API: base,
+        TACENDUM_WS: 'ws://127.0.0.1:9/ws',
+        NODE_USE_SYSTEM_CA: '0',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    child.stdin.end();
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d: Buffer) => (stdout += d.toString()));
+    child.stderr.on('data', (d: Buffer) => (stderr += d.toString()));
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+/** `fixtures/authed-call.ts` for `name`: one socket-ticket request through the
+ * account's renewable credential, in its own process. */
+function runAuthedCall(
+  base: string,
+  homeDir: string,
+  name: string,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--import', 'tsx', AUTHED_CALL, name], {
       env: {
         ...process.env,
         TACENDUM_HOME: homeDir,
@@ -487,13 +509,13 @@ describe('a fleet of processes on one account directory', () => {
   it(
     'brings every process of an expired fleet back alive through one shared renewal',
     async () => {
-      // Defect (2) on the path where it actually races: the
-      // previous revision drove every renewal through `register`, whose own
-      // outer lock serialized the mints before auth.lock was ever contended —
-      // so REMOVING auth.lock kept it green. `pair` is an ordinary
-      // AuthSession-carrying command: it presents the stored token, takes the
-      // 401, and renews — with nothing upstream to serialize it. N of them
-      // starting from the same expired token is the day-31 `make -j` fan-out.
+      // Invariant 2 on the path where it actually races: a renewal driven
+      // through `register` is serialized by register's own outer lock before
+      // auth.lock is ever contended. The fixture is an ordinary
+      // AuthSession-carrying request, exactly as every command makes one: it
+      // presents the stored token, takes the 401, and renews — with nothing
+      // upstream to serialize it. N of them starting from the same expired
+      // token is the day-31 `make -j` fan-out.
       //
       // `/v1/auth` is held open a few hundred ms with variance, because a
       // mint's revocation lands at request ARRIVAL: any two renewals inside
@@ -502,7 +524,6 @@ describe('a fleet of processes on one account directory', () => {
       // the token left on disk is the live one — so an implementation that
       // achieves them some other way than today's adopt-under-lock passes.
       const NAME2 = 'renewbot';
-      const OWNER = '01HBBBBBBBBBBBBBBBBBBBBBBB';
       const authDelays = [320, 180, 260, 90];
       let authCall = 0;
       const api = makeApi(
@@ -512,16 +533,13 @@ describe('a fleet of processes on one account directory', () => {
             : url === '/v1/auth/challenge'
               ? 40
               : 0,
-        // `pair` refuses locally unless the profile records the integration
-        // class, which the server states at auth time.
-        { accountClass: 'integration' },
       );
       await new Promise<void>((r) => api.server.listen(0, '127.0.0.1', r));
       const base = `http://127.0.0.1:${(api.server.address() as AddressInfo).port}`;
       const dir = mkdtempSync(join(tmpdir(), 'tacendum-renew-'));
 
       try {
-        const seed = await runCli(base, dir, ['register', NAME2, '--integration']);
+        const seed = await runCli(base, dir, ['register', NAME2]);
         expect(
           seed.code,
           `the seeding register failed — the fleet below would prove nothing:\n${seed.stderr.slice(0, 400)}`,
@@ -533,13 +551,13 @@ describe('a fleet of processes on one account directory', () => {
           api.expire();
 
           const runs = await Promise.all(
-            Array.from({ length: RENEWERS }, () => runCli(base, dir, ['pair', NAME2, OWNER])),
+            Array.from({ length: RENEWERS }, () => runAuthedCall(base, dir, NAME2)),
           );
 
           for (const r of runs) expect(r.code, 'exit 2 is forbidden').not.toBe(2);
 
-          // Unlike the register fleet, NO refusal is acceptable here: `pair`
-          // (like `send`) retries its 401 exactly once with whatever the
+          // Unlike the register fleet, NO refusal is acceptable here: the
+          // request (like `send`) retries its 401 exactly once with whatever the
           // renewal produced, so a process that still fails was left holding
           // a token a sibling's mint had revoked — the defect itself.
           const failed = runs.filter((r) => r.code !== 0);
@@ -547,7 +565,7 @@ describe('a fleet of processes on one account directory', () => {
             failed.map((r) => `exit ${r.code}: ${r.stderr.slice(0, 200)}`),
             `iteration ${iter}: ${failed.length} of ${RENEWERS} processes came out of a ` +
               `shared renewal with dead credentials (server saw ${api.mints.length} mints, ` +
-              `rejected ${api.bindsRejected()} binds)`,
+              `rejected ${api.ticketsRejected()} ticket requests)`,
           ).toEqual([]);
 
           // The shared on-disk value must be the LIVE token once the dust

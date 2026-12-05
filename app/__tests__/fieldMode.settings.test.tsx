@@ -1,5 +1,5 @@
 import React from 'react';
-import { Text } from 'react-native';
+import { NativeModules, Text } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import { setSecret } from 'tacendum-crypto';
 import * as calling from '../src/call';
@@ -276,6 +276,25 @@ describe('the Field Mode row', () => {
       order.indexOf('APP LOCK'),
     );
     expect(has(tree, 'settings-category-account')).toBe(false);
+  });
+
+
+  it('sweeps private notices on activation even when previews are already off', async () => {
+    crypto.__sharedState.set(PREVIEW_LEVEL_FILE, 'none');
+    await loadPreviewLevel();
+    const previous = NativeModules.TacendumMessaging;
+    const removePrivateNotices = jest.fn().mockResolvedValue(undefined);
+    NativeModules.TacendumMessaging = { removePrivateNotices };
+    const tree = await render();
+    try {
+      await press(tree, 'settings-fieldmode-on');
+
+      expect(selected(tree, 'settings-fieldmode-on')).toBe(true);
+      expect(removePrivateNotices).toHaveBeenCalledTimes(1);
+    } finally {
+      await unmount(tree);
+      NativeModules.TacendumMessaging = previous;
+    }
   });
 
   it('On moves every mapped control, and the individual rows follow', async () => {

@@ -56,22 +56,17 @@ describe('envelope round trip', () => {
     expect(parseEnvelope(encodeEnvelope(withAvatar))).toEqual(withAvatar);
   });
 
-  it('carries bounded AI notification requests and acknowledgements on profile cards', () => {
-    const withPreference = {
+  it('strips the AI notification and work fields older agent clients add, and the card still parses', () => {
+    const fromAnOlderAgent = JSON.stringify({
       ...PROFILE,
-      notifyPref: {
-        q: '01J8MEAPPR0VAQ4X2C6TKN9RFW',
-        routine: 'quiet' as const,
-      },
-      notifyPrefAck: {
-        q: '01J8MEAPPR0VAQ4X2C6TKN9RFX',
-        routine: 'all' as const,
-      },
-    };
-    expect(parseEnvelope(encodeEnvelope(withPreference))).toEqual(withPreference);
+      notifyPref: { q: '01J8MEAPPR0VAQ4X2C6TKN9RFW', routine: 'quiet' },
+      notifyPrefAck: { q: '01J8MEAPPR0VAQ4X2C6TKN9RFX', routine: 'all' },
+      work: { provider: 'claude', updatedAt: 1 },
+    });
+    expect(parseEnvelope(fromAnOlderAgent)).toEqual(PROFILE);
   });
 
-  it('drops only malformed AI notification metadata from an otherwise valid profile', () => {
+  it('a malformed AI notification field costs nothing either: the card still parses', () => {
     expect(
       parseEnvelope(
         JSON.stringify({

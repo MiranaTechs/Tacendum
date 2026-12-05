@@ -21,6 +21,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as db from '../db';
+import { subscribePhotoParentDeletion } from '../photoParentDeletion';
 import { messaging } from '../messaging';
 import { sanitizeDisplayName, shortId } from '../person';
 import { useTheme } from '../theme';
@@ -57,6 +58,17 @@ const DISMISS_VELOCITY = 0.8;
 /** Drag distance at which the photo reaches its faintest. */
 const FADE_SPAN = 400;
 
+function isLiveParent(
+  row: db.MessageRow | null,
+  msgId: string,
+  direction: 'in' | 'out',
+  peerId?: string,
+): row is db.MessageRow {
+  return row !== null && row.msgId === msgId && row.direction === direction &&
+    (peerId === undefined || row.peerId === peerId) && row.deletedAt == null &&
+    (row.expiresAt == null || row.expiresAt > Date.now());
+}
+
 /**
  * A photo, full screen. This is a destination with its own route — not a
  * floating modal over the conversation — which is why it can own the only
@@ -83,9 +95,18 @@ export function PhotoViewerScreen({
   const vw = usePaneWidth();
   const { height: vh } = useWindowDimensions();
 
-  const [photo, setPhoto] = useState<db.AttachmentRow | null>(null);
-  const [message, setMessage] = useState<db.MessageRow | null>(null);
-  const [chat, setChat] = useState<db.ChatRow | null>(null);
+  const routeKey = JSON.stringify([msgId, direction, peerId]);
+  const [snapshot, setSnapshot] = useState<{
+    key: string;
+    message: db.MessageRow | null;
+    photo: db.AttachmentRow | null;
+    chat: db.ChatRow | null;
+  } | null>(null);
+  const current = snapshot?.key === routeKey ? snapshot : null;
+  const parent = current?.message ?? null;
+  const message = isLiveParent(parent, msgId, direction, peerId) ? parent : null;
+  const photo = message ? current?.photo ?? null : null;
+  const chat = message ? current?.chat ?? null : null;
   const [chromeVisible, setChromeVisible] = useState(true);
   const [quarter, setQuarter] = useState(0);
 
@@ -97,49 +118,69 @@ export function PhotoViewerScreen({
   const spin = useRef(new Animated.Value(0)).current;
   const chromeFade = useRef(new Animated.Value(1)).current;
 
-  // A photo can land while its viewer is already open (an attachment left
-  // 'pending' by a previous launch re-downloads on boot), so this follows the
-  // row rather than reading it once. The identity guard matters: notify fires
-  // on every receipt and reaction, and a fresh dataB64 string would make RN
-  // re-decode the image each time.
-  useEffect(() => {
-    const read = () => {
-      void db
-        .getAttachment(msgId, direction)
-        .then(next =>
-          setPhoto(prev =>
-            prev?.state === next?.state && prev?.dataB64 === next?.dataB64
-              ? prev
-              : next,
-          ),
-        )
-        .catch(() => undefined); // db closed behind the lock screen
-    };
-    read();
-    return messaging.subscribe(read);
-  }, [msgId, direction]);
-
+  // Track the parent and the bytes together. A late read or download may
+  // not replace a newer result that already hid the photo.
   useEffect(() => {
     let live = true;
-    void db
-      .getMessage(msgId, direction)
-      .then(async row => {
-        if (!live) return;
-        setMessage(row);
-        // The AUTHOR outranks the route id: in a room thread the route
-        // carries the ROOM's id, and a room's chats row names the room, not
-        // whoever took the photo. `authorId` is the authenticated writer; a 1:1 row has none, and there the thread id IS
-        // the author.
-        const who = row?.authorId ?? peerId ?? row?.peerId;
-        if (!who) return;
-        const found = await db.getChat(who);
-        if (live) setChat(found);
-      })
-      .catch(() => undefined);
+    let deleted = false;
+    let version = 0;
+    const clear = () => setSnapshot({ key: routeKey, message: null, photo: null, chat: null });
+    const unsubscribeDeletion = subscribePhotoParentDeletion((removedId, removedDirection) => {
+      if (removedId !== msgId || removedDirection !== direction) return;
+      deleted = true;
+      clear();
+    });
+    const read = () => {
+      if (deleted) return;
+      const id = ++version;
+      const latest = () => live && !deleted && id === version;
+      const hide = () => {
+        if (latest()) clear();
+      };
+      void (async () => {
+        const row = await db.getMessage(msgId, direction);
+        if (!latest()) return;
+        if (!isLiveParent(row, msgId, direction, peerId)) return hide();
+        const [attachment, sender] = await Promise.all([
+          db.getAttachment(msgId, direction),
+          db.getChat(row.authorId ?? row.peerId).catch(() => null),
+        ]);
+        if (!latest()) return;
+        // Retraction or expiry can commit while the bytes or sender are being
+        // read, before the refresh that tells this viewer to read again.
+        const freshParent = await db.getMessage(msgId, direction);
+        if (!latest()) return;
+        if (!isLiveParent(freshParent, msgId, direction, row.peerId) ||
+            freshParent.authorId !== row.authorId) return hide();
+        setSnapshot({ key: routeKey, message: freshParent, photo: attachment, chat: sender });
+      })().catch(hide);
+    };
+    read();
+    const unsubscribe = messaging.subscribe(read);
     return () => {
       live = false;
+      unsubscribe();
+      unsubscribeDeletion();
     };
-  }, [msgId, direction, peerId]);
+  }, [msgId, direction, peerId, routeKey]);
+
+  // Hide at the deadline even if the database sweep or its refresh is late.
+  const deadline = message?.expiresAt ?? null;
+  useEffect(() => {
+    if (deadline === null) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = () => {
+      const remaining = deadline - Date.now();
+      if (remaining > 0) {
+        timer = setTimeout(tick, Math.min(remaining, 24 * 60 * 60 * 1000));
+        return;
+      }
+      setSnapshot(prev => prev?.key === routeKey && prev.message?.expiresAt === deadline
+        ? { key: routeKey, message: null, photo: null, chat: null } : prev);
+    };
+    tick();
+    return () => clearTimeout(timer);
+  }, [deadline, routeKey]);
 
   // Named only once the row is loaded: the route's peerId is the THREAD id,
   // which in a room is the room's ULID — naming from it before the row
@@ -184,7 +225,7 @@ export function PhotoViewerScreen({
   // A row with no bytes cannot be rendered whatever it claims about itself.
   const ready = state === 'ready' && !!photo?.dataB64;
   const failed = state === 'failed' || (state === 'ready' && !photo?.dataB64);
-  const loading = !ready && !failed;
+  const loading = !ready && !failed && (current === null || message !== null);
 
   useEffect(() => {
     AccessibilityInfo.announceForAccessibilityWithOptions(
@@ -376,10 +417,12 @@ export function PhotoViewerScreen({
     void db
       .getMessage(msgId, direction)
       .then(row =>
-        row ? messaging.retryAttachment(msgId, direction, row.body) : undefined,
+        isLiveParent(row, msgId, direction, peerId)
+          ? messaging.retryAttachment(msgId, direction, row.body)
+          : undefined,
       )
       .catch(() => undefined);
-  }, [direction, msgId]);
+  }, [direction, msgId, peerId]);
 
   const barHeight = t.layout.headerHeight;
   const chromeStyle = {

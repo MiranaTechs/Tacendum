@@ -83,7 +83,7 @@ beforeEach(async () => {
   sqlite.reset();
   db.setWorkspace('real');
   await db.initDb();
-  // The lookup ledger is the DEVICE's, per process (the gate pass): every
+  // The lookup ledger is the DEVICE's, per process: every
   // test starts its day and minute empty.
   resetLookupPacing();
   nativeQr.__qr.reset();

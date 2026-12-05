@@ -71,9 +71,11 @@ dependencies already listed under `app`.
 
 ## libsignal
 
-`@signalapp/libsignal-client` provides the protocol implementation used for
-end-to-end encryption in the CLI and server. Its installed metadata declares
-`AGPL-3.0-only`, matching this project's license.
+`@signalapp/libsignal-client` provides the Signal protocol implementation the
+CLI uses to encrypt and decrypt messages end to end. The server uses it only to
+verify signatures made with account identity keys; it does not encrypt or
+decrypt messages. Its installed metadata declares `AGPL-3.0-only`, matching
+this project's license.
 
 ## License texts
 

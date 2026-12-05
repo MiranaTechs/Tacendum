@@ -11,7 +11,7 @@
  * prevent. This module is the single point of resolution — copy interpolates
  * `DEVICE_NOUN` and never hardcodes a device noun again, so a third platform
  * or a new idiom is one line here instead of another fork at sixty sites
- * (android.copy.divergences.test.ts enforces exactly that).
+ * (a repo-wide scan of user-visible copy enforces exactly that).
  *
  * IDIOM-DRIVEN, NEVER WINDOW-DRIVEN — windowClass.ts's rule, inverted, on
  * purpose. The window class asks "how wide is this window right now" and must

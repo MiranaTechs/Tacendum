@@ -114,8 +114,8 @@ export interface AccountsDeps {
     | 'saveLinkGroup'
     | 'upsertLinkedDevice'
   > &
-    /** The username class's local rows the downgrade takes with it (the
-     * gate pass, 2026-10-08): the dissolve's last exit tombstones the name
+    /** The username class's local rows the downgrade takes with it: the
+     * dissolve's last exit tombstones the name
      * server-side, so a row left behind read, on the next visit, as
      * "changed or removed from another device". Optional for the suites
      * that build deps by hand; the default deps wire the real module. */
@@ -206,7 +206,7 @@ export type AttachRequestOutcome = 'sent' | 'refused' | 'failed';
 
 /** The attach code request's answers: the recovery request's three, plus
  * the self-keyed 429s the request step may tell apart (D2; split by
- * Retry-After at the gate pass): 'rate_limited' is this device's burst
+ * Retry-After): 'rate_limited' is this device's burst
  * window (seconds — "wait a minute"), 'rate_limited_today' the account's
  * daily allowance (hours — "they reset at midnight UTC"). */
 export type AttachCodeOutcome = AttachRequestOutcome | 'rate_limited' | 'rate_limited_today';
@@ -405,7 +405,7 @@ export async function downgradeToAnonymous(
   // the account's username server-side (nobody reclaims), so the local
   // username row and this device's cool-down memories go with it below —
   // a row left behind read, on the next visit, as "changed or removed from
-  // another device" (the gate pass, 2026-10-08). A lazily minted solo group
+  // another device". A lazily minted solo group
   // has no local row and keeps its name through the email leg alone.
   const grouped = (await deps.db.loadLinkGroup()) !== null;
   try {

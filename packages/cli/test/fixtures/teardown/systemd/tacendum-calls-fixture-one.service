@@ -1,0 +1,13 @@
+[Unit]
+Description=Tacendum calls (fixture-one) — calls — declines incoming calls so a sleeping account is not a ringing one
+
+[Service]
+ExecStart=@@HOME@@/node/bin/node @@ENTRY@@ listen fixture-one --calls --auto-decline --seconds 0 --plain
+Restart=always
+RestartSec=60
+StandardOutput=null
+StandardError=append:@@HOME@@/.tacendum/state/fixture-one/calls.err.log
+Environment=TACENDUM_HOME=@@HOME@@/.tacendum
+
+[Install]
+WantedBy=default.target

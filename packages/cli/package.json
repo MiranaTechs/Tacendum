@@ -1,7 +1,8 @@
 {
   "name": "@tacendum/cli",
   "version": "0.1.0",
-  "description": "End-to-end encrypted notifications to your phone from CLIs, cron jobs, CI, and AI coding agents - each integration is its own cryptographically distinct named sender (Signal protocol via libsignal).",
+  "private": true,
+  "description": "Tacendum's end-to-end encrypted command-line test client (Signal protocol via libsignal), which the repository's end-to-end tests run. Not published.",
   "type": "module",
   "license": "AGPL-3.0-only",
   "homepage": "https://github.com/MiranaTechs/Tacendum",
@@ -14,15 +15,10 @@
     "url": "https://github.com/MiranaTechs/Tacendum/issues"
   },
   "keywords": [
-    "notifications",
-    "push",
     "e2ee",
     "end-to-end-encryption",
     "signal-protocol",
     "libsignal",
-    "claude-code",
-    "codex",
-    "hooks",
     "cli"
   ],
   "bin": {
@@ -51,9 +47,6 @@
   },
   "optionalDependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.228"
-  },
-  "publishConfig": {
-    "access": "public"
   },
   "engines": {
     "node": ">=20.12"

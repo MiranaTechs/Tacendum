@@ -4,7 +4,14 @@ import {
   NativeModules,
   Platform,
 } from 'react-native';
-import { previewFor } from './envelope';
+import {
+  MENTION_MARK,
+  RETIRED_TEXT,
+  UNSUPPORTED_TEXT,
+  parseEnvelope,
+  previewFor,
+} from './envelope';
+import { linkMessageNotice } from './notificationCleanup';
 import { setWsWakeScheduler, type WsWake, type WsWakeScheduler } from './ws';
 
 /**
@@ -57,16 +64,22 @@ import { setWsWakeScheduler, type WsWake, type WsWakeScheduler } from './ws';
  * what the level allowed. */
 export type NotifyVerdict = 'blocked' | 'generic' | 'sender' | 'full' | 'skipped';
 
+export interface IncomingMessageNotice {
+  from: string;
+  msgId: string;
+  messageId: string;
+  conversationId: string;
+  roomId: string;
+  preview: string;
+  structured: boolean;
+}
+
 interface TacendumMessagingNative {
   start(): Promise<void>;
   stop(): Promise<void>;
-  notifyMessage(payload: {
-    from: string;
-    msgId: string;
-    roomId: string;
-    preview: string;
-    structured: boolean;
-  }): Promise<string>;
+  notifyMessage(payload: IncomingMessageNotice): Promise<string>;
+  /** Replace an existing wire wake quietly. Never create a foreground notice. */
+  replaceMessageWake?(payload: IncomingMessageNotice): Promise<string>;
   captureNavIntent(): Promise<boolean>;
   deviceIdle(): Promise<boolean>;
   serviceRunning(): Promise<boolean>;
@@ -491,13 +504,65 @@ function stopSubscriptions(): void {
 }
 
 /**
- * `{"tcm":` — envelope.ts's own sentinel, restated because it is not exported
- * and because this is the same one-directional rule NotificationService.swift
- * applies: a body that announces itself as STRUCTURE may only ever show a
- * fixed constant, never its own words. `previewFor` returns exactly that
- * constant for every kind it knows, so the flag and the line travel together.
+ * `{"tcm":` — envelope.ts's own sentinel, restated because it is not
+ * exported. Only a body that opens with it can be previewed as a fixed line.
  */
 const ENVELOPE_SENTINEL = '{"tcm":';
+
+/**
+ * The kinds `previewFor` names with a fixed line of its own ("Photo",
+ * "Members changed", "History shared", …) and never with anyone's words. A
+ * kind missing from this list is announced as words, which a room banner
+ * never shows: a kind added later falls to the generic body, the direction
+ * that shows less, until it is listed here.
+ */
+const FIXED_LINE_KINDS: ReadonlySet<string> = new Set([
+  'image',
+  'voice',
+  'file',
+  'loc',
+  'shot',
+  'timer',
+  'vault',
+  'grp.new',
+  'grp.roster',
+  'grp.consent',
+  'grp.del',
+  'grp.set',
+  'grp.hist',
+]);
+
+/**
+ * Whether `previewFor` answered `body` with one of its fixed lines rather
+ * than with somebody's words: the `structured` mark the native handler
+ * reads. In a room the handler shows the preview line only when it is
+ * marked, because a room banner may say "Photo" and never what anyone wrote;
+ * NotificationService.swift holds the same rule on iOS.
+ *
+ * Words: ordinary text; a body that opens like structure but cannot be read
+ * and declares no kind, which is previewed as its own bytes; and the words
+ * of a reply, of an agent's message and of a mention. Fixed lines: the kinds
+ * above, the update and retired notices for a kind this build cannot read,
+ * and "Mention" for a mention left with nothing but its marks.
+ */
+function previewIsFixedLine(body: string, preview: string): boolean {
+  if (preview === '' || !body.startsWith(ENVELOPE_SENTINEL)) return false;
+  const envelope = parseEnvelope(body);
+  if (envelope === null) {
+    return preview === UNSUPPORTED_TEXT || preview === RETIRED_TEXT;
+  }
+  // A room message or a device leg previews as whatever it wraps.
+  if (envelope.tcm === 'grp.msg' || envelope.tcm === 'dev.msg') {
+    return previewIsFixedLine(envelope.b, preview);
+  }
+  if (envelope.tcm === 'mention') {
+    return (
+      preview === 'Mention' &&
+      envelope.text.split(MENTION_MARK).join('').trim() === ''
+    );
+  }
+  return FIXED_LINE_KINDS.has(envelope.tcm);
+}
 
 /**
  * Announce one delivered message, if this platform announces anything.
@@ -512,31 +577,40 @@ const ENVELOPE_SENTINEL = '{"tcm":';
 export async function announceIncoming(entry: {
   from: string;
   msgId: string;
+  messageId: string;
+  conversationId: string;
   roomId: string | null;
   body: string;
 }): Promise<NotifyVerdict> {
+  if (Platform.OS === 'ios') {
+    await linkMessageNotice(entry.from, entry.msgId, entry.conversationId, entry.messageId);
+    return 'skipped';
+  }
   const mod = native();
   if (mod === null) return 'skipped';
-  // Nothing is announced while the person is looking at the app — the same
-  // rule iOS gets for free, where a foreground app's push raises no banner.
-  // `undefined` (a test environment with no AppState) reads as active, the
-  // quiet direction.
+  // A foreground drain can update a wake already posted, but must not
+  // create a second alert or add a notice when there was no wake.
   const state = AppState.currentState;
-  if (state !== 'background' && state !== 'inactive') return 'skipped';
+  const away = state === 'background' || state === 'inactive';
+  if (!away && !mod.replaceMessageWake) return 'skipped';
   try {
-    const verdict = await mod.notifyMessage({
+    // The app's own preview line — the one that writes
+    // `chats.lastMessageText`, whose comments record that it must never
+    // carry a vault title, a filename, or coordinates. The native side
+    // decides whether it may be SHOWN; this decides only what the candidate
+    // is, and whether it is a fixed line or somebody's words.
+    const preview = previewFor(entry.body);
+    const payload: IncomingMessageNotice = {
       from: entry.from,
       msgId: entry.msgId,
+      messageId: entry.messageId,
+      conversationId: entry.conversationId,
       roomId: entry.roomId ?? '',
-      // The app's own preview line — the one that writes
-      // `chats.lastMessageText`, whose comments record that it must never
-      // carry a vault title, a filename, or coordinates. The native side
-      // decides whether it may be SHOWN; this decides only what the candidate
-      // is, and it is never a raw body for a structured message.
-      preview: previewFor(entry.body),
-      structured: entry.body.startsWith(ENVELOPE_SENTINEL),
-    });
-    return (verdict as NotifyVerdict) ?? 'generic';
+      preview,
+      structured: previewIsFixedLine(entry.body, preview),
+    };
+    const verdict = await (away ? mod.notifyMessage(payload) : mod.replaceMessageWake?.(payload));
+    return (verdict as NotifyVerdict | undefined) ?? (away ? 'generic' : 'skipped');
   } catch {
     return 'skipped';
   }

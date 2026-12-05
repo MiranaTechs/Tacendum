@@ -13,7 +13,10 @@
  *    names: expired (the timer binds), retracted (a relay undoes nothing),
  *    relayed (only what this phone WITNESSED may travel onward — without
  *    this, provenance launders and a second-hand claim becomes first-hand at
- *    the next hop), and author-less (a 1:1 row is not room history).
+ *    the next hop), and author-less (a 1:1 row is not room history); and it
+ *    leaves out the room's own announcements and control signals however
+ *    they are written, while text that only looks like structure travels,
+ *    and the extent counts only what may travel.
  *
  * Every exclusion test asserts its own PRECONDITION before the rule: the row
  * it excludes is shown to be in the thread and disqualified by exactly one
@@ -154,6 +157,7 @@ describe('the migration (additive, like the six columns before it)', () => {
     expect(alters).toEqual([
       'ALTER TABLE messages ADD COLUMN sharedBy TEXT',
       'ALTER TABLE messages ADD COLUMN arrivedAt INTEGER',
+      'ALTER TABLE messages ADD COLUMN roomTimerEligible INTEGER',
       // The Art. 50 marker column — the list growing by one ALTER
       // is this pin's own comment working as written.
       'ALTER TABLE messages ADD COLUMN ai INTEGER',
@@ -345,6 +349,115 @@ describe('selectHistoryForShare — the four exclusions', () => {
     await seedRoomMsg({ msgId: `${CARA}.04WORDS`, ts: AT - 200 });
 
     expect(await shareIds()).toEqual([`${CARA}.04WORDS`, `${CARA}.03IMAGE`]);
+  });
+
+  test('6. a stored control signal is not history: rows whose body declares an x. kind stay out', async () => {
+    // Builds up to 34 could store an agent's control signal (an approval
+    // request, a streamed edit, a typing signal) as an invisible room row.
+    // It is not words anyone said, so it is never relayed to a newcomer.
+    await db.initDb();
+    await seedRoomMsg({
+      msgId: `${CARA}.01CTRL`,
+      ts: AT - 400,
+      body: JSON.stringify({ tcm: 'x.typing', state: 'start', ai: true }),
+    });
+    await seedRoomMsg({
+      msgId: `${CARA}.02CTRL`,
+      ts: AT - 350,
+      body: '{"tcm":"x.approval","q":"unparseable"}',
+    });
+    await seedRoomMsg({ msgId: `${CARA}.03WORDS`, ts: AT - 200 });
+
+    expect(await shareIds()).toEqual([`${CARA}.03WORDS`]);
+  });
+
+  test('7. a control or an announcement however it is written stays out: spaced after the colon, cut off inside its kind, escaped, or wrapped — and so does a wrapper', async () => {
+    await db.initDb();
+    const control = JSON.stringify({ tcm: 'x.approval', id: pad('01REQ'), text: 'run it' });
+    const wrapped = JSON.stringify({ tcm: 'dev.msg', m: pad('01SHARED'), b: control });
+    const bodies = [
+      control.replace('{"tcm":', '{"tcm": '),
+      control.replace('{"tcm":', '{"tcm":\t\r\n'),
+      '{"tcm":"x.appro',
+      '{"tcm": "x.',
+      control.replace('"x.approval"', '"\\u0078.approval"'),
+      wrapped,
+      wrapped.replace('{"tcm":', '{"tcm": '),
+      JSON.stringify({ tcm: 'grp.roster', g: ROOM, m: CARA, s: 'in', n: 2 }).replace(
+        '{"tcm":',
+        '{"tcm": ',
+      ),
+      '{"tcm":"grp.ros',
+      // A wrapper is never a room message's own body, even around words.
+      JSON.stringify({ tcm: 'dev.msg', m: pad('01SHARED'), b: 'hello' }),
+    ];
+    let i = 0;
+    for (const body of bodies) {
+      i += 1;
+      await seedRoomMsg({ msgId: `${CARA}.0${i}X`, ts: AT - 1000 + i, body });
+    }
+    await seedRoomMsg({ msgId: `${CARA}.99WORDS`, ts: AT - 100 });
+
+    expect(await shareIds()).toEqual([`${CARA}.99WORDS`]);
+  });
+
+  test('8. text that merely looks like structure is history: upper-case TCM, an upper-case namespace, a space before the brace', async () => {
+    await db.initDb();
+    const texts = [
+      '{"TCM":"X.note","id":"01REQ000000000000000000000"}',
+      '{"TCM":"GRP.roster"}',
+      '{"tcm":"X.note"}',
+      ' {"tcm":"x.approval"}',
+      'it said {"tcm":"x.approval"} and stopped',
+    ];
+    let i = 0;
+    for (const body of texts) {
+      i += 1;
+      await seedRoomMsg({ msgId: `${CARA}.0${i}T`, ts: AT - 1000 + i, body });
+    }
+
+    expect(await shareIds()).toEqual(
+      texts.map((_body, n) => `${CARA}.0${n + 1}T`).reverse(),
+    );
+  });
+
+  test('the extent counts only what may travel: upper-case text at the last-n boundary is in, and the controls in between do not use up the count', async () => {
+    await db.initDb();
+    // Oldest first: an ordinary message, the upper-case text that sits
+    // exactly at the boundary of the last three, then controls and an
+    // announcement interleaved with the two newest messages.
+    await seedRoomMsg({ msgId: `${CARA}.01OLD`, ts: AT - 900 });
+    await seedRoomMsg({ msgId: `${CARA}.02UPPER`, ts: AT - 800, body: '{"TCM":"X.note"}' });
+    await seedRoomMsg({ msgId: `${CARA}.03CTRL`, ts: AT - 700, body: '{"tcm": "x.typing","state":"on"}' });
+    await seedRoomMsg({ msgId: `${CARA}.04MID`, ts: AT - 600 });
+    await seedRoomMsg({ msgId: `${CARA}.05CTRL`, ts: AT - 500, body: '{"tcm":"x.edi' });
+    await seedRoomMsg({
+      msgId: `${CARA}.06ANNOUNCE`,
+      ts: AT - 400,
+      body: '{"tcm": "grp.set","g":"' + ROOM + '","s":60,"n":3}',
+    });
+    await seedRoomMsg({ msgId: `${CARA}.07NEW`, ts: AT - 300 });
+
+    expect(await shareIds(3)).toEqual([
+      `${CARA}.07NEW`,
+      `${CARA}.04MID`,
+      `${CARA}.02UPPER`,
+    ]);
+  });
+
+  test('the count reaches past a page of rows that may not travel', async () => {
+    await db.initDb();
+    await seedRoomMsg({ msgId: `${CARA}.000WORDS`, ts: AT - 10_000 });
+    await seedRoomMsg({ msgId: `${CARA}.001WORDS`, ts: AT - 9_999 });
+    // More controls than one page of the scan, all newer than the words.
+    for (let n = 0; n < 450; n++) {
+      await seedRoomMsg({
+        msgId: `${CARA}.1${String(n).padStart(3, '0')}CTRL`,
+        ts: AT - 5_000 + n,
+        body: '{"tcm": "x.typing","state":"on"}',
+      });
+    }
+    expect(await shareIds(2)).toEqual([`${CARA}.001WORDS`, `${CARA}.000WORDS`]);
   });
 
   test('the whole world at once: one row of each kind, and only the plain room message travels', async () => {

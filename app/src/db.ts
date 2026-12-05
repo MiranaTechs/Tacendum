@@ -1,15 +1,6 @@
 import { open, type DB, type QueryResult, type Scalar } from '@op-engineering/op-sqlite';
 import {
-  AiWorkCapabilitiesSchema,
-  AiWorkContextSchema,
-  AiWorkMetadataSchema,
-  AiWorkUsageSchema,
   CallMetricReport,
-  displayAiWorkTimestamp,
-  type AiWorkCapabilities,
-  type AiWorkContext,
-  type AiWorkMetadata,
-  type AiWorkUsage,
   type CallEndReason,
   type DeviceClass,
 } from '@tacendum/shared';
@@ -18,14 +9,21 @@ import {
   DELETED_PREVIEW,
   PREVIEW_SCAN,
   isCarrierEnvelope,
+  isReservedCarrierBody,
   mentionWho,
   previewFor,
+  readDeclaredKind,
 } from './envelope';
+import { publishGroupNames, publishPeerNames, retractSelfId } from './nse';
 import {
-  AI_SAVED_TASK_MAX,
-  normalizeAiTaskTemplate,
-} from './aiTasks';
-import { publishGroupNames, publishPeerNames } from './nse';
+  removeAllMessageAndMissedCallNotices,
+  removeConversationNotices,
+  removeMessageNotice,
+  removeMessageWake,
+} from './notificationCleanup';
+import { invalidatePhotoViewerReads } from './photoParentDeletion';
+import { disarmPreviews } from './previews';
+import { session } from './session';
 import { personName } from './person';
 
 /**
@@ -193,6 +191,8 @@ export interface MessageRow {
    * message.
    */
   arrivedAt?: number | null;
+  /** First-hand Room content received under the current read-time rule. */
+  roomTimerEligible?: 1 | null;
 }
 
 /**
@@ -588,7 +588,9 @@ function databaseLocation(file: string): string {
  * and what that press may reach is the NEWEST `call_sessions` row whatever it
  * names, plus, if that row's sid is the one it named, the `call_offers` rows
  * for that session and the single `profile` row holding this device's account
- * id; so somebody holding the phone can, by pressing a button iOS is already
+ * id, plus one yes-or-no for the account a ring is from: whether a record here
+ * names it as an AI agent (`isRecordedAgentForRing`); so somebody holding the
+ * phone can, by pressing a button iOS is already
  * offering them on the lock screen, cause `tacendum.sqlite` to be opened and
  * learn one call's SDP, its peers' ids, the roster and room of the last
  * small-group call this device was in, and this device's own account id (and
@@ -615,6 +617,9 @@ function databaseLocation(file: string): string {
  * What remains true, and is the actual promise: nothing here reaches a MESSAGE,
  * a chat, a contact, an attachment or the profile projection, and nothing here
  * writes anything except the consumption of the offer rows it just answered.
+ * The agent question reads three record tables for ONE id the ring already
+ * named and answers only whether any row matched — never a list, and nothing
+ * about anyone else.
  * What a pre-verdict holder of the phone gets out of this door is the call
  * CallKit was already offering them, and the identity of the call before it.
  *
@@ -687,19 +692,48 @@ interface OwnedHandle extends Handle {
   close: () => void;
 }
 
-function openHandle(chosen: Workspace): OwnedHandle {
-  const file = WORKSPACE_FILES[chosen];
+const SECURE_DELETE_SQL = 'PRAGMA secure_delete = ON';
+
+function openWritingDatabase(file: string, allowed = () => true): Pick<DB, 'execute' | 'close'> {
   // databaseLocation BEFORE open, every open — see `databaseLocation`.
   const raw = open({ name: file, location: databaseLocation(file) });
-  let revoked = false;
+  let closed = false;
+  const execute: Handle['execute'] = (query, params) =>
+    !closed && allowed()
+      ? raw.execute(query, params)
+      : Promise.reject(new Error('database handle released'));
+  const closeWriter = () => {
+    closed = true;
+    raw.close();
+  };
+  // The pre-unlock door may only need a SELECT. Set the connection policy
+  // before the first statement that can write, including on the side handle.
+  let configured = false;
+  let setup: Promise<void> | undefined;
   return {
-    // NEITHER `async` NOR A `.then`: door statements come through here, on the
-    // one path in this app that is measured in microtask hops, so this hands
-    // back the driver's OWN promise (see `doorExecute`) and costs zero.
-    execute: (query, params) =>
-      revoked
-        ? Promise.reject(new Error('database handle released'))
-        : raw.execute(query, params),
+    close: closeWriter,
+    execute: (query, params) => {
+      if (configured || closed || !allowed() || /^\s*SELECT\b/i.test(query)) {
+        return execute(query, params);
+      }
+      if (typeof raw.executeSync === 'function') {
+        raw.executeSync(SECURE_DELETE_SQL);
+        configured = true;
+        return execute(query, params);
+      }
+      // Wait for asynchronous setup, then check revocation again before the
+      // queued statement is allowed to touch the file.
+      setup ??= execute(SECURE_DELETE_SQL).then(() => { configured = true; });
+      return setup.then(() => execute(query, params));
+    },
+  };
+}
+
+function openHandle(chosen: Workspace): OwnedHandle {
+  let revoked = false;
+  const raw = openWritingDatabase(WORKSPACE_FILES[chosen], () => !revoked);
+  return {
+    execute: raw.execute,
     revoke: () => {
       revoked = true;
     },
@@ -914,9 +948,16 @@ function conn(gate: ConnGate = 'verdict'): Handle {
   return db;
 }
 
+/** A late local delete must not dispatch against a replacement workspace. */
+function ownsRealNotices(handle: Handle): boolean {
+  return db === handle && openWorkspace === 'real' && targetWorkspace() === 'real'
+    && session.mode === 'real';
+}
+
 /**
  * Serialize multi-statement transactions so two overlapping `BEGIN`s can never
- * nest (op-sqlite runs one connection). Single statements don't need this.
+ * nest on one connection. Inbound writes that permit a relay acknowledgement
+ * also use this chain so they cannot be rolled back by an unrelated task.
  */
 let txChain: Promise<unknown> = Promise.resolve();
 function runExclusive<T>(fn: () => Promise<T>): Promise<T> {
@@ -1048,9 +1089,10 @@ export async function initSchema(d: Handle): Promise<void> {
       await d.execute(`ALTER TABLE chats ADD COLUMN ${ddl}`);
     }
   }
-  // Owner-requested routine notification mode for one authenticated agent.
-  // `effectiveRoutine` changes only when that same peer echoes the exact
-  // pending q+value; a queued request is visible but never painted as active.
+  // The routine-report choice builds up to 34 sent an agent, and that
+  // agent's acknowledgement. This build neither writes nor reads the table;
+  // it is kept so no stored data is dropped, and the rows an earlier build
+  // left are deleted at the next open (purgeRetiredAiResidue).
   await d.execute(`
     CREATE TABLE IF NOT EXISTS ai_notify_preferences (
       peerId TEXT PRIMARY KEY,
@@ -1062,9 +1104,11 @@ export async function initSchema(d: Handle): Promise<void> {
       requestedAt INTEGER,
       acknowledgedAt INTEGER
     )`);
-  // User-authored AI request shortcuts are private workspace content. They
-  // never ride a profile or message envelope, and every lookup stays scoped
-  // to the peer whose reviewed task composer owns them.
+  // Prompts the person saved for an agent in builds up to 34: private
+  // workspace content that never rides an envelope. This build writes none;
+  // the stored ones are listed for reading and deleting (listSavedPrompts)
+  // and are never deleted on the person's behalf except with their
+  // conversation, a block or a wipe.
   await d.execute(`
     CREATE TABLE IF NOT EXISTS ai_task_templates (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1148,6 +1192,8 @@ export async function initSchema(d: Handle): Promise<void> {
     // the composite `${author}.${m}` while `seen` records the WIRE id, so the
     // join could not match and no room ever showed a count.
     ['arrivedAt', 'arrivedAt INTEGER'],
+    // Do not start clocks on Room history already stored at upgrade.
+    ['roomTimerEligible', 'roomTimerEligible INTEGER'],
     // The Art. 50 AI-origin marker.
     // 1 = the sealed envelope CLAIMED AI origin (`ai: true` — on the
     // grp.msg wrapper for rooms, on the inner kind for 1:1), recorded AT
@@ -1173,6 +1219,10 @@ export async function initSchema(d: Handle): Promise<void> {
   await d.execute(
     `CREATE INDEX IF NOT EXISTS idx_messages_peer_ts
      ON messages (peerId, ts, msgId)`,
+  );
+  await d.execute(
+    `CREATE INDEX IF NOT EXISTS idx_messages_expiry ON messages (expiresAt)
+     WHERE expiresAt IS NOT NULL`,
   );
   await d.execute(`
     CREATE TABLE IF NOT EXISTS seen (
@@ -1676,6 +1726,19 @@ export async function initSchema(d: Handle): Promise<void> {
       name     TEXT,
       distributionId TEXT
     )`);
+  await d.execute(`
+    CREATE TABLE IF NOT EXISTS pending_room_traffic (
+      wireId TEXT PRIMARY KEY,
+      groupId TEXT NOT NULL,
+      senderId TEXT NOT NULL,
+      body TEXT NOT NULL,
+      ts INTEGER NOT NULL,
+      expiresAt INTEGER NOT NULL
+    )`);
+  await d.execute(`
+    CREATE TABLE IF NOT EXISTS ended_rooms (
+      groupId TEXT PRIMARY KEY
+    )`);
   // Membership slots, winner per (groupId, memberId, writerId) — the same
   // per-writer CRDT shape as vault_items, and the key IS the storage bound:
   // at most two rows per member plus the capped hostile-owner margin.
@@ -1760,32 +1823,22 @@ export async function initSchema(d: Handle): Promise<void> {
       seq     INTEGER NOT NULL,
       PRIMARY KEY (groupId, scope)
     )`);
-  // Approvals. Its OWN table on the vault_items
-  // pattern — the bare CREATE TABLE IF NOT EXISTS is the whole migration —
-  // and deliberately NOT a messages row, for the three reasons the
-  // defect map recorded: a messages row would hold a command line at rest, its arrivedAt stamp is what the unread query counts while the
-  // thread filter keeps it invisible (the phantom unread), and its carrier
-  // preview would blank the chat's last words. The card is derived at render
-  // time from THIS table, the way call chips derive from call_log.
+  // Approvals: requests an AI agent asked of builds up to 34, which stored
+  // them here and showed them as cards. This build neither writes nor reads
+  // the table; it is kept, with every column, so no stored data is dropped.
   //
-  // Keyed (peerId, q): `q` is chosen by the asking machine, so alone it
+  // Keyed (peerId, q): `q` was chosen by the asking machine, so alone it
   // would be spoofable across conversations — the same defect vault_items'
-  // peer scope closes. INSERT ... DO NOTHING under this key is the
-  // single-use rule at rest: a replayed or re-bound second frame for a `q`
-  // this phone already holds changes nothing (a settled or lapsed id is
-  // burned — the CLI's journal says the same thing on its side).
+  // peer scope closes.
   //
-  // `state` mirrors the spine's shape (pending → answered | lapsed). All
-  // deadlines run on the CLI's clock; `arrivedAt` (THIS phone's clock at
-  // persist) plus `ttlSec` is only what the countdown and the local
-  // grey-out derive from — display, never authorization.
-  //
-  // `payload` is the exact bytes the machine will run, so it is the
-  // highest-sensitivity string in this file after the vault: settled rows
-  // are redacted to their byte count after APPROVAL_REDACT_AFTER_MS and
-  // aged out after APPROVAL_RETAIN_MS (both mirroring the CLI journal's
-  // posture), and the table is in DB_TABLES so sign-out wipes it and the
-  // decoy workspace never inherits a real machine's command lines.
+  // `payload` holds the exact bytes a machine asked to run, so it is the
+  // highest-sensitivity string in this file after the vault. Rows an
+  // earlier build left have their payload cleared and are deleted at the
+  // next open (purgeRetiredAiResidue). Until then they are aged out by
+  // `sweepExpired` after APPROVAL_RETAIN_MS and deleted with their
+  // conversation, on block and on a machine's revoke, and the table is in
+  // DB_TABLES so sign-out wipes it and the decoy workspace never inherits a
+  // real machine's command lines.
   await d.execute(`
     CREATE TABLE IF NOT EXISTS approvals (
       peerId TEXT NOT NULL,
@@ -1823,8 +1876,10 @@ export async function initSchema(d: Handle): Promise<void> {
       await d.execute(`ALTER TABLE approvals ADD COLUMN ${ddl}`);
     }
   }
-  // Canonical event ids are deduplicated only within their authenticated
-  // peer. runTag stays a display/grouping hint and cannot occupy this key.
+  // Work events builds up to 34 recorded for an agent, keyed by that agent
+  // and its event id. This build neither writes nor reads the table; it is
+  // kept so no stored data is dropped, and the rows an earlier build left
+  // are cleared and deleted at the next open (purgeRetiredAiResidue).
   await d.execute(`
     CREATE TABLE IF NOT EXISTS ai_work_events (
       peerId TEXT NOT NULL,
@@ -1871,9 +1926,10 @@ export async function initSchema(d: Handle): Promise<void> {
     `CREATE INDEX IF NOT EXISTS idx_ai_work_events_received
      ON ai_work_events (receivedAt, peerId, eventId)`,
   );
-  // Latest source-backed facts for one integration. Optional fields merge
-  // independently: an event with no usage must not erase a previously
-  // reported budget, while an explicit unavailable context does replace it.
+  // The latest facts builds up to 34 recorded about one agent: project,
+  // capabilities, context and usage. Nothing in this build writes the table;
+  // it is kept so no stored data is dropped, and the rows an earlier build
+  // left are cleared and deleted at the next open (purgeRetiredAiResidue).
   await d.execute(`
     CREATE TABLE IF NOT EXISTS ai_agent_state (
       peerId TEXT PRIMARY KEY,
@@ -1909,15 +1965,15 @@ export async function initSchema(d: Handle): Promise<void> {
       await d.execute(`ALTER TABLE ai_agent_state ADD COLUMN ${ddl}`);
     }
   }
-  // Machines this account PAIRED, as the server itself confirmed them
-  // (the knowledge-source rule is in machine.ts).
-  // Written in exactly two places — the adopt and revoke 204 handlers on the
-  // peer profile — and NEVER from anything a peer sends: an envelope, a
-  // display name, or an approval frame must not be able to put a row here,
-  // because this table is what the AI badge derives from and a peer-writable
-  // row would be the spoof the badge exists to prevent. Append-only
-  // (DO NOTHING on conflict): a class is never acquired, shed, or spoofed
-  // after birth, so a revoked machine's history keeps its marker.
+  // Machines this account PAIRED, as the server itself confirmed them.
+  // Builds up to 34 wrote a row on the server's answer to an adopt or a
+  // revoke; this build writes one only when the server confirms a
+  // Disconnect (recordMachineRevoked). NEVER from anything a peer sends: an
+  // envelope, a display name, or an approval frame must not be able to put
+  // a row here, because this table is what the AI badge derives from and a
+  // peer-writable row would be the spoof the badge exists to prevent.
+  // Append-only (DO NOTHING on conflict): a class is never acquired, shed,
+  // or spoofed after birth, so a retired machine's history keeps its marker.
   await d.execute(`
     CREATE TABLE IF NOT EXISTS machine_peers (
       peerId TEXT PRIMARY KEY,
@@ -2049,6 +2105,15 @@ export async function initSchema(d: Handle): Promise<void> {
       deviceUserId TEXT NOT NULL,
       updatedAt INTEGER NOT NULL,
       PRIMARY KEY (agentId, deviceUserId)
+    )`);
+  // When each sibling's newest accepted machine list was made (the list's
+  // own `ts`), kept apart from the rows so an EMPTY list still has a time:
+  // an older list arriving later must never replace a newer one, empty or
+  // not, across a restart included.
+  await d.execute(`
+    CREATE TABLE IF NOT EXISTS sibling_machine_syncs (
+      deviceUserId TEXT PRIMARY KEY,
+      syncTs INTEGER NOT NULL
     )`);
   // The account's optional identifiers as THIS device knows them
   // (ONE ROW PER CLASS: the earlier single email-specific row
@@ -2286,6 +2351,171 @@ export async function initSchema(d: Handle): Promise<void> {
       checkedAt INTEGER,
       mismatchAt INTEGER
     )`);
+  // Last, so every table and column above exists. Best-effort: a failure
+  // here never stops the workspace opening, and the next open tries again.
+  try {
+    await purgeRetiredAiResidue(d);
+  } catch {
+    // Retried at the next open.
+  }
+  await repairOrphanedChatPreviews(d);
+}
+
+// --- rows builds up to 34 kept for AI agents ---
+
+/**
+ * The four tables builds up to 34 kept for AI agents: approval requests,
+ * work events, per-agent state and routine-report preferences. This build
+ * has no reader or writer for them, and their upkeep (lapsing a request,
+ * clearing a settled payload, ageing out context and usage) ran only in
+ * writers this build does not have. So the tables and columns stay, and the
+ * rows an earlier build left are cleared once, at the first open after the
+ * upgrade.
+ */
+export const RETIRED_AI_RESIDUE_TABLES = [
+  'approvals',
+  'ai_work_events',
+  'ai_agent_state',
+  'ai_notify_preferences',
+] as const;
+type RetiredAiResidueTable = (typeof RETIRED_AI_RESIDUE_TABLES)[number];
+
+/** The profile key holding, as a sorted JSON array, every contact whose id
+ * those tables named when their rows were deleted: contacts that may be AI
+ * agents. Local to this file; the decoy profile copies only named keys, so
+ * it never inherits it, and a wipe empties it with the rest of the profile. */
+export const LEGACY_AGENT_PEER_IDS_KEY = 'legacy.agentPeerIds';
+
+/**
+ * Read a stored LEGACY_AGENT_PEER_IDS_KEY value. Anything that is not a JSON
+ * array reads as no ids, and an entry that is not a non-empty string is
+ * skipped: a damaged value must never stop the clean-up below, and every
+ * reader of the key goes through here so none can be stopped by it either.
+ */
+export function parseLegacyAgentPeerIds(value: unknown): string[] {
+  if (typeof value !== 'string') return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter((id): id is string => typeof id === 'string' && id !== '');
+}
+
+/**
+ * What a retired table's rows hold besides their keys, peer id, labels and
+ * times: the command lines and file changes an agent asked to run, and the
+ * project names, repository, branch and result summaries, capabilities and
+ * usage it reported. Each statement empties that content in every row,
+ * whatever its age or state (a request still pending loses its command
+ * too), and skips a row that is already empty, so running it again writes
+ * nothing. A column that must not be NULL takes the empty value it allows.
+ * An approval's `arrivedAt` and `settledAt` stay: the 30-day delete in
+ * `sweepExpired` reads them. The routine-report preferences hold only the
+ * person's own choice and the id this device gave the request, so there is
+ * nothing to clear in that table.
+ */
+const RETIRED_AI_CONTENT_CLEARS: Readonly<
+  Partial<Record<RetiredAiResidueTable, string>>
+> = {
+  approvals: `UPDATE approvals SET payload = '', workJson = NULL
+     WHERE payload != '' OR workJson IS NOT NULL`,
+  ai_work_events: `UPDATE ai_work_events
+     SET project = NULL, projectReceivedAt = NULL, requestId = NULL,
+         runTag = NULL, workJson = '{}', contextJson = NULL,
+         contextReceivedAt = NULL
+     WHERE project IS NOT NULL OR projectReceivedAt IS NOT NULL
+        OR requestId IS NOT NULL OR runTag IS NOT NULL OR workJson != '{}'
+        OR contextJson IS NOT NULL OR contextReceivedAt IS NOT NULL`,
+  ai_agent_state: `UPDATE ai_agent_state
+     SET project = NULL, projectReceivedAt = NULL, projectWireMsgId = NULL,
+         projectOriginKind = NULL, capabilitiesJson = NULL,
+         capabilitiesReceivedAt = NULL, contextJson = NULL,
+         contextReceivedAt = NULL, contextWireMsgId = NULL,
+         contextOriginKind = NULL, usageJson = NULL, usageReceivedAt = NULL
+     WHERE project IS NOT NULL OR projectReceivedAt IS NOT NULL
+        OR projectWireMsgId IS NOT NULL OR projectOriginKind IS NOT NULL
+        OR capabilitiesJson IS NOT NULL OR capabilitiesReceivedAt IS NOT NULL
+        OR contextJson IS NOT NULL OR contextReceivedAt IS NOT NULL
+        OR contextWireMsgId IS NOT NULL OR contextOriginKind IS NOT NULL
+        OR usageJson IS NOT NULL OR usageReceivedAt IS NOT NULL`,
+};
+
+/**
+ * Note the contacts the given retired tables name: their ids, added to the
+ * ones noted before, sorted and without repeats, under
+ * LEGACY_AGENT_PEER_IDS_KEY. A stored value that does not read as a list
+ * counts as none and is overwritten, so a writable file always gets past
+ * this. A failed read or write throws, and the caller then deletes nothing
+ * on this open.
+ */
+async function captureLegacyAgentPeerIds(
+  d: Handle,
+  names: readonly RetiredAiResidueTable[],
+): Promise<void> {
+  const ids = new Set<string>();
+  for (const name of names) {
+    const res = await d.execute(`SELECT DISTINCT peerId FROM ${name}`);
+    for (const row of res.rows as { peerId?: unknown }[]) {
+      if (typeof row.peerId === 'string' && row.peerId !== '') ids.add(row.peerId);
+    }
+  }
+  const stored = await d.execute(`SELECT value FROM profile WHERE key = ?`, [
+    LEGACY_AGENT_PEER_IDS_KEY,
+  ]);
+  const value = (stored.rows[0] as { value?: unknown } | undefined)?.value;
+  for (const id of parseLegacyAgentPeerIds(value)) ids.add(id);
+  await d.execute(
+    `INSERT OR REPLACE INTO profile (key, value) VALUES ('legacy.agentPeerIds', ?)`,
+    [JSON.stringify([...ids].sort())],
+  );
+}
+
+/**
+ * Clear what an earlier build left in the retired tables. One read-only
+ * probe names the tables that hold rows; an open that finds none writes
+ * nothing. For those tables, in order: their content is cleared (each table
+ * on its own, and a failure there never stops what follows), then the
+ * contacts they name are noted, and only then are their rows deleted. A
+ * failed note deletes nothing, and the next open tries again: the ids are
+ * the one thing in these rows still needed, so they are never deleted
+ * before they are noted. Runs at the end of every schema pass, on whichever
+ * file it opens. Returns the tables it found rows in.
+ *
+ * A known limit: while the note keeps failing, the emptied rows stay. The
+ * 30-day delete in `sweepExpired` still ages out approval rows, but the
+ * emptied work events have no such delete and can outlive the 7 days
+ * earlier builds kept them for. They hold no content by then.
+ */
+export async function purgeRetiredAiResidue(d: Handle): Promise<string[]> {
+  const probe = await d.execute(
+    `SELECT 'approvals' AS name WHERE EXISTS (SELECT 1 FROM approvals)
+     UNION ALL SELECT 'ai_work_events' WHERE EXISTS (SELECT 1 FROM ai_work_events)
+     UNION ALL SELECT 'ai_agent_state' WHERE EXISTS (SELECT 1 FROM ai_agent_state)
+     UNION ALL SELECT 'ai_notify_preferences'
+       WHERE EXISTS (SELECT 1 FROM ai_notify_preferences)`,
+  );
+  const found = new Set(
+    (probe.rows as { name?: unknown }[]).map(row => row.name),
+  );
+  const names = RETIRED_AI_RESIDUE_TABLES.filter(table => found.has(table));
+  if (names.length === 0) return [];
+  for (const name of names) {
+    const clear = RETIRED_AI_CONTENT_CLEARS[name];
+    if (clear === undefined) continue;
+    try {
+      await d.execute(clear);
+    } catch {
+      // A failure here never stops the note or the deletes below.
+    }
+  }
+  await captureLegacyAgentPeerIds(d, names);
+  for (const name of names) {
+    await d.execute(`DELETE FROM ${name}`);
+  }
+  return names;
 }
 
 // --- profile ---
@@ -2433,6 +2663,8 @@ export const DB_TABLES = [
   'group_members',
   'group_settings',
   'group_counters',
+  'pending_room_traffic',
+  'ended_rooms',
   // Pending and settled approval requests — command lines and diffs a
   // machine asked to run. Absent from this list they
   // would survive sign-out and the decoy workspace would inherit a real
@@ -2476,6 +2708,9 @@ export const DB_TABLES = [
   'peer_devices',
   'link_pending_mutation',
   'sibling_machine_peers',
+  // When each sibling's machine list was made: which devices of this
+  // account report machines, a map like the table above.
+  'sibling_machine_syncs',
   // The attached email IS an identifier, a
   // pending recovery names a takeover in flight, a recovery notice names the
   // account's grouping, and per-pair verification stamps are a relationship
@@ -2499,6 +2734,11 @@ export const DB_TABLES = [
  * file, which is exactly what a duress sign-out must (only) clear. */
 export async function clearLocalState(): Promise<void> {
   const d = conn();
+  if (ownsRealNotices(d)) {
+    await disarmPreviews().catch(() => undefined);
+    if (ownsRealNotices(d)) await retractSelfId().catch(() => undefined);
+    if (ownsRealNotices(d)) await removeAllMessageAndMissedCallNotices();
+  }
   for (const table of DB_TABLES) {
     await d.execute(`DELETE FROM ${table}`);
   }
@@ -2540,9 +2780,8 @@ export async function clearLocalState(): Promise<void> {
  * calls" — was false, and an absolute that is false is worse than the hole it
  * was covering.
  */
-export function openDecoyConnection(): DB {
-  const file = WORKSPACE_FILES.decoy;
-  return open({ name: file, location: databaseLocation(file) });
+export function openDecoyConnection(): Pick<DB, 'execute' | 'close'> {
+  return openWritingDatabase(WORKSPACE_FILES.decoy);
 }
 
 /** Wipe the decoy file from a REAL session (sign-out), over a short-lived
@@ -2931,7 +3170,22 @@ export async function touchChat(
   peerId: string,
   lastText: string,
   ts: number,
-): Promise<void> {
+  sourceId?: string,
+): Promise<boolean> {
+  if (sourceId !== undefined) {
+    const result = await conn().execute(
+      `INSERT INTO chats (peerId, lastMessageAt, lastMessageText)
+       SELECT ?, ?, ? WHERE EXISTS (
+         SELECT 1 FROM messages WHERE msgId = ? AND direction = 'in' AND peerId = ?
+           AND deletedAt IS NULL AND (expiresAt IS NULL OR expiresAt > ?)
+       )
+       ON CONFLICT(peerId) DO UPDATE SET
+         lastMessageAt = excluded.lastMessageAt,
+         lastMessageText = excluded.lastMessageText`,
+      [peerId, ts, lastText, sourceId, peerId, Date.now()],
+    );
+    return (result.rowsAffected ?? 0) > 0;
+  }
   await conn().execute(
     `INSERT INTO chats (peerId, lastMessageAt, lastMessageText) VALUES (?, ?, ?)
      ON CONFLICT(peerId) DO UPDATE SET
@@ -2939,6 +3193,7 @@ export async function touchChat(
        lastMessageText = excluded.lastMessageText`,
     [peerId, ts, lastText],
   );
+  return true;
 }
 
 // --- messages ---
@@ -2952,11 +3207,12 @@ export async function insertMessage(message: MessageRow): Promise<void> {
   // sharing): a relayed entry whose room key `${authorId}.${m}` I already
   // hold lands on my witnessed row and is ignored, so a relay can never
   // overwrite first-hand provenance with a second-hand account.
-  await conn().execute(
+  const d = conn();
+  const write = () => d.execute(
     `INSERT OR IGNORE INTO messages
        (msgId, peerId, direction, body, ts, status, expiresAt, authorId, sq,
-        outsider, sharedBy, arrivedAt, ai)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        outsider, sharedBy, arrivedAt, ai, editedAt, deletedAt, roomTimerEligible)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       message.msgId,
       message.peerId,
@@ -2971,8 +3227,13 @@ export async function insertMessage(message: MessageRow): Promise<void> {
       message.sharedBy ?? null,
       message.arrivedAt ?? null,
       message.ai ?? null,
+      message.editedAt ?? null,
+      message.deletedAt ?? null,
+      message.roomTimerEligible ?? null,
     ],
   );
+  if (message.direction === 'in') await runExclusive(write);
+  else await write();
 }
 
 /** Persist an outgoing message row and its wire envelope atomically, so a
@@ -3430,38 +3691,30 @@ export async function getMessage(
 }
 
 /**
- * Park a revision whose target row is not here yet. Newest wins WITHIN ONE
- * WRITER's slot, and a retraction outranks an edit at the same instant — a
- * message taken back cannot be un-taken by a racing rewrite.
+ * Park a revision whose target row is not here yet. A retraction is final;
+ * otherwise the newest edit wins within one writer's slot.
  *
- * `writerId` is the authenticated reviser — `frame.from`, never a payload
- * field — and it is part of the conflict target: the
- * newest-wins arbitration above is only sound between one writer's own
- * claims. Across writers it was a suppression primitive — member M parks a
- * forged `del` naming author A's row, and A's genuine retraction then loses
- * the upsert. One slot per writer ends the contest: M's forgery sits in M's
- * slot, is never taken for A's row (takeHeldRevision matches the writer to
- * the target's author), and suppresses nothing.
+ * The authenticated writer is part of the key. A different writer cannot
+ * replace the author's revision, and only the author's slot is applied.
  */
 /**
- * THE PEER-WRITABLE BOUNDS. Four tables take rows on a peer's say-so and
+ * THE PEER-WRITABLE BOUNDS. Three tables take rows on a peer's say-so and
  * were reaped only by `deleteChat` and by their target's expiry: a held
  * revision whose target never arrives, a reaction whose target never
- * arrives, a vault slot, an approval. An unblocked contact could grow each
- * at their send-quota rate, indefinitely. Two instruments, chosen per table:
+ * arrives, a vault slot. An unblocked contact could grow each at their
+ * send-quota rate, indefinitely. Two instruments, chosen per table:
  *
  *  - AGE. A revision or reaction still waiting for its target after the
  *    server's 30-day queue TTL is waiting for a message that can no longer
  *    be delivered — `sweepExpired` reaps it (the same hook that reaps
- *    expired messages, on the same clock). Approvals already had a
- *    retention rule at read time; the sweep now applies it whether or not
- *    the thread is ever opened.
+ *    expired messages, on the same clock). The same sweep ages out
+ *    approval rows earlier builds stored.
  *  - A CAP, refused IN the write statement so a burst of concurrent frames
- *    cannot overshoot it: held revisions per conversation, vault slots per
- *    (conversation, writer), LIVE pending approvals per conversation. A
- *    refused write returns false and the frame is acked exactly as an
- *    applied one — a bound that stranded frames un-acked would be a
- *    redelivery loop, and the ratchet key is spent either way.
+ *    cannot overshoot it: held revisions and vault slots per
+ *    (conversation, writer). A refused write returns false and the frame
+ *    is acked exactly as an applied one — a bound that stranded frames
+ *    un-acked would be a redelivery loop, and the ratchet key is spent
+ *    either way.
  *
  * Every cap admits an UPDATE of a row that already exists (the conflict
  * target's row): the bound is on how many rows a peer may create, never on
@@ -3474,8 +3727,8 @@ export const HELD_REVISIONS_PER_PEER_CAP = 200;
 
 /**
  * Returns whether the revision is now held (inserted or its slot updated).
- * False means the per-conversation cap refused a NEW slot; a slot that
- * already exists is always eligible for the newest-wins update.
+ * False means the writer's cap refused a new slot or the slot already
+ * holds a revision that wins.
  */
 export async function holdRevision(rev: {
   peerId: string;
@@ -3486,11 +3739,12 @@ export async function holdRevision(rev: {
   text: string;
   ts: number;
 }): Promise<boolean> {
-  const res = await conn().execute(
+  const d = conn();
+  const res = await runExclusive(() => d.execute(
     `INSERT INTO pending_revisions
        (peerId, targetMsgId, targetDirection, writerId, kind, text, ts)
      SELECT ?, ?, ?, ?, ?, ?, ?
-     WHERE (SELECT COUNT(*) FROM pending_revisions WHERE peerId = ?) < ${HELD_REVISIONS_PER_PEER_CAP}
+     WHERE (SELECT COUNT(*) FROM pending_revisions WHERE peerId = ? AND writerId = ?) < ${HELD_REVISIONS_PER_PEER_CAP}
         OR EXISTS (SELECT 1 FROM pending_revisions
                    WHERE targetMsgId = ? AND targetDirection = ? AND writerId = ?)
      ON CONFLICT(targetMsgId, targetDirection, writerId) DO UPDATE SET
@@ -3498,8 +3752,8 @@ export async function holdRevision(rev: {
        kind = excluded.kind,
        text = excluded.text,
        ts = excluded.ts
-     WHERE excluded.ts > pending_revisions.ts
-        OR (excluded.ts = pending_revisions.ts AND excluded.kind = 'del')`,
+     WHERE pending_revisions.kind <> 'del'
+       AND (excluded.kind = 'del' OR excluded.ts > pending_revisions.ts)`,
     [
       rev.peerId,
       rev.targetMsgId,
@@ -3509,11 +3763,12 @@ export async function holdRevision(rev: {
       rev.text,
       rev.ts,
       rev.peerId,
+      rev.writerId,
       rev.targetMsgId,
       rev.targetDirection,
       rev.writerId,
     ],
-  );
+  ));
   return (res.rowsAffected ?? 0) > 0;
 }
 
@@ -3612,8 +3867,8 @@ export interface ShareableMessage {
 /**
  * The most recent `limit` room messages this phone may relay onward
  * ("Rooms can share history with a new member").
- * Four exclusions, each a rule of the decision with its own failing-mutation
- * test (db.history.share.test.ts) and real-engine proof (prove-db.mjs the design):
+ * The exclusions, each a rule of the decision with its own failing-mutation
+ * test (db.history.share.test.ts):
  *
  *  - expired (`expiresAt <= now`, sweepExpired's own boundary): the timer
  *    binds — a share must never resurrect a message the timer took, or the
@@ -3625,19 +3880,27 @@ export interface ShareableMessage {
  *    the next phone could launder it again.
  *  - author-less (`authorId IS NULL`): a 1:1 row is not room history, and a
  *    room row that never carried its author has no `e.a` to claim.
- *  - the room's OWN announcements (`{"tcm":"grp.`): a roster change, a timer
- *    change or an earlier share is a thing that happened TO the room, not
- *    something anyone said in it, and replaying them to a newcomer would
- *    announce old events as if they were new. Found by a test rather than by
- *    reasoning: the composer refused `e.b` outright, because a `grp.*` body
- *    is exactly what the no-nesting rule exists to keep out of an entry.
- *    Content envelopes are deliberately NOT excluded — an image, a file, a
- *    location or a reply IS conversation, and its `{"tcm":"image"` body does
- *    not match this prefix.
+ *  - the room's OWN announcements (a body declaring a `grp.` kind): a roster
+ *    change, a timer change or an earlier share is a thing that happened TO
+ *    the room, not something anyone said in it, and replaying them to a
+ *    newcomer would announce old events as if they were new. History entries
+ *    cannot nest `grp.*` envelopes.
+ *  - control signals (isReservedCarrierBody): neither a reserved control
+ *    nor a wrapper is a room message body.
  *
- * The exclusions are in SQL rather than in the caller so that `limit` counts
- * SHAREABLE messages: filtering after the LIMIT would silently under-deliver
- * whenever the tail of a room happened to be announcements.
+ * The last two are decided by envelope.ts's reader, the same one every
+ * receive path uses: the exact, case-sensitive sentinel with JSON whitespace
+ * allowed after its colon, a kind cut short, and controls inside a wrapper.
+ * Content envelopes are deliberately NOT excluded — an image, a file, a
+ * location or a reply IS conversation — and neither is ordinary text that
+ * merely looks like structure (`{"TCM":"X.…"`), which SQLite's `LIKE` would
+ * have matched regardless of case.
+ *
+ * Exclusion happens BEFORE counting, so `limit` counts SHAREABLE messages:
+ * the rows are read newest first a page at a time and filtered here until
+ * `limit` are found or the room has no more. Filtering only the newest
+ * `limit` rows would silently under-deliver whenever the tail of a room
+ * happened to be announcements.
  *
  * Newest first. The CALLER clamps `limit` to MAX_HISTORY_SHARE — this
  * function trusts its arguments the way every sibling here does.
@@ -3647,19 +3910,54 @@ export async function selectHistoryForShare(
   limit: number,
   now: number,
 ): Promise<ShareableMessage[]> {
-  const res = await conn().execute(
-    `SELECT msgId, authorId, body, ts, expiresAt
-     FROM messages
-     WHERE peerId = ?
+  const picked: ShareableMessage[] = [];
+  if (limit <= 0) return picked;
+  const d = conn();
+  const shareable = `peerId = ?
        AND authorId IS NOT NULL
        AND sharedBy IS NULL
        AND deletedAt IS NULL
-       AND body NOT LIKE '{"tcm":"grp.%'
-       AND (expiresAt IS NULL OR expiresAt > ?)
-     ORDER BY ts DESC, msgId DESC LIMIT ?`,
-    [groupId, now, limit],
-  );
-  return res.rows as unknown as ShareableMessage[];
+       AND (expiresAt IS NULL OR expiresAt > ?)`;
+  let before: { ts: number; msgId: string } | null = null;
+  for (;;) {
+    const res: QueryResult = before
+      ? await d.execute(
+          `SELECT msgId, authorId, body, ts, expiresAt
+           FROM messages
+           WHERE ${shareable}
+             AND (ts < ? OR (ts = ? AND msgId < ?))
+           ORDER BY ts DESC, msgId DESC LIMIT ?`,
+          [groupId, now, before.ts, before.ts, before.msgId, HISTORY_SCAN_PAGE],
+        )
+      : await d.execute(
+          `SELECT msgId, authorId, body, ts, expiresAt
+           FROM messages
+           WHERE ${shareable}
+           ORDER BY ts DESC, msgId DESC LIMIT ?`,
+          [groupId, now, HISTORY_SCAN_PAGE],
+        );
+    const rows = res.rows as unknown as ShareableMessage[];
+    for (const row of rows) {
+      if (isRoomAnnouncementBody(row.body) || isReservedCarrierBody(row.body, 1)) {
+        continue;
+      }
+      picked.push(row);
+      if (picked.length === limit) return picked;
+    }
+    if (rows.length < HISTORY_SCAN_PAGE) return picked;
+    const last = rows[rows.length - 1]!;
+    before = { ts: last.ts, msgId: last.msgId };
+  }
+}
+
+/** How many rows selectHistoryForShare reads at a time. */
+const HISTORY_SCAN_PAGE = 200;
+
+/** Whether a stored room body is one of the room's own announcements: a body
+ * declaring a kind in the `grp.` namespace, read as envelope.ts reads every
+ * declared kind. */
+function isRoomAnnouncementBody(body: string): boolean {
+  return readDeclaredKind(body)?.kind.startsWith('grp.') === true;
 }
 
 /**
@@ -3671,8 +3969,8 @@ export async function selectHistoryForShare(
  * relayed copy arrived FIRST and the author's own message follows. That
  * happens on any straggler re-fan to a newcomer, and leaving it alone would
  * mean a relayer's claim permanently outranking the author's own words. So
- * first-hand supersedes: the body and the timestamp are overwritten and
- * `sharedBy` is cleared, because this phone has now witnessed it.
+ * first-hand supersedes: update the timestamp and clear `sharedBy`, but
+ * keep any revision the author has already made.
  *
  * Scoped `AND sharedBy IS NOT NULL` so it can only ever upgrade provenance,
  * never rewrite a row this phone already witnessed. The row key is
@@ -3694,12 +3992,15 @@ export async function supersedeRelayed(
   ts: number,
   ai: boolean,
 ): Promise<boolean> {
-  const res = await conn().execute(
-    `UPDATE messages SET body = ?, ts = ?, sharedBy = NULL,
+  const d = conn();
+  const res = await runExclusive(() => d.execute(
+    `UPDATE messages SET body = CASE
+              WHEN deletedAt IS NOT NULL OR editedAt IS NOT NULL THEN body ELSE ? END,
+            ts = ?, sharedBy = NULL, roomTimerEligible = 1,
             ai = CASE WHEN ? THEN 1 ELSE ai END
-     WHERE msgId = ? AND peerId = ? AND sharedBy IS NOT NULL`,
+     WHERE msgId = ? AND direction = 'in' AND peerId = ? AND sharedBy IS NOT NULL`,
     [body, ts, ai ? 1 : 0, msgId, peerId],
-  );
+  ));
   return (res.rowsAffected ?? 0) > 0;
 }
 
@@ -3800,6 +4101,12 @@ export async function tombstoneMessage(
       await d.execute('ROLLBACK').catch(() => undefined);
       throw err;
     }
+    if (applied && db === d && openWorkspace === targetWorkspace()) {
+      invalidatePhotoViewerReads(msgId, direction);
+    }
+    if (applied && direction === 'in' && ownsRealNotices(d)) {
+      void removeMessageNotice(peerId, msgId);
+    }
   });
   return applied;
 }
@@ -3820,13 +4127,14 @@ export async function deleteMessage(
   const d = conn();
   await runExclusive(async () => {
     await d.execute('BEGIN IMMEDIATE');
+    let owner: { peerId: string; ts: number } | undefined;
     try {
       // Whose line this row may be holding:
       // read before the deletes, so the chat's preview can be recomputed
       // for the right conversation once the row is gone. `ts` rides along
       // because WHETHER it held the line is decided by comparing it with
       // the chat's current sort key — see recomputeChatPreviewInTx.
-      const owner = (
+      owner = (
         await d.execute(
           `SELECT peerId, ts FROM messages WHERE msgId = ? AND direction = ?`,
           [msgId, direction],
@@ -3869,6 +4177,12 @@ export async function deleteMessage(
     } catch (err) {
       await d.execute('ROLLBACK');
       throw err;
+    }
+    if (owner && db === d && openWorkspace === targetWorkspace()) {
+      invalidatePhotoViewerReads(msgId, direction);
+    }
+    if (owner && direction === 'in' && ownsRealNotices(d)) {
+      void removeMessageNotice(owner.peerId, msgId);
     }
   });
 }
@@ -3916,16 +4230,44 @@ async function recomputeChatPreviewInTx(
   ).rows[0] as unknown as { lastMessageAt: number | null } | undefined;
   const lineAt = chat?.lastMessageAt ?? null;
   if (lineAt === null || deletedTs < lineAt) return;
-  const rows = (
-    await d.execute(
-      `SELECT body, ts, deletedAt FROM messages
+  await writeChatPreviewFromHistory(d, peerId, lineAt);
+}
+
+async function writeChatPreviewFromHistory(
+  d: Handle,
+  peerId: string,
+  lineAt: number,
+  cachedText?: string | null,
+  now?: number,
+): Promise<void> {
+  type Candidate = {
+    msgId: string; direction: 'in' | 'out'; ts: number; body: string; deletedAt: number | null;
+  };
+  let latest: Candidate | undefined;
+  let before: Candidate | undefined;
+  while (true) {
+    const rows = (await d.execute(
+      `SELECT msgId, direction, body, ts, deletedAt FROM messages
        WHERE peerId = ? AND ts <= ?
          AND sharedBy IS NULL AND COALESCE(outsider, 0) = 0
-       ORDER BY ts DESC, msgId DESC LIMIT ?`,
-      [peerId, lineAt, PREVIEW_SCAN],
-    )
-  ).rows as unknown as { body: string; ts: number; deletedAt: number | null }[];
-  const latest = rows.find(r => r.deletedAt || !isCarrierEnvelope(r.body));
+         AND (? IS NULL OR expiresAt IS NULL OR expiresAt > ?)
+         AND (? IS NULL OR (ts, msgId, direction) < (?, ?, ?))
+       ORDER BY ts DESC, msgId DESC, direction DESC LIMIT ?`,
+      [peerId, lineAt, now ?? null, now ?? null, before?.ts ?? null,
+        before?.ts ?? null, before?.msgId ?? null, before?.direction ?? null, PREVIEW_SCAN],
+    )).rows as unknown as Candidate[];
+    for (const row of rows) {
+      if (row.deletedAt == null && isCarrierEnvelope(row.body)) continue;
+      latest ??= row;
+      if (cachedText === undefined || row.ts !== lineAt) break;
+      // A coincident timestamp alone cannot prove the cached words survived.
+      const text = row.deletedAt != null ? DELETED_PREVIEW : await previewInTx(d, row.body);
+      if (text === cachedText) return;
+    }
+    if (rows.length < PREVIEW_SCAN) break;
+    before = rows[rows.length - 1]!;
+    if (latest && (cachedText === undefined || before.ts < lineAt)) break;
+  }
   if (!latest) {
     await d.execute(
       `UPDATE chats SET lastMessageAt = NULL, lastMessageText = NULL WHERE peerId = ?`,
@@ -3941,6 +4283,49 @@ async function recomputeChatPreviewInTx(
       peerId,
     ],
   );
+}
+
+/** Complete the list line for a parked message already written to history. */
+export async function repairReplayedRoomPreview(peerId: string, sourceTs: number): Promise<void> {
+  const d = conn();
+  await runExclusive(async () => {
+    const { rows } = await d.execute(
+      `SELECT lastMessageAt FROM chats WHERE peerId = ?`, [peerId],
+    );
+    const lineAt = (rows[0] as { lastMessageAt: number | null } | undefined)?.lastMessageAt;
+    await writeChatPreviewFromHistory(d, peerId, Math.max(lineAt ?? sourceTs, sourceTs), undefined, Date.now());
+  });
+}
+
+/** Repair cached lines left by older expiry sweeps before any screen reads
+ * the upgraded store. The marker and repairs commit together per workspace. */
+async function repairOrphanedChatPreviews(d: Handle): Promise<void> {
+  const version = (await d.execute('PRAGMA user_version')).rows[0] as { user_version: number } | undefined;
+  if ((version?.user_version ?? 0) >= 1) return;
+  const markRepaired = () => d.execute('PRAGMA user_version = 1');
+  const chats = (await d.execute(
+    `SELECT peerId, lastMessageAt, lastMessageText FROM chats
+     WHERE lastMessageAt IS NOT NULL OR lastMessageText IS NOT NULL`,
+  )).rows as { peerId: string; lastMessageAt: number | null; lastMessageText: string | null }[];
+  if (chats.length === 0) {
+    await markRepaired();
+    return;
+  }
+  await d.execute('BEGIN IMMEDIATE');
+  try {
+    for (const chat of chats) {
+      if (chat.lastMessageAt === null) {
+        await d.execute('UPDATE chats SET lastMessageText = NULL WHERE peerId = ?', [chat.peerId]);
+      } else {
+        await writeChatPreviewFromHistory(d, chat.peerId, chat.lastMessageAt, chat.lastMessageText);
+      }
+    }
+    await markRepaired();
+    await d.execute('COMMIT');
+  } catch (err) {
+    await d.execute('ROLLBACK').catch(() => undefined);
+    throw err;
+  }
 }
 
 /**
@@ -4086,6 +4471,7 @@ export async function deleteChat(peerId: string): Promise<void> {
       await d.execute(`DELETE FROM messages WHERE peerId = ?`, [peerId]);
       await d.execute(`DELETE FROM chats WHERE peerId = ?`, [peerId]);
       await d.execute('COMMIT');
+      if (ownsRealNotices(d)) void removeConversationNotices(peerId);
     } catch (err) {
       await d.execute('ROLLBACK');
       throw err;
@@ -4183,7 +4569,14 @@ export async function deleteGroup(
       await d.execute(`DELETE FROM call_sessions WHERE roomId = ?`, [groupId]);
       await d.execute(`DELETE FROM messages WHERE peerId = ?`, [groupId]);
       await d.execute(`DELETE FROM chats WHERE peerId = ?`, [groupId]);
+      const parked = (await d.execute(
+        `SELECT senderId, wireId FROM pending_room_traffic WHERE groupId = ?`, [groupId],
+      )).rows as RoomWakeKey[];
+      await d.execute(`DELETE FROM pending_room_traffic WHERE groupId = ?`, [groupId]);
       if (opts.purgeState) {
+        // Only an authenticated, counted deletion reaches this branch. Keep
+        // late content from parking as though the Room had never been here.
+        await d.execute('INSERT OR IGNORE INTO ended_rooms (groupId) VALUES (?)', [groupId]);
         await d.execute(`DELETE FROM group_members WHERE groupId = ?`, [
           groupId,
         ]);
@@ -4196,6 +4589,8 @@ export async function deleteGroup(
         await d.execute(`DELETE FROM groups WHERE groupId = ?`, [groupId]);
       }
       await d.execute('COMMIT');
+      withdrawParkedWakes(d, parked);
+      if (ownsRealNotices(d)) void removeConversationNotices(groupId);
     } catch (err) {
       await d.execute('ROLLBACK');
       throw err;
@@ -4206,6 +4601,114 @@ export async function deleteGroup(
   // still title a banner with a room this phone deliberately no longer
   // holds.
   republishGroupNames();
+}
+
+export async function hasEndedRoom(groupId: string): Promise<boolean> {
+  const result = await conn().execute('SELECT 1 FROM ended_rooms WHERE groupId = ?', [groupId]);
+  return result.rows.length > 0;
+}
+
+export const PENDING_ROOM_TRAFFIC_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const PENDING_ROOM_TRAFFIC_PER_ROOM = 128;
+export const PENDING_ROOM_TRAFFIC_MAX = 1024;
+export const PENDING_ROOM_TRAFFIC_BYTES_PER_ROOM = 512 * 1024;
+export const PENDING_ROOM_TRAFFIC_BYTES_MAX = 4 * 1024 * 1024;
+
+type RoomWakeKey = { senderId: string; wireId: string };
+
+function withdrawParkedWakes(d: Handle, keys: RoomWakeKey[]): void {
+  if (!ownsRealNotices(d)) return;
+  for (const { senderId, wireId } of keys) void removeMessageWake(senderId, wireId);
+}
+
+/** Called on the exclusive chain, outside any open transaction. */
+async function prunePendingRoomTraffic(d: Handle, now: number, wireId?: string): Promise<void> {
+  const scope = wireId === undefined ? '' : ' AND wireId = ?';
+  const args = wireId === undefined ? [now] : [now, wireId];
+  const { rows } = await d.execute(
+    `SELECT senderId, wireId FROM pending_room_traffic WHERE expiresAt <= ?${scope}`, args,
+  );
+  if (rows.length === 0) return;
+  await d.execute(`DELETE FROM pending_room_traffic WHERE expiresAt <= ?${scope}`, args);
+  withdrawParkedWakes(d, rows as RoomWakeKey[]);
+}
+
+interface PendingRoomTraffic {
+  wireId: string;
+  groupId: string;
+  senderId: string;
+  body: string;
+  ts: number;
+}
+
+/** This plaintext has already been authenticated. Only the real workspace
+ * may park it, and a full queue keeps its existing entries until replay or
+ * expiry rather than evicting acknowledged messages. A full queue refuses the
+ * new message finally: the receiver acknowledges it without a notice. */
+export async function parkRoomTraffic(
+  row: PendingRoomTraffic,
+  now: number,
+): Promise<'parked' | 'ended' | 'full'> {
+  if (targetWorkspace() !== 'real') throw new Error('Room traffic needs the real workspace');
+  const d = conn();
+  return runExclusive(async () => {
+    await prunePendingRoomTraffic(d, now);
+    if ((await d.execute('SELECT 1 FROM ended_rooms WHERE groupId = ?', [row.groupId])).rows.length) {
+      return 'ended';
+    }
+    if ((await d.execute('SELECT 1 FROM pending_room_traffic WHERE wireId = ?', [row.wireId])).rows.length) {
+      return 'parked';
+    }
+    const result = await d.execute(
+      `INSERT INTO pending_room_traffic (wireId, groupId, senderId, body, ts, expiresAt)
+       SELECT ?, ?, ?, ?, ?, ? FROM (
+         SELECT COUNT(*) AS totalCount,
+                COALESCE(SUM(length(CAST(body AS BLOB))), 0) AS totalBytes,
+                COALESCE(SUM(CASE WHEN groupId = ? THEN 1 ELSE 0 END), 0) AS roomCount,
+                COALESCE(SUM(CASE WHEN groupId = ? THEN length(CAST(body AS BLOB)) ELSE 0 END), 0) AS roomBytes
+         FROM pending_room_traffic
+       ) WHERE totalCount < ? AND roomCount < ?
+           AND totalBytes + length(CAST(? AS BLOB)) <= ?
+           AND roomBytes + length(CAST(? AS BLOB)) <= ?`,
+      [row.wireId, row.groupId, row.senderId, row.body, row.ts, now + PENDING_ROOM_TRAFFIC_TTL_MS,
+        row.groupId, row.groupId, PENDING_ROOM_TRAFFIC_MAX, PENDING_ROOM_TRAFFIC_PER_ROOM,
+        row.body, PENDING_ROOM_TRAFFIC_BYTES_MAX, row.body, PENDING_ROOM_TRAFFIC_BYTES_PER_ROOM],
+    );
+    return (result.rowsAffected ?? 0) > 0 ? 'parked' : 'full';
+  });
+}
+
+export async function listPendingRoomTraffic(now: number, groupId?: string): Promise<PendingRoomTraffic[]> {
+  if (targetWorkspace() !== 'real') return [];
+  const d = conn();
+  return runExclusive(async () => {
+    await prunePendingRoomTraffic(d, now);
+    const result = await d.execute(
+      `SELECT p.wireId, p.groupId, p.senderId, p.body, p.ts
+       FROM pending_room_traffic p JOIN groups g ON g.groupId = p.groupId
+       JOIN chats c ON c.peerId = p.groupId
+       WHERE ? IS NULL OR p.groupId = ? ORDER BY p.rowid`,
+      [groupId ?? null, groupId ?? null],
+    );
+    return result.rows as unknown as PendingRoomTraffic[];
+  });
+}
+
+export async function pendingRoomTrafficDeadline(wireId: string): Promise<number | null> {
+  if (targetWorkspace() !== 'real') return null;
+  const { rows } = await conn().execute(
+    `SELECT expiresAt FROM pending_room_traffic WHERE wireId = ?`, [wireId],
+  );
+  return (rows[0] as { expiresAt: number } | undefined)?.expiresAt ?? null;
+}
+
+export async function dropPendingRoomTraffic(wireId: string, expiredAt?: number): Promise<void> {
+  if (targetWorkspace() !== 'real') return;
+  const d = conn();
+  await runExclusive(async () => {
+    if (expiredAt !== undefined) await prunePendingRoomTraffic(d, expiredAt, wireId);
+    else await d.execute('DELETE FROM pending_room_traffic WHERE wireId = ?', [wireId]);
+  });
 }
 
 /**
@@ -4671,6 +5174,25 @@ export async function armExpiry(
   );
 }
 
+export async function nextExpiryAt(): Promise<number | null> {
+  const result = await conn().execute(
+    `SELECT MIN(deadline) AS deadline FROM (
+       SELECT MIN(expiresAt) AS deadline FROM messages WHERE expiresAt IS NOT NULL
+       UNION ALL SELECT MIN(expiresAt) FROM pending_room_traffic
+     )`,
+  );
+  return (result.rows[0] as { deadline?: number } | undefined)?.deadline ?? null;
+}
+
+export async function armRoomExpiry(groupId: string, expiresAt: number): Promise<void> {
+  await conn().execute(
+    `UPDATE messages SET expiresAt = ?
+     WHERE peerId = ? AND direction = 'in' AND expiresAt IS NULL
+       AND roomTimerEligible = 1 AND sharedBy IS NULL`,
+    [expiresAt, groupId],
+  );
+}
+
 /**
  * Delete every message whose time is up, with its attachments and reactions.
  * Returns how many rows went, so a caller can skip re-rendering for nothing.
@@ -4693,6 +5215,12 @@ export async function sweepExpired(now: number): Promise<number> {
     await d.execute(`DELETE FROM pending_revisions WHERE ts <= ?`, [
       now - HELD_REVISION_TTL_MS,
     ]);
+    const parkingCeiling = now + PENDING_ROOM_TRAFFIC_TTL_MS;
+    await d.execute(
+      `UPDATE pending_room_traffic SET expiresAt = ? WHERE expiresAt > ?`,
+      [parkingCeiling, parkingCeiling],
+    );
+    await prunePendingRoomTraffic(d, now);
     await d.execute(
       `DELETE FROM reactions WHERE ts <= ? AND NOT EXISTS (
          SELECT 1 FROM messages m
@@ -4700,9 +5228,9 @@ export async function sweepExpired(now: number): Promise<number> {
            AND m.direction = reactions.targetDirection)`,
       [now - HELD_REVISION_TTL_MS],
     );
-    // The approvals retention rule, as listApprovals applies it — here for
-    // every conversation, so a thread never opened cannot keep a machine's
-    // command lines past the CLI journal's own retention.
+    // The approvals retention rule, for every conversation: a machine's
+    // command lines stored by an earlier build never outlive the CLI
+    // journal's own retention.
     await d.execute(
       `DELETE FROM approvals
        WHERE ? - COALESCE(settledAt, arrivedAt) >= ${APPROVAL_RETAIN_MS}`,
@@ -4710,13 +5238,19 @@ export async function sweepExpired(now: number): Promise<number> {
     );
     const doomed = (
       await d.execute(
-        `SELECT msgId FROM messages WHERE expiresAt IS NOT NULL AND expiresAt <= ?`,
+        `SELECT msgId, peerId, direction FROM messages WHERE expiresAt IS NOT NULL AND expiresAt <= ?`,
         [now],
       )
-    ).rows as { msgId: string }[];
+    ).rows as Pick<MessageRow, 'msgId' | 'peerId' | 'direction'>[];
     if (doomed.length === 0) return 0;
     await d.execute('BEGIN IMMEDIATE');
     try {
+      const previews = (await d.execute(
+        `SELECT DISTINCT c.peerId, c.lastMessageAt FROM chats c JOIN messages m
+           ON m.peerId = c.peerId AND m.ts >= c.lastMessageAt
+         WHERE m.expiresAt IS NOT NULL AND m.expiresAt <= ?`,
+        [now],
+      )).rows as { peerId: string; lastMessageAt: number }[];
       // MATCHED ON THE WHOLE KEY, not on msgId alone. A msgId is chosen by
       // whoever sent the message, so `msgId IN (SELECT ...)` let a peer's
       // expiring message delete the attachment or the chip belonging to MY
@@ -4779,10 +5313,21 @@ export async function sweepExpired(now: number): Promise<number> {
         `DELETE FROM messages WHERE expiresAt IS NOT NULL AND expiresAt <= ?`,
         [now],
       );
+      for (const { peerId, lastMessageAt } of previews) {
+        await writeChatPreviewFromHistory(d, peerId, lastMessageAt);
+      }
       await d.execute('COMMIT');
     } catch (err) {
       await d.execute('ROLLBACK');
       throw err;
+    }
+    if (db === d && openWorkspace === targetWorkspace()) {
+      for (const row of doomed) invalidatePhotoViewerReads(row.msgId, row.direction);
+    }
+    if (ownsRealNotices(d)) {
+      for (const row of doomed) {
+        if (row.direction === 'in') void removeMessageNotice(row.peerId, row.msgId);
+      }
     }
     return doomed.length;
   });
@@ -5406,6 +5951,8 @@ export interface OutboxRow {
    * DELIVERY leg counted in the ledger; 0 for a sibling transcript copy
    * that carries `localMsgId` only so the sweep can reach it. */
   ledger?: number;
+  /** The outbound message's fixed deadline, including on fan-out copies. */
+  parentExpiresAt?: number | null;
 }
 
 // --- call log --------------------------------------------
@@ -5879,9 +6426,10 @@ export async function saveCallOffer(offer: StoredOffer): Promise<void> {
  * `db.calllog.test.ts` passing unmodified (the additive-migration claim).
  *
  * ON THE PRE-VERDICT DOOR (`conn`'s gate), with `takeCallOffersForSession`,
- * `loadCallSession` and `loadSelfAccountIdForRing`: these four are the whole
- * of what servicing an in-flight lock-screen answer needs, and a cold launch
- * from that press has no verdict to have opened a workspace with.
+ * `loadCallSession`, `loadSelfAccountIdForRing` and `isRecordedAgentForRing`:
+ * these five are the whole of what servicing an in-flight lock-screen answer
+ * needs, and a cold launch from that press has no verdict to have opened a
+ * workspace with.
  */
 export async function takeCallOffer(cid: string): Promise<StoredOffer | null> {
   const res = await doorExecute(
@@ -5918,6 +6466,33 @@ export async function loadSelfAccountIdForRing(): Promise<string | null> {
   const res = await doorExecute(`SELECT value FROM profile WHERE key = 'userId'`);
   const row = res.rows?.[0] as { value: string } | undefined;
   return row?.value ?? null;
+}
+
+/**
+ * Whether a record on this device names `peerId` as an AI agent — this
+ * device's machine record, a linked device's machine list, or a live sharing
+ * grant (listRecognisedAgents' three sources) — asked about ONE account, the
+ * one a ring is from, through the pre-verdict door.
+ *
+ * A call answered from the lock screen before any unlock is restored before
+ * a verdict exists, and `listRecognisedAgents` stays behind the latch, so the
+ * call module asks this instead: a call from an account recorded as an AI
+ * agent is not answered. One statement, a read, and only a yes or a no comes
+ * back. A read that fails throws, so the caller can treat the answer as
+ * unknown rather than as "a person". Read through the same door as the offer
+ * rows and for the same reason; see the gate comment on `conn`.
+ */
+export async function isRecordedAgentForRing(peerId: string): Promise<boolean> {
+  const res = await doorExecute(
+    `SELECT 1 AS found FROM machine_peers WHERE peerId = ?
+     UNION ALL
+     SELECT 1 AS found FROM sibling_machine_peers WHERE agentId = ?
+     UNION ALL
+     SELECT 1 AS found FROM agent_consent WHERE peerId = ? AND state = 'consented'
+     LIMIT 1`,
+    [peerId, peerId, peerId],
+  );
+  return (res.rows?.length ?? 0) > 0;
 }
 
 /**
@@ -6199,7 +6774,9 @@ export async function setPeerRelayPref(
  */
 export async function listOutbox(): Promise<OutboxRow[]> {
   const res = await conn().execute(
-    `SELECT msgId, peerId, msgType, payload, attempts, priority, urgent, notify, localMsgId, ledger
+    `SELECT msgId, peerId, msgType, payload, attempts, priority, urgent, notify, localMsgId, ledger,
+       (SELECT expiresAt FROM messages
+        WHERE msgId = COALESCE(outbox.localMsgId, outbox.msgId) AND direction = 'out') AS parentExpiresAt
      FROM outbox ORDER BY priority DESC, COALESCE(seq, 0) ASC, msgId ASC`,
   );
   // Settled fan-out legs (attempts < 0 — the LEG_* ledger) are bookkeeping,
@@ -6256,6 +6833,19 @@ export interface AttachmentRow {
   h: number | null;
 }
 
+type DownloadAttachmentGuard = Pick<MessageRow, 'peerId' | 'body' | 'ts'> & {
+  expected: 'start' | 'retry' | 'pending';
+};
+
+export function putAttachment(
+  msgId: string, direction: 'in' | 'out', state: AttachmentState,
+  dataB64?: string | null, w?: number | null, h?: number | null,
+): Promise<void>;
+export function putAttachment(
+  msgId: string, direction: 'in' | 'out', state: AttachmentState,
+  dataB64: string | null, w: number | null, h: number | null,
+  guard: DownloadAttachmentGuard,
+): Promise<boolean>;
 export async function putAttachment(
   msgId: string,
   direction: 'in' | 'out',
@@ -6263,7 +6853,29 @@ export async function putAttachment(
   dataB64: string | null = null,
   w: number | null = null,
   h: number | null = null,
-): Promise<void> {
+  guard?: DownloadAttachmentGuard,
+): Promise<void | boolean> {
+  if (guard) {
+    // Check the parent and the download state in the write itself. Between a
+    // separate read and an upsert, a retraction or sweep could delete both.
+    const result = await conn().execute(
+      `INSERT INTO attachments (msgId, direction, state, dataB64, w, h)
+       SELECT m.msgId, m.direction, ?, ?, ?, ? FROM messages m
+       WHERE m.msgId = ? AND m.direction = ? AND m.peerId = ? AND m.body = ? AND m.ts = ?
+         AND m.deletedAt IS NULL AND (m.expiresAt IS NULL OR m.expiresAt > ?)
+         AND (? <> 'pending' OR EXISTS (
+           SELECT 1 FROM attachments a
+           WHERE a.msgId = m.msgId AND a.direction = m.direction AND a.state = 'pending'
+         ))
+       ON CONFLICT(msgId, direction) DO UPDATE SET
+         state = excluded.state, dataB64 = excluded.dataB64,
+         w = COALESCE(excluded.w, attachments.w), h = COALESCE(excluded.h, attachments.h)
+       WHERE attachments.state = 'pending' OR (? = 'retry' AND attachments.state = 'failed')`,
+      [state, dataB64, w, h, msgId, direction, guard.peerId, guard.body,
+        guard.ts, Date.now(), guard.expected, guard.expected],
+    );
+    return (result.rowsAffected ?? 0) > 0;
+  }
   await conn().execute(
     `INSERT INTO attachments (msgId, direction, state, dataB64, w, h) VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(msgId, direction) DO UPDATE SET
@@ -6990,1310 +7602,77 @@ export async function listVaultItems(peerId: string): Promise<VaultItemRow[]> {
 // --- approvals ---
 
 /**
- * How long a SETTLED approval keeps its payload, and how long the record
- * itself lives. Both mirror the CLI journal's posture (msglog.ts:
- * REDACT_AFTER_MS / RETAIN_MS) — if those move, these move in the same
- * commit: a phone must not remember a machine's command lines longer than
- * the machine's own journal does.
+ * How long an approval record from an earlier build may stay on disk. It
+ * mirrors the CLI journal's retention (msglog.ts: RETAIN_MS) — a phone must
+ * not remember a machine's command lines longer than the machine's own
+ * journal does. `sweepExpired` applies it.
  */
-export const APPROVAL_REDACT_AFTER_MS = 24 * 60 * 60 * 1000;
 export const APPROVAL_RETAIN_MS = 30 * 24 * 60 * 60 * 1000;
-/**
- * How many LIVE pending asks one machine may hold open in one conversation:
- * a request past its own local deadline no longer counts, whether or not a
- * read has marked it lapsed yet, so a machine whose asks all timed out is
- * not locked out until the thread is opened. Refused inside the insert
- * (false back, frame acked) — a hundred unanswered questions is not a
- * workflow, it is a flood. */
-export const PENDING_APPROVALS_PER_PEER_CAP = 100;
 
-/** The request families the schema names. A row can only hold what the
- * shared schema's `.catch('other')` admitted, but the read coerces anyway so
- * rendering stays total over whatever is on disk. */
-export type ApprovalKind = 'exec' | 'file' | 'other';
-
-/** Mirrors the spine's states. There is no 'expired': TTL expiry on the
- * machine is `deny, via:'ttl'`, and this phone's own local grey-out is
- * recorded as `lapsed` — the two never contradict because the card's copy
- * claims only what this phone did (nothing). */
-export type ApprovalState = 'pending' | 'answered' | 'lapsed';
-
-export interface ApprovalRow {
-  peerId: string;
-  /** The request id — THE binding, single-use. Scoped by peerId in the key
-   * because it is chosen by the asking machine. */
-  q: string;
-  /** The wire msgId the request arrived under — the `ref` the answer reply
-   * names (the tested reply channel). */
-  wireMsgId: string;
-  kind: ApprovalKind;
-  /** The exact bytes the machine will run — rendered verbatim or not at
-   * all; '' once redacted (payloadBytes keeps the honest count). */
-  payload: string;
-  payloadBytes: number;
-  /** TTL in seconds, clamped by the sender. arrivedAt + ttlSec*1000 is the
-   * LOCAL deadline the countdown and grey-out derive from — display only;
-   * expiry is decided on the CLI's clock. */
-  ttlSec: number;
-  sessionTag: string | null;
-  /** The admissible verbs as the wire carried them. The card renders ONLY
-   * these, and only the ones this build recognises. */
-  verbs: string[];
-  /** The frame's timestamp — the row's place in the thread's timeline. */
-  ts: number;
-  /** THIS phone's clock at persist — the countdown base. */
-  arrivedAt: number;
-  state: ApprovalState;
-  answerVerb: string | null;
-  settledAt: number | null;
-  /** Supplementary sender facts for this exact request. They never replace
-   * q/p as the authorization and disappear with the sensitive payload. */
-  work?: AiWorkMetadata | null;
-  workReceivedAt?: number | null;
-  /** What the authenticated host later said it observed. This is deliberately
-   * separate from the phone's queued answer and never means the operation ran. */
-  hostObservation?: AiWorkMetadata['approvalObservation'] | null;
-  hostObservationProvider?: AiWorkMetadata['provider'] | null;
-  hostObservationSourceAt?: number | null;
-  hostObservationReceivedAt?: number | null;
-}
+// --- saved prompts ---
 
 /**
- * The payload-free shape used by the workspace attention inbox.  Keeping the
- * exact request body out of this query is deliberate: the inbox may be
- * visible beside another pane, while ApprovalCard remains the one place that
- * renders the bytes a decision authorises.
+ * A prompt the person saved for one agent in builds up to 34. This build
+ * writes none. The stored ones stay readable and deletable until the person
+ * deletes them, deletes or blocks the conversation, or wipes the device's
+ * data; disconnecting the agent keeps them. `displayName` and `localName`
+ * come from the conversation while it exists.
  */
-export interface PendingApprovalSummaryRow {
-  peerId: string;
-  q: string;
-  kind: ApprovalKind;
-  sessionTag: string | null;
-  ts: number;
-  arrivedAt: number;
-  deadline: number;
-  displayName: string | null;
-  localName: string | null;
-  /** Server-confirmed historical machine classification, never peer copy. */
-  machine: boolean;
-}
-
-/** UTF-8 byte length without Buffer (Hermes has no node builtins). Counts
- * what an encoder would emit; a lone surrogate counts as the 3-byte
- * replacement character an encoder would write for it. */
-function utf8ByteLength(s: string): number {
-  let bytes = 0;
-  for (const ch of s) {
-    const cp = ch.codePointAt(0)!;
-    bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
-  }
-  return bytes;
-}
-
-/**
- * Persist one inbound approval request. Called BEFORE markSeen/ack — the ack
- * purges the server's only copy and the ratchet key is already spent, so a
- * crash between persist and ack must find the row on disk (the same ordering
- * every other durable branch uses).
- *
- * DO NOTHING under (peerId, q) is the single-use rule at rest: a replayed
- * frame, or a hostile re-bind of a known `q` to a second payload, changes
- * nothing — what this phone shows for `q` is what it stored first, exactly
- * as the CLI's append-once journal holds what it will execute.
- *
- * Returns whether a row was stored. False for the replay above AND for the
- * PENDING_APPROVALS_PER_PEER_CAP refusal; the caller acks either way, as it
- * always did. */
-export async function insertApproval(approval: {
-  peerId: string;
-  q: string;
-  wireMsgId: string;
-  kind: ApprovalKind;
-  payload: string;
-  ttlSec: number;
-  sessionTag: string | null;
-  verbs: string[];
-  ts: number;
-  arrivedAt: number;
-  work?: AiWorkMetadata;
-}): Promise<boolean> {
-  const res = await conn().execute(
-    `INSERT INTO approvals
-       (peerId, q, wireMsgId, kind, payload, payloadBytes, ttlSec,
-        sessionTag, verbs, ts, arrivedAt, state)
-     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending'
-     WHERE (SELECT COUNT(*) FROM approvals
-            WHERE peerId = ? AND state = 'pending' AND arrivedAt + ttlSec * 1000 > ?)
-           < ${PENDING_APPROVALS_PER_PEER_CAP}
-       AND NOT EXISTS (
-         SELECT 1 FROM revoked_machine_peers WHERE peerId = ?
-       )
-     ON CONFLICT(peerId, q) DO NOTHING`,
-    [
-      approval.peerId,
-      approval.q,
-      approval.wireMsgId,
-      approval.kind,
-      approval.payload,
-      utf8ByteLength(approval.payload),
-      approval.ttlSec,
-      approval.sessionTag,
-      JSON.stringify(approval.verbs),
-      approval.ts,
-      approval.arrivedAt,
-      approval.peerId,
-      approval.arrivedAt,
-      approval.peerId,
-    ],
-  );
-  const stored = (res.rowsAffected ?? 0) > 0;
-  if (!stored || approval.work === undefined) return stored;
-
-  // Supplementary context is accepted only when it names this exact request.
-  // A missing or different requestId costs only the context; the original
-  // q/p row above remains intact and actionable.
-  const parsed = AiWorkMetadataSchema.safeParse(approval.work);
-  if (!parsed.success || parsed.data.requestId !== approval.q) return stored;
-  await conn().execute(
-    `UPDATE approvals SET workJson = ?, workReceivedAt = ?
-     WHERE peerId = ? AND q = ?`,
-    [JSON.stringify(parsed.data), approval.arrivedAt, approval.peerId, approval.q],
-  );
-  return stored;
-}
-
-/**
- * Every approval in one conversation, oldest first, after read-time
- * maintenance — the same shape as the CLI journal's read (readJournal
- * filters and redacts as it loads):
- *
- *  1. a pending row past its LOCAL deadline becomes `lapsed`, settled at
- *     that deadline (not at `now` — a phone off for a week must not report
- *     a week-late lapse time);
- *  2. a settled row older than APPROVAL_REDACT_AFTER_MS loses its payload
- *     (payloadBytes keeps the honest count for the receipt);
- *  3. a record older than APPROVAL_RETAIN_MS is gone entirely.
- *
- * `now` is a parameter, not a Date.now() call, so every caller — the screen
- * and the tests — moves the same clock.
- */
-async function maintainApprovals(
-  d: Handle,
-  now: number,
-  peerId?: string,
-): Promise<void> {
-  if (peerId !== undefined) {
-    // Keep these statements byte-stable for the focused approval-store test
-    // interpreter; the global arm below owns the same three policies.
-    await d.execute(
-      `UPDATE approvals
-       SET state = 'lapsed', settledAt = arrivedAt + ttlSec * 1000
-       WHERE peerId = ? AND state = 'pending'
-         AND arrivedAt + ttlSec * 1000 <= ?`,
-      [peerId, now],
-    );
-    await d.execute(
-      `UPDATE approvals SET payload = '', workJson = NULL
-       WHERE peerId = ? AND state != 'pending' AND settledAt IS NOT NULL
-         AND ? - settledAt >= ${APPROVAL_REDACT_AFTER_MS} AND payload != ''`,
-      [peerId, now],
-    );
-    await d.execute(
-      `DELETE FROM approvals
-       WHERE peerId = ? AND ? - COALESCE(settledAt, arrivedAt) >= ${APPROVAL_RETAIN_MS}`,
-      [peerId, now],
-    );
-    return;
-  }
-
-  await d.execute(
-    `UPDATE approvals
-     SET state = 'lapsed', settledAt = arrivedAt + ttlSec * 1000
-     WHERE state = 'pending' AND arrivedAt + ttlSec * 1000 <= ?`,
-    [now],
-  );
-  await d.execute(
-    `UPDATE approvals SET payload = '', workJson = NULL
-     WHERE state != 'pending' AND settledAt IS NOT NULL
-       AND ? - settledAt >= ${APPROVAL_REDACT_AFTER_MS} AND payload != ''`,
-    [now],
-  );
-  await d.execute(
-    `DELETE FROM approvals
-     WHERE ? - COALESCE(settledAt, arrivedAt) >= ${APPROVAL_RETAIN_MS}`,
-    [now],
-  );
-}
-
-export async function listApprovals(
-  peerId: string,
-  now: number,
-): Promise<ApprovalRow[]> {
-  const d = conn();
-  await maintainApprovals(d, now, peerId);
-  const res = await d.execute(
-    `SELECT peerId, q, wireMsgId, kind, payload, payloadBytes, ttlSec,
-            sessionTag, verbs, ts, arrivedAt, state, answerVerb, settledAt,
-            workJson, workReceivedAt, hostObservation,
-            hostObservationProvider, hostObservationSourceAt,
-            hostObservationReceivedAt
-     FROM approvals WHERE peerId = ? ORDER BY ts ASC, q ASC`,
-    [peerId],
-  );
-  return (res.rows as unknown as (Omit<ApprovalRow, 'verbs' | 'kind' | 'work'> & {
-    verbs: string;
-    kind: string;
-    workJson: string | null;
-  })[]).map(row => {
-    let verbs: string[] = [];
-    try {
-      const parsed = JSON.parse(row.verbs) as unknown;
-      if (Array.isArray(parsed)) {
-        verbs = parsed.filter((v): v is string => typeof v === 'string');
-      }
-    } catch {
-      // A row this build cannot read renders no buttons — never a crash.
-    }
-    let work: AiWorkMetadata | null = null;
-    if (row.workJson) {
-      try {
-        const parsed = AiWorkMetadataSchema.safeParse(JSON.parse(row.workJson));
-        if (parsed.success) work = parsed.data;
-      } catch {
-        // Supplementary metadata is fail-soft; q/p remain renderable.
-      }
-    }
-    const { workJson, ...stored } = row;
-    void workJson;
-    return {
-      ...stored,
-      kind:
-        row.kind === 'exec' || row.kind === 'file' ? row.kind : ('other' as const),
-      verbs,
-      work,
-    };
-  });
-}
-
-/**
- * Every live approval this workspace can safely surface, nearest deadline
- * first.  Maintenance is global so a request does not keep command/file bytes
- * merely because its thread was never opened.  The final read is one query:
- * no per-chat cap and no N+1 that could silently lose a valid request.
- *
- * A chat preview is intentionally not required.  Messaging durably creates
- * the chat before the approval row, and an approval can be the first thing a
- * machine sends.  The inner chat join also keeps a deleted conversation's
- * legacy orphan rows invisible; deleteChat now removes those rows at source.
- */
-export async function listPendingApprovalSummaries(
-  now: number,
-): Promise<PendingApprovalSummaryRow[]> {
-  const d = conn();
-  await maintainApprovals(d, now);
-
-  const res = await d.execute(
-    `SELECT a.peerId, a.q, a.kind, a.sessionTag, a.ts, a.arrivedAt,
-            a.arrivedAt + a.ttlSec * 1000 AS deadline,
-            c.displayName, c.localName,
-            CASE WHEN mp.peerId IS NULL THEN 0 ELSE 1 END AS machine
-     FROM approvals a
-     INNER JOIN chats c ON c.peerId = a.peerId
-     LEFT JOIN machine_peers mp ON mp.peerId = a.peerId
-     WHERE a.state = 'pending'
-       AND a.hostObservation IS NULL
-       AND a.arrivedAt + a.ttlSec * 1000 > ?
-       AND c.identityChangedAt IS NULL
-       AND NOT EXISTS (
-         SELECT 1 FROM blocked_peers b WHERE b.peerId = a.peerId
-       )
-       AND NOT EXISTS (
-         SELECT 1 FROM revoked_machine_peers r WHERE r.peerId = a.peerId
-       )
-     ORDER BY deadline ASC, a.arrivedAt DESC, a.peerId ASC, a.q ASC`,
-    [now],
-  );
-
-  return (res.rows as unknown as (Omit<PendingApprovalSummaryRow, 'kind' | 'machine'> & {
-    kind: string;
-    machine: number;
-  })[]).map(row => ({
-    ...row,
-    kind:
-      row.kind === 'exec' || row.kind === 'file'
-        ? row.kind
-        : ('other' as const),
-    machine: row.machine === 1,
-  }));
-}
-
-/**
- * Record this phone's answer — called AFTER the outbox row exists (the card
- * flips to answered only once the reply is really queued). Conditional on
- * `pending` AND on the local deadline, so it is the second half of two
- * defences: a double-tap's second settle changes nothing, and an answer
- * that raced past the deadline is refused at the store even if the screen's
- * own clock check missed it. The CLI spine defends too (a burned id never
- * re-binds); the card must not rely on that.
- */
-export async function settleApproval(
-  peerId: string,
-  q: string,
-  verb: string,
-  at: number,
-): Promise<boolean> {
-  const res = await conn().execute(
-    `UPDATE approvals SET state = 'answered', answerVerb = ?, settledAt = ?
-     WHERE peerId = ? AND q = ? AND state = 'pending'
-       AND arrivedAt + ttlSec * 1000 > ?`,
-    [verb, at, peerId, q, at],
-  );
-  return (res.rowsAffected ?? 0) > 0;
-}
-
-/**
- * Record a local lapse (a tap that found the deadline already passed).
- * Settled at the DEADLINE, not at `at` — the lapse happened when the timer
- * ran out, not when someone noticed.
- */
-export async function lapseApproval(
-  peerId: string,
-  q: string,
-): Promise<boolean> {
-  const res = await conn().execute(
-    `UPDATE approvals
-     SET state = 'lapsed', settledAt = arrivedAt + ttlSec * 1000
-     WHERE peerId = ? AND q = ? AND state = 'pending'`,
-    [peerId, q],
-  );
-  return (res.rowsAffected ?? 0) > 0;
-}
-
-// --- saved AI requests ---
-
-export interface AiTaskTemplateRow {
+export interface SavedPromptRow {
   id: number;
   peerId: string;
   name: string;
   prompt: string;
-  createdAt: number;
   updatedAt: number;
+  displayName: string | null;
+  localName: string | null;
 }
 
-function aiTaskTemplateTime(value: number): boolean {
-  return Number.isSafeInteger(value) && value >= 0;
-}
-
-/** Create one local shortcut only while its peer is a live, unblocked chat.
- * The count and insert share one immediate transaction, so concurrent taps
- * cannot cross the per-agent limit. */
-export async function createAiTaskTemplate(
-  peerId: string,
-  name: string,
-  prompt: string,
-  at: number,
-): Promise<AiTaskTemplateRow | null> {
-  const input = normalizeAiTaskTemplate(name, prompt);
-  if (!input || !aiTaskTemplateTime(at)) return null;
-  const d = conn();
-  return runExclusive(async () => {
-    await d.execute('BEGIN IMMEDIATE');
-    try {
-      const inserted = await d.execute(
-        `INSERT INTO ai_task_templates
-           (peerId, name, prompt, createdAt, updatedAt)
-         SELECT ?, ?, ?, ?, ?
-         WHERE EXISTS (
-           SELECT 1 FROM chats c
-           WHERE c.peerId = ? AND c.identityChangedAt IS NULL
-         )
-           AND NOT EXISTS (
-             SELECT 1 FROM blocked_peers b WHERE b.peerId = ?
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM revoked_machine_peers r WHERE r.peerId = ?
-           )
-           AND (SELECT COUNT(*) FROM ai_task_templates WHERE peerId = ?)
-             < ${AI_SAVED_TASK_MAX}`,
-        [
-          peerId,
-          input.name,
-          input.prompt,
-          at,
-          at,
-          peerId,
-          peerId,
-          peerId,
-          peerId,
-        ],
-      );
-      if ((inserted.rowsAffected ?? 0) !== 1) {
-        await d.execute('COMMIT');
-        return null;
-      }
-      const id = inserted.insertId;
-      if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) {
-        throw new Error('saved request id unavailable');
-      }
-      await d.execute('COMMIT');
-      return {
-        id,
-        peerId,
-        name: input.name,
-        prompt: input.prompt,
-        createdAt: at,
-        updatedAt: at,
-      };
-    } catch (err) {
-      await d.execute('ROLLBACK');
-      throw err;
-    }
-  });
-}
-
-/** Newest edited shortcuts first. Lifecycle joins make an old screen refresh
- * empty as soon as the peer is deleted, blocked or revoked. */
-export async function listAiTaskTemplates(
-  peerId: string,
-): Promise<AiTaskTemplateRow[]> {
+/** Every saved prompt, newest edit first, whatever became of its contact. */
+export async function listSavedPrompts(): Promise<SavedPromptRow[]> {
   const res = await conn().execute(
-    `SELECT t.id, t.peerId, t.name, t.prompt, t.createdAt, t.updatedAt
+    `SELECT t.id, t.peerId, t.name, t.prompt, t.updatedAt, c.displayName, c.localName
      FROM ai_task_templates t
-     INNER JOIN chats c ON c.peerId = t.peerId
-     WHERE t.peerId = ? AND c.identityChangedAt IS NULL
-       AND NOT EXISTS (
-         SELECT 1 FROM blocked_peers b WHERE b.peerId = t.peerId
-       )
-       AND NOT EXISTS (
-         SELECT 1 FROM revoked_machine_peers r WHERE r.peerId = t.peerId
-       )
+     LEFT JOIN chats c ON c.peerId = t.peerId
      ORDER BY t.updatedAt DESC, t.id DESC`,
-    [peerId],
   );
-  return res.rows as unknown as AiTaskTemplateRow[];
+  return res.rows as unknown as SavedPromptRow[];
 }
 
-/** Edit only the selected peer's row, under the same lifecycle guards used at
- * creation. A stale screen can therefore fail, but cannot restore retired
- * text. */
-export async function updateAiTaskTemplate(
-  peerId: string,
-  id: number,
-  name: string,
-  prompt: string,
-  at: number,
-): Promise<boolean> {
-  const input = normalizeAiTaskTemplate(name, prompt);
-  if (!input || !Number.isSafeInteger(id) || id < 1 || !aiTaskTemplateTime(at)) {
-    return false;
-  }
-  const d = conn();
-  return runExclusive(async () => {
-    await d.execute('BEGIN IMMEDIATE');
-    try {
-      const updated = await d.execute(
-        `UPDATE ai_task_templates
-         SET name = ?, prompt = ?, updatedAt = ?
-         WHERE id = ? AND peerId = ?
-           AND EXISTS (
-             SELECT 1 FROM chats c
-             WHERE c.peerId = ai_task_templates.peerId
-               AND c.identityChangedAt IS NULL
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM blocked_peers b
-             WHERE b.peerId = ai_task_templates.peerId
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM revoked_machine_peers r
-             WHERE r.peerId = ai_task_templates.peerId
-           )`,
-        [input.name, input.prompt, at, id, peerId],
-      );
-      await d.execute('COMMIT');
-      return (updated.rowsAffected ?? 0) === 1;
-    } catch (err) {
-      await d.execute('ROLLBACK');
-      throw err;
-    }
-  });
-}
-
-/** Delete by both local id and peer so a stale row from another profile can
- * never be removed through an id collision. */
-export async function deleteAiTaskTemplate(
-  peerId: string,
-  id: number,
-): Promise<boolean> {
+/** Delete one saved prompt by its local id. True when exactly that row went. */
+export async function deleteSavedPrompt(id: number): Promise<boolean> {
   if (!Number.isSafeInteger(id) || id < 1) return false;
   const result = await conn().execute(
-    `DELETE FROM ai_task_templates WHERE peerId = ? AND id = ?`,
-    [peerId, id],
+    `DELETE FROM ai_task_templates WHERE id = ?`,
+    [id],
   );
   return (result.rowsAffected ?? 0) === 1;
-}
-
-// --- structured AI work facts (AI workflows A3) ---
-
-/** Structured activity is a short local digest, not a second transcript. */
-export const AI_WORK_EVENT_RETAIN_MS = 7 * 24 * 60 * 60 * 1000;
-/** Repository, branch, result summary and project labels are short-lived
- * context, even when their carrier is a profile snapshot. */
-export const AI_WORK_CONTEXT_RETAIN_MS = 24 * 60 * 60 * 1000;
-/** Old usage remains useful when labelled stale, but is not kept forever. */
-export const AI_WORK_USAGE_RETAIN_MS = 30 * 24 * 60 * 60 * 1000;
-export const AI_WORK_EVENT_LIST_LIMIT = 250;
-export type AiWorkOriginKind = 'message' | 'approval' | 'profile';
-
-export interface AiWorkEventRow {
-  peerId: string;
-  eventId: string;
-  wireMsgId: string;
-  provider: AiWorkMetadata['provider'];
-  event: NonNullable<AiWorkMetadata['event']>;
-  project: string | null;
-  projectReceivedAt: number | null;
-  requestId: string | null;
-  runTag: string | null;
-  originKind: AiWorkOriginKind;
-  sourceRef: string;
-  sourceAt: number;
-  displayAt: number;
-  timeTrusted: boolean;
-  receivedAt: number;
-  displayName: string | null;
-  localName: string | null;
-  context: AiWorkContext | null;
-}
-
-export interface AiAgentStateRow {
-  peerId: string;
-  provider: AiWorkMetadata['provider'];
-  project: string | null;
-  projectReceivedAt: number | null;
-  capabilities: AiWorkCapabilities | null;
-  capabilitiesReceivedAt: number | null;
-  context: AiWorkContext | null;
-  contextReceivedAt: number | null;
-  usage: AiWorkUsage[] | null;
-  usageReceivedAt: number | null;
-  lastSourceAt: number;
-  lastDisplayAt: number;
-  lastTimeTrusted: boolean;
-  lastReceivedAt: number;
-  displayName: string | null;
-  localName: string | null;
-}
-
-interface StoredAiAgentState {
-  peerId: string;
-  provider: AiWorkMetadata['provider'];
-  project: string | null;
-  projectReceivedAt: number | null;
-  capabilitiesJson: string | null;
-  capabilitiesReceivedAt: number | null;
-  contextJson: string | null;
-  contextReceivedAt: number | null;
-  usageJson: string | null;
-  usageReceivedAt: number | null;
-  lastSourceAt: number;
-  lastDisplayAt: number;
-  lastTimeTrusted: number;
-  lastReceivedAt: number;
-  displayName: string | null;
-  localName: string | null;
-}
-
-function parseCapabilitiesJson(value: string | null): AiWorkCapabilities | null {
-  if (!value) return null;
-  try {
-    const parsed = AiWorkCapabilitiesSchema.safeParse(JSON.parse(value));
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
-  }
-}
-
-function parseContextJson(value: string | null): AiWorkContext | null {
-  if (!value) return null;
-  try {
-    const parsed = AiWorkContextSchema.safeParse(JSON.parse(value));
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
-  }
-}
-
-function parseUsageJson(value: string | null): AiWorkUsage[] | null {
-  if (!value) return null;
-  try {
-    const raw = JSON.parse(value) as unknown;
-    if (!Array.isArray(raw) || raw.length === 0 || raw.length > 8) return null;
-    const usage: AiWorkUsage[] = [];
-    for (const item of raw) {
-      const parsed = AiWorkUsageSchema.safeParse(item);
-      if (!parsed.success) return null;
-      usage.push(parsed.data);
-    }
-    return usage;
-  } catch {
-    return null;
-  }
-}
-
-function decodeAiAgentState(raw: StoredAiAgentState): AiAgentStateRow {
-  return {
-    peerId: raw.peerId,
-    provider: raw.provider,
-    project: raw.project,
-    projectReceivedAt: raw.projectReceivedAt,
-    capabilities: parseCapabilitiesJson(raw.capabilitiesJson),
-    capabilitiesReceivedAt: raw.capabilitiesReceivedAt,
-    context: parseContextJson(raw.contextJson),
-    contextReceivedAt: raw.contextReceivedAt,
-    usage: parseUsageJson(raw.usageJson),
-    usageReceivedAt: raw.usageReceivedAt,
-    lastSourceAt: raw.lastSourceAt,
-    lastDisplayAt: raw.lastDisplayAt,
-    lastTimeTrusted: raw.lastTimeTrusted === 1,
-    lastReceivedAt: raw.lastReceivedAt,
-    displayName: raw.displayName,
-    localName: raw.localName,
-  };
-}
-
-/**
- * Remove structured copies as soon as their source no longer exists. The
- * source predicates include logical expiry, so a disappearing message or
- * approval stops surfacing before a different screen happens to sweep it.
- */
-async function maintainAiWork(d: Handle, now: number): Promise<void> {
-  // The normalized columns are the event record. This legacy-required cell
-  // never keeps a second copy of result summaries, usage, or capabilities.
-  await d.execute(`UPDATE ai_work_events SET workJson = '{}' WHERE workJson != '{}'`);
-  await d.execute(
-    `DELETE FROM ai_work_events
-     WHERE ? - receivedAt >= ${AI_WORK_EVENT_RETAIN_MS}
-        OR (originKind = 'message' AND NOT EXISTS (
-          SELECT 1 FROM messages m
-          WHERE m.peerId = ai_work_events.peerId
-            AND m.msgId = COALESCE(ai_work_events.sourceRef, ai_work_events.wireMsgId)
-            AND m.direction = 'in'
-            AND m.body != ''
-            AND (m.expiresAt IS NULL OR m.expiresAt > ?)
-        ))
-        OR (originKind = 'approval' AND NOT EXISTS (
-          SELECT 1 FROM approvals a
-          WHERE a.peerId = ai_work_events.peerId
-            AND a.wireMsgId = COALESCE(ai_work_events.sourceRef, ai_work_events.wireMsgId)
-            AND a.state = 'pending'
-            AND a.arrivedAt + a.ttlSec * 1000 > ?
-            AND a.workJson IS NOT NULL
-        ))`,
-    [now, now, now],
-  );
-  await d.execute(
-    `UPDATE ai_work_events
-     SET project = NULL, projectReceivedAt = NULL,
-         contextJson = NULL, contextReceivedAt = NULL
-     WHERE (project IS NOT NULL OR contextJson IS NOT NULL)
-       AND (COALESCE(projectReceivedAt, contextReceivedAt) IS NULL
-         OR ? - COALESCE(projectReceivedAt, contextReceivedAt)
-              >= ${AI_WORK_CONTEXT_RETAIN_MS})`,
-    [now],
-  );
-
-  await d.execute(
-    `UPDATE ai_agent_state
-     SET project = NULL, projectReceivedAt = NULL,
-         projectWireMsgId = NULL, projectOriginKind = NULL
-     WHERE project IS NOT NULL AND (
-       projectReceivedAt IS NULL OR projectOriginKind IS NULL
-       OR ? - projectReceivedAt >= ${AI_WORK_CONTEXT_RETAIN_MS}
-       OR (projectOriginKind = 'message' AND NOT EXISTS (
-         SELECT 1 FROM messages m
-         WHERE m.peerId = ai_agent_state.peerId
-           AND m.msgId = ai_agent_state.projectWireMsgId
-           AND m.direction = 'in'
-           AND m.body != ''
-           AND (m.expiresAt IS NULL OR m.expiresAt > ?)
-       ))
-       OR (projectOriginKind = 'approval' AND NOT EXISTS (
-         SELECT 1 FROM approvals a
-         WHERE a.peerId = ai_agent_state.peerId
-           AND a.wireMsgId = ai_agent_state.projectWireMsgId
-           AND a.state = 'pending'
-           AND a.arrivedAt + a.ttlSec * 1000 > ?
-           AND a.workJson IS NOT NULL
-       ))
-     )`,
-    [now, now, now],
-  );
-
-  await d.execute(
-    `UPDATE ai_agent_state
-     SET contextJson = NULL, contextReceivedAt = NULL,
-         contextWireMsgId = NULL, contextOriginKind = NULL
-     WHERE contextJson IS NOT NULL AND (
-       contextReceivedAt IS NULL OR contextOriginKind IS NULL
-       OR ? - contextReceivedAt >= ${AI_WORK_CONTEXT_RETAIN_MS}
-       OR (contextOriginKind = 'message' AND NOT EXISTS (
-         SELECT 1 FROM messages m
-         WHERE m.peerId = ai_agent_state.peerId
-           AND m.msgId = ai_agent_state.contextWireMsgId
-           AND m.direction = 'in'
-           AND m.body != ''
-           AND (m.expiresAt IS NULL OR m.expiresAt > ?)
-       ))
-       OR (contextOriginKind = 'approval' AND NOT EXISTS (
-         SELECT 1 FROM approvals a
-         WHERE a.peerId = ai_agent_state.peerId
-           AND a.wireMsgId = ai_agent_state.contextWireMsgId
-           AND a.state = 'pending'
-           AND a.arrivedAt + a.ttlSec * 1000 > ?
-           AND a.workJson IS NOT NULL
-       ))
-     )`,
-    [now, now, now],
-  );
-
-  await d.execute(
-    `UPDATE ai_agent_state
-     SET usageJson = NULL, usageReceivedAt = NULL
-     WHERE usageJson IS NOT NULL
-       AND ? - usageReceivedAt >= ${AI_WORK_USAGE_RETAIN_MS}`,
-    [now],
-  );
-}
-
-/**
- * Persist authenticated sender facts. Local receipt order is authoritative;
- * sender time is retained only as a labelled display hint. Event identity is
- * exactly (peerId,eventId), while runTag remains a collision-prone label.
- *
- * A successful block/revoke/delete and this write share runExclusive, and the
- * INSERT guards lifecycle state inside the transaction. Replayed late facts
- * therefore cannot recreate a retired integration after its chat is rebuilt.
- */
-export async function recordAiWork(
-  peerId: string,
-  wireMsgId: string,
-  receivedAt: number,
-  work: AiWorkMetadata,
-  originKind: AiWorkOriginKind = 'profile',
-  sourceRef: string = wireMsgId,
-): Promise<void> {
-  const parsed = AiWorkMetadataSchema.safeParse(work);
-  if (!parsed.success) return;
-  const value = parsed.data;
-  const display = displayAiWorkTimestamp(value.updatedAt, receivedAt);
-  const d = conn();
-
-  await runExclusive(async () => {
-    await d.execute('BEGIN IMMEDIATE');
-    try {
-      await maintainAiWork(d, receivedAt);
-
-      let acceptsFacts = true;
-      if (value.event !== undefined && value.eventId !== undefined) {
-        const eventInsert = await d.execute(
-          `INSERT INTO ai_work_events
-             (peerId, eventId, wireMsgId, provider, event,
-              project, projectReceivedAt, requestId, runTag, originKind,
-              sourceRef, workJson, contextJson, contextReceivedAt,
-              sourceAt, displayAt, timeTrusted, receivedAt)
-           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-           WHERE EXISTS (
-             SELECT 1 FROM chats c
-             WHERE c.peerId = ? AND c.identityChangedAt IS NULL
-           )
-             AND NOT EXISTS (
-               SELECT 1 FROM blocked_peers b WHERE b.peerId = ?
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM revoked_machine_peers r WHERE r.peerId = ?
-             )
-           ON CONFLICT(peerId, eventId) DO NOTHING`,
-          [
-            peerId,
-            value.eventId,
-            wireMsgId,
-            value.provider,
-            value.event,
-            value.project ?? null,
-            value.project === undefined ? null : receivedAt,
-            value.requestId ?? null,
-            value.runTag ?? null,
-            originKind,
-            sourceRef,
-            '{}',
-            value.context === undefined ? null : JSON.stringify(value.context),
-            value.context === undefined ? null : receivedAt,
-            value.updatedAt,
-            display.at,
-            display.trusted ? 1 : 0,
-            receivedAt,
-            peerId,
-            peerId,
-            peerId,
-          ],
-        );
-        // A duplicate canonical event is the same fact, not a fresh snapshot.
-        // It cannot refresh age or roll capability/usage/context backwards.
-        acceptsFacts = (eventInsert.rowsAffected ?? 0) > 0;
-      }
-
-      if (acceptsFacts) await d.execute(
-        `INSERT INTO ai_agent_state
-           (peerId, provider, project, projectReceivedAt,
-            projectWireMsgId, projectOriginKind,
-            capabilitiesJson, capabilitiesReceivedAt,
-            contextJson, contextReceivedAt, contextWireMsgId, contextOriginKind,
-            usageJson, usageReceivedAt,
-            lastSourceAt, lastDisplayAt, lastTimeTrusted, lastReceivedAt)
-         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-         WHERE EXISTS (
-           SELECT 1 FROM chats c
-           WHERE c.peerId = ? AND c.identityChangedAt IS NULL
-         )
-           AND NOT EXISTS (
-             SELECT 1 FROM blocked_peers b WHERE b.peerId = ?
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM revoked_machine_peers r WHERE r.peerId = ?
-           )
-         ON CONFLICT(peerId) DO UPDATE SET
-           provider = excluded.provider,
-           project = CASE
-             WHEN excluded.provider != ai_agent_state.provider
-               THEN excluded.project
-             ELSE COALESCE(excluded.project, ai_agent_state.project)
-           END,
-           projectReceivedAt = CASE
-             WHEN excluded.provider != ai_agent_state.provider
-               THEN excluded.projectReceivedAt
-             ELSE COALESCE(excluded.projectReceivedAt, ai_agent_state.projectReceivedAt)
-           END,
-           projectWireMsgId = CASE
-             WHEN excluded.provider != ai_agent_state.provider
-               THEN excluded.projectWireMsgId
-             ELSE COALESCE(excluded.projectWireMsgId, ai_agent_state.projectWireMsgId)
-           END,
-           projectOriginKind = CASE
-             WHEN excluded.provider != ai_agent_state.provider
-               THEN excluded.projectOriginKind
-             ELSE COALESCE(excluded.projectOriginKind, ai_agent_state.projectOriginKind)
-           END,
-           capabilitiesJson = CASE
-             WHEN excluded.provider != ai_agent_state.provider
-               THEN excluded.capabilitiesJson
-             ELSE COALESCE(excluded.capabilitiesJson, ai_agent_state.capabilitiesJson)
-           END,
-           capabilitiesReceivedAt = CASE
-             WHEN excluded.provider != ai_agent_state.provider
-               THEN excluded.capabilitiesReceivedAt
-             ELSE COALESCE(
-               excluded.capabilitiesReceivedAt,
-               ai_agent_state.capabilitiesReceivedAt
-             )
-           END,
-           contextJson = CASE
-             WHEN excluded.provider != ai_agent_state.provider
-               THEN excluded.contextJson
-             ELSE COALESCE(excluded.contextJson, ai_agent_state.contextJson)
-           END,
-           contextReceivedAt = CASE
-             WHEN excluded.provider != ai_agent_state.provider
-               THEN excluded.contextReceivedAt
-             ELSE COALESCE(excluded.contextReceivedAt, ai_agent_state.contextReceivedAt)
-           END,
-           contextWireMsgId = CASE
-             WHEN excluded.provider != ai_agent_state.provider
-               THEN excluded.contextWireMsgId
-             ELSE COALESCE(excluded.contextWireMsgId, ai_agent_state.contextWireMsgId)
-           END,
-           contextOriginKind = CASE
-             WHEN excluded.provider != ai_agent_state.provider
-               THEN excluded.contextOriginKind
-             ELSE COALESCE(excluded.contextOriginKind, ai_agent_state.contextOriginKind)
-           END,
-           usageJson = CASE
-             WHEN excluded.provider != ai_agent_state.provider
-               THEN excluded.usageJson
-             ELSE COALESCE(excluded.usageJson, ai_agent_state.usageJson)
-           END,
-           usageReceivedAt = CASE
-             WHEN excluded.provider != ai_agent_state.provider
-               THEN excluded.usageReceivedAt
-             ELSE COALESCE(excluded.usageReceivedAt, ai_agent_state.usageReceivedAt)
-           END,
-           lastSourceAt = excluded.lastSourceAt,
-           lastDisplayAt = excluded.lastDisplayAt,
-           lastTimeTrusted = excluded.lastTimeTrusted,
-           lastReceivedAt = excluded.lastReceivedAt
-         WHERE excluded.lastReceivedAt >= ai_agent_state.lastReceivedAt`,
-        [
-          peerId,
-          value.provider,
-          value.project ?? null,
-          value.project === undefined ? null : receivedAt,
-          value.project === undefined ? null : sourceRef,
-          value.project === undefined ? null : originKind,
-          value.capabilities === undefined
-            ? null
-            : JSON.stringify(value.capabilities),
-          value.capabilities === undefined ? null : receivedAt,
-          value.context === undefined ? null : JSON.stringify(value.context),
-          value.context === undefined ? null : receivedAt,
-          value.context === undefined ? null : sourceRef,
-          value.context === undefined ? null : originKind,
-          value.usage === undefined ? null : JSON.stringify(value.usage),
-          value.usage === undefined ? null : receivedAt,
-          value.updatedAt,
-          display.at,
-          display.trusted ? 1 : 0,
-          receivedAt,
-          peerId,
-          peerId,
-          peerId,
-        ],
-      );
-
-      if (
-        acceptsFacts &&
-        value.approvalObservation !== undefined &&
-        value.requestId !== undefined
-      ) {
-        await d.execute(
-          `UPDATE approvals
-           SET hostObservation = ?, hostObservationProvider = ?,
-               hostObservationSourceAt = ?, hostObservationReceivedAt = ?
-           WHERE peerId = ? AND q = ?
-             AND (
-               hostObservation IS NULL
-               OR CASE ?
-                    WHEN 'answer-received' THEN 1
-                    WHEN 'decision-returned' THEN 2
-                    WHEN 'provider-received' THEN 3
-                    WHEN 'expired' THEN 4
-                    ELSE 0
-                  END
-                  > CASE hostObservation
-                    WHEN 'answer-received' THEN 1
-                    WHEN 'decision-returned' THEN 2
-                    WHEN 'provider-received' THEN 3
-                    WHEN 'expired' THEN 4
-                    ELSE 0
-                  END
-             )
-             AND EXISTS (
-               SELECT 1 FROM chats c
-               WHERE c.peerId = approvals.peerId
-                 AND c.identityChangedAt IS NULL
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM blocked_peers b WHERE b.peerId = approvals.peerId
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM revoked_machine_peers r
-               WHERE r.peerId = approvals.peerId
-             )`,
-          [
-            value.approvalObservation,
-            value.provider,
-            value.updatedAt,
-            receivedAt,
-            peerId,
-            value.requestId,
-            value.approvalObservation,
-          ],
-        );
-      }
-
-      await d.execute('COMMIT');
-    } catch (err) {
-      await d.execute('ROLLBACK');
-      throw err;
-    }
-  });
-}
-
-/** Recent structured events, in this phone's receive order. */
-export async function listRecentAiWorkEvents(now: number): Promise<AiWorkEventRow[]> {
-  const d = conn();
-  await maintainApprovals(d, now);
-  await maintainAiWork(d, now);
-  const res = await d.execute(
-    `SELECT e.peerId, e.eventId, e.wireMsgId, e.provider, e.event,
-            e.project, e.projectReceivedAt, e.requestId, e.runTag, e.originKind,
-            COALESCE(e.sourceRef, e.wireMsgId) AS sourceRef,
-            e.contextJson, e.contextReceivedAt, e.sourceAt,
-            e.displayAt, e.timeTrusted, e.receivedAt,
-            c.displayName, c.localName
-     FROM ai_work_events e
-     INNER JOIN chats c ON c.peerId = e.peerId
-     WHERE c.identityChangedAt IS NULL
-       AND NOT EXISTS (
-         SELECT 1 FROM blocked_peers b WHERE b.peerId = e.peerId
-       )
-       AND NOT EXISTS (
-         SELECT 1 FROM revoked_machine_peers r WHERE r.peerId = e.peerId
-       )
-     ORDER BY e.receivedAt DESC, e.peerId ASC, e.eventId ASC
-     LIMIT ${AI_WORK_EVENT_LIST_LIMIT}`,
-  );
-  const rows: AiWorkEventRow[] = [];
-  for (const raw of res.rows as unknown as Array<{
-    peerId: string;
-    eventId: string;
-    wireMsgId: string;
-    provider: AiWorkMetadata['provider'];
-    event: NonNullable<AiWorkMetadata['event']>;
-    project: string | null;
-    projectReceivedAt: number | null;
-    requestId: string | null;
-    runTag: string | null;
-    originKind: AiWorkOriginKind;
-    sourceRef: string;
-    contextJson: string | null;
-    contextReceivedAt: number | null;
-    sourceAt: number;
-    displayAt: number;
-    timeTrusted: number;
-    receivedAt: number;
-    displayName: string | null;
-    localName: string | null;
-  }>) {
-    const context = parseContextJson(raw.contextJson);
-    const candidate = AiWorkMetadataSchema.safeParse({
-      provider: raw.provider,
-      updatedAt: raw.sourceAt,
-      event: raw.event,
-      eventId: raw.eventId,
-      ...(raw.project === null ? {} : { project: raw.project }),
-      ...(raw.requestId === null ? {} : { requestId: raw.requestId }),
-      ...(raw.runTag === null ? {} : { runTag: raw.runTag }),
-      ...(context === null ? {} : { context }),
-    });
-    if (!candidate.success) continue;
-    const { contextJson, timeTrusted, ...stored } = raw;
-    void contextJson;
-    rows.push({ ...stored, timeTrusted: timeTrusted === 1, context });
-  }
-  return rows;
-}
-
-/** Latest independently merged facts for one integration. */
-export async function getAiAgentState(peerId: string): Promise<AiAgentStateRow | null> {
-  const d = conn();
-  await maintainAiWork(d, Date.now());
-  const res = await d.execute(
-    `SELECT s.peerId, s.provider, s.project,
-            s.projectReceivedAt,
-            s.capabilitiesJson, s.capabilitiesReceivedAt,
-            s.contextJson, s.contextReceivedAt,
-            s.usageJson, s.usageReceivedAt,
-            s.lastSourceAt, s.lastDisplayAt, s.lastTimeTrusted,
-            s.lastReceivedAt, c.displayName, c.localName
-     FROM ai_agent_state s
-     INNER JOIN chats c ON c.peerId = s.peerId
-     WHERE s.peerId = ? AND c.identityChangedAt IS NULL
-       AND NOT EXISTS (
-         SELECT 1 FROM blocked_peers b WHERE b.peerId = s.peerId
-       )
-       AND NOT EXISTS (
-         SELECT 1 FROM revoked_machine_peers r WHERE r.peerId = s.peerId
-       )`,
-    [peerId],
-  );
-  const raw = res.rows[0] as unknown as StoredAiAgentState | undefined;
-  if (!raw) return null;
-  return decodeAiAgentState(raw);
-}
-
-/** Every non-retired integration with source-backed state, newest receipt first. */
-export async function listAiAgentStates(now: number): Promise<AiAgentStateRow[]> {
-  const d = conn();
-  await maintainAiWork(d, now);
-  const res = await d.execute(
-    `SELECT s.peerId, s.provider, s.project, s.projectReceivedAt,
-            s.capabilitiesJson, s.capabilitiesReceivedAt,
-            s.contextJson, s.contextReceivedAt,
-            s.usageJson, s.usageReceivedAt,
-            s.lastSourceAt, s.lastDisplayAt, s.lastTimeTrusted,
-            s.lastReceivedAt, c.displayName, c.localName
-     FROM ai_agent_state s
-     INNER JOIN chats c ON c.peerId = s.peerId
-     WHERE c.identityChangedAt IS NULL
-       AND NOT EXISTS (
-         SELECT 1 FROM blocked_peers b WHERE b.peerId = s.peerId
-       )
-       AND NOT EXISTS (
-         SELECT 1 FROM revoked_machine_peers r WHERE r.peerId = s.peerId
-       )
-     ORDER BY s.lastReceivedAt DESC, s.peerId ASC`,
-  );
-  return (res.rows as unknown as StoredAiAgentState[]).map(decodeAiAgentState);
-}
-
-export type AiRoutineNotificationMode = 'all' | 'quiet';
-
-export interface AiNotifyPreferenceRow {
-  peerId: string;
-  effectiveRoutine: AiRoutineNotificationMode;
-  pendingQ: string | null;
-  requestedRoutine: AiRoutineNotificationMode | null;
-  requestedAt: number | null;
-  acknowledgedAt: number | null;
-}
-
-const defaultAiNotifyPreference = (peerId: string): AiNotifyPreferenceRow => ({
-  peerId,
-  effectiveRoutine: 'all',
-  pendingQ: null,
-  requestedRoutine: null,
-  requestedAt: null,
-  acknowledgedAt: null,
-});
-
-/** Current effective mode plus any owner request awaiting an exact host ack. */
-export async function getAiNotifyPreference(
-  peerId: string,
-): Promise<AiNotifyPreferenceRow> {
-  const res = await conn().execute(
-    `SELECT peerId, effectiveRoutine, pendingQ, requestedRoutine,
-            requestedAt, acknowledgedAt
-     FROM ai_notify_preferences WHERE peerId = ?`,
-    [peerId],
-  );
-  const raw = res.rows[0] as unknown as AiNotifyPreferenceRow | undefined;
-  if (
-    !raw ||
-    (raw.effectiveRoutine !== 'all' && raw.effectiveRoutine !== 'quiet') ||
-    (raw.requestedRoutine !== null &&
-      raw.requestedRoutine !== 'all' &&
-      raw.requestedRoutine !== 'quiet')
-  ) {
-    return defaultAiNotifyPreference(peerId);
-  }
-  return raw;
-}
-
-/**
- * Persist the request before its carrier can flush. Last choice wins: an ack
- * for an older q is ignored once the owner has requested a newer value.
- */
-export async function beginAiNotifyPreference(
-  peerId: string,
-  q: string,
-  routine: AiRoutineNotificationMode,
-  requestedAt: number,
-): Promise<boolean> {
-  const res = await conn().execute(
-    `INSERT INTO ai_notify_preferences
-       (peerId, effectiveRoutine, pendingQ, requestedRoutine, requestedAt,
-        acknowledgedAt)
-     SELECT ?, 'all', ?, ?, ?, NULL
-     WHERE EXISTS (
-       SELECT 1 FROM chats c
-       WHERE c.peerId = ? AND c.identityChangedAt IS NULL
-     )
-       AND NOT EXISTS (
-         SELECT 1 FROM blocked_peers b WHERE b.peerId = ?
-       )
-       AND NOT EXISTS (
-         SELECT 1 FROM revoked_machine_peers r WHERE r.peerId = ?
-       )
-     ON CONFLICT(peerId) DO UPDATE SET
-       pendingQ = excluded.pendingQ,
-       requestedRoutine = excluded.requestedRoutine,
-       requestedAt = excluded.requestedAt
-     WHERE NOT EXISTS (
-       SELECT 1 FROM blocked_peers b WHERE b.peerId = excluded.peerId
-     )
-       AND NOT EXISTS (
-         SELECT 1 FROM revoked_machine_peers r WHERE r.peerId = excluded.peerId
-       )`,
-    [peerId, q, routine, requestedAt, peerId, peerId, peerId],
-  );
-  return (res.rowsAffected ?? 0) > 0;
-}
-
-/** Apply only the authenticated peer's exact q+value echo. */
-export async function applyAiNotifyPreferenceAck(
-  peerId: string,
-  q: string,
-  routine: AiRoutineNotificationMode,
-  acknowledgedAt: number,
-): Promise<boolean> {
-  const res = await conn().execute(
-    `UPDATE ai_notify_preferences
-     SET effectiveRoutine = requestedRoutine,
-         pendingQ = NULL, requestedRoutine = NULL, requestedAt = NULL,
-         acknowledgedAt = ?
-     WHERE peerId = ? AND pendingQ = ? AND requestedRoutine = ?
-       AND NOT EXISTS (
-         SELECT 1 FROM blocked_peers b WHERE b.peerId = ai_notify_preferences.peerId
-       )
-       AND NOT EXISTS (
-         SELECT 1 FROM revoked_machine_peers r
-         WHERE r.peerId = ai_notify_preferences.peerId
-       )`,
-    [acknowledgedAt, peerId, q, routine],
-  );
-  return (res.rowsAffected ?? 0) > 0;
-}
-
-/** Undo only the request whose carrier failed before becoming durable. */
-export async function clearAiNotifyPreferenceRequest(
-  peerId: string,
-  q: string,
-): Promise<void> {
-  await conn().execute(
-    `UPDATE ai_notify_preferences
-     SET pendingQ = NULL, requestedRoutine = NULL, requestedAt = NULL
-     WHERE peerId = ? AND pendingQ = ?`,
-    [peerId, q],
-  );
 }
 
 // --- the machine record ---
 
 /**
- * Remember a server-confirmed machine. Called from the peer profile's adopt
- * and revoke success paths ONLY — the two owner-called routes whose 204 is
- * the server saying "this is a machine you paired" — and nowhere a peer's
- * content can reach (see the table comment in initDb and the rule in
- * machine.ts). DO NOTHING under the key: the first learn wins, and there is
- * no delete — a class is birth-permanent, so a revoked machine's history
- * keeps its marker.
- */
-export async function recordMachinePeer(
-  peerId: string,
-  learnedAt: number,
-): Promise<void> {
-  await conn().execute(
-    `INSERT INTO machine_peers (peerId, learnedAt)
-     VALUES (?, ?)
-     ON CONFLICT(peerId) DO NOTHING`,
-    [peerId, learnedAt],
-  );
-}
-
-/**
- * Persist the owner route's successful revoke and burn every approval from
- * that retired key atomically. A failed server call never reaches this
- * function. The lifecycle row survives deleteChat, and insertApproval checks
- * it in its INSERT statement so a late/replayed frame cannot revive work.
+ * Persist the owner route's successful revoke and, in the same transaction,
+ * delete what that retired key left in the four tables kept for AI agents.
+ * Saved prompts stay: the person deletes those themselves. A failed server
+ * call never reaches this function. The lifecycle row survives deleteChat.
+ * `stillCurrent` is asked inside the transaction, before anything is
+ * written: when it answers false (the session that asked has closed)
+ * nothing is written. True when the record was written.
  */
 export async function recordMachineRevoked(
   peerId: string,
   revokedAt: number,
-): Promise<void> {
+  stillCurrent: () => boolean = () => true,
+): Promise<boolean> {
   const d = conn();
-  await runExclusive(async () => {
+  return runExclusive(async () => {
     await d.execute('BEGIN IMMEDIATE');
     try {
+      if (!stillCurrent()) {
+        await d.execute('ROLLBACK');
+        return false;
+      }
       await d.execute(
         `INSERT INTO machine_peers (peerId, learnedAt)
          VALUES (?, ?) ON CONFLICT(peerId) DO NOTHING`,
@@ -8308,10 +7687,10 @@ export async function recordMachineRevoked(
       await d.execute(`DELETE FROM ai_work_events WHERE peerId = ?`, [peerId]);
       await d.execute(`DELETE FROM ai_agent_state WHERE peerId = ?`, [peerId]);
       await d.execute(`DELETE FROM ai_notify_preferences WHERE peerId = ?`, [peerId]);
-      await d.execute(`DELETE FROM ai_task_templates WHERE peerId = ?`, [peerId]);
       await d.execute('COMMIT');
+      return true;
     } catch (err) {
-      await d.execute('ROLLBACK');
+      await d.execute('ROLLBACK').catch(() => undefined);
       throw err;
     }
   });
@@ -8327,21 +7706,65 @@ export async function listMachinePeers(): Promise<string[]> {
   return (res.rows as { peerId: string }[]).map(r => r.peerId);
 }
 
-// --- agent consent (the DARK record) ---
-
-/** The three answers. 'undecided' is the absence of a row — the
- * state every agent starts in, and the state a wipe returns them to. */
-export type AgentConsentState = 'consented' | 'refused' | 'undecided';
+/** Where this app's record that a peer is an AI agent comes from. */
+export type RecognisedAgentSource = 'machine' | 'sibling' | 'grant';
 
 /**
- * Record THIS USER's decision about ONE agent account. Local only for now:
- * writes no server edge, sends no envelope, announces nothing — a later phase turns
- * 'consented' into the server-stored pairwise edge and 'refused' into the
- * refusal the send/inbox arms enforce; until then this row is a decision
- * waiting for its delivery semantics, deliberately invisible everywhere.
- * An upsert, because a decision is the user's own and revisable — refusing
- * after consenting must land, and the newest decision is the whole truth
- * (`decidedAt` is display/history, never an arbiter).
+ * Every account one of this user's own devices holds a record of as an AI
+ * agent, with the record it comes from:
+ *  - 'machine': a machine this device recorded after the server confirmed it
+ *    (`machine_peers`, revoked ones included — they are still machines);
+ *  - 'sibling': a machine recorded by one of this account's linked devices,
+ *    as its last machine-list sync stated (`sibling_machine_peers`);
+ *  - 'grant': an agent the user allowed to receive their messages and has
+ *    not withdrawn that from this device (`agent_consent` in 'consented').
+ * An id found by several sources keeps the first in that order. A message
+ * tag, a roster class or a guess never puts anyone here.
+ */
+export async function listRecognisedAgents(): Promise<
+  { peerId: string; source: RecognisedAgentSource }[]
+> {
+  const d = conn();
+  const found = new Map<string, RecognisedAgentSource>();
+  const add = (rows: unknown[], key: string, source: RecognisedAgentSource): void => {
+    for (const row of rows as Record<string, string>[]) {
+      const id = row[key];
+      if (id && !found.has(id)) found.set(id, source);
+    }
+  };
+  add(
+    (await d.execute(`SELECT peerId FROM machine_peers ORDER BY peerId`)).rows,
+    'peerId',
+    'machine',
+  );
+  add(
+    (await d.execute(`SELECT DISTINCT agentId FROM sibling_machine_peers ORDER BY agentId`)).rows,
+    'agentId',
+    'sibling',
+  );
+  add(
+    (
+      await d.execute(
+        `SELECT peerId FROM agent_consent WHERE state = 'consented' ORDER BY peerId`,
+      )
+    ).rows,
+    'peerId',
+    'grant',
+  );
+  return [...found].map(([peerId, source]) => ({ peerId, source }));
+}
+
+// --- agent consent (the DARK record) ---
+
+/**
+ * Record THIS USER's sharing decision about ONE agent account, on this
+ * device only: it writes no server edge and sends nothing. Builds up to 34
+ * wrote 'consented' when the person shared with an agent; this build writes
+ * only 'refused', after the server took a Stop sharing. No row means the
+ * person never decided here. An upsert, because a decision is the user's
+ * own and revisable — refusing after consenting must land, and the newest
+ * decision is the whole truth (`decidedAt` is display/history, never an
+ * arbiter).
  */
 export async function setAgentConsent(
   peerId: string,
@@ -8358,33 +7781,170 @@ export async function setAgentConsent(
   );
 }
 
-/** What this user decided about one agent — 'undecided' when they never
- * have. The one reader the consent surfaces build on. */
-export async function getAgentConsent(peerId: string): Promise<AgentConsentState> {
+// --- what earlier builds left behind (the disconnect surface) ---
+
+/**
+ * Every machine this device recorded, with whether its key was retired from
+ * here. The machines a person can still disconnect are the ones not yet
+ * revoked.
+ */
+export async function listMachineRecords(): Promise<
+  { peerId: string; revoked: boolean }[]
+> {
   const res = await conn().execute(
-    `SELECT state FROM agent_consent WHERE peerId = ?`,
-    [peerId],
+    `SELECT m.peerId AS peerId, r.peerId IS NOT NULL AS revoked
+     FROM machine_peers m
+     LEFT JOIN revoked_machine_peers r ON r.peerId = m.peerId
+     ORDER BY m.peerId`,
   );
-  const state = (res.rows[0] as { state?: string } | undefined)?.state;
-  return state === 'consented' || state === 'refused' ? state : 'undecided';
+  return (res.rows as { peerId: string; revoked: number | boolean }[]).map(
+    row => ({ peerId: row.peerId, revoked: Boolean(row.revoked) }),
+  );
+}
+
+/** The agents this user allows to receive their messages, as recorded on
+ * this device. */
+export async function listConsentedAgents(): Promise<string[]> {
+  const res = await conn().execute(
+    `SELECT peerId FROM agent_consent WHERE state = 'consented' ORDER BY peerId`,
+  );
+  return (res.rows as { peerId: string }[]).map(row => row.peerId);
+}
+
+/** The profile key holding, as a sorted JSON array, the contacts a
+ * Disconnect attempt showed are not machines this account paired. */
+export const LEGACY_NOT_MACHINES_KEY = 'legacy.notMachines';
+
+/** The profile key holding when the one-time notice about these leftovers
+ * was dismissed, in epoch ms. */
+export const LEGACY_NOTICE_DISMISSED_KEY = 'legacy.aiNoticeDismissedAt';
+
+/** Where the evidence that a contact may be a machine comes from, strongest
+ * first. */
+export type PossibleMachineSource = 'records' | 'prompts' | 'messages';
+
+/**
+ * Contacts that MAY be machines this account paired, though no record says
+ * so: the contacts noted when the retired agent tables were cleared
+ * (`records`), the contacts a saved prompt was written for (`prompts`), and
+ * one-to-one contacts that sent AI-marked messages (`messages`). Every
+ * recognised agent is left out (a record already decides those), as are
+ * machines retired from here and contacts a Disconnect attempt showed are
+ * not machines. A contact found several ways keeps its strongest source.
+ * This is a guess, so it only ever offers a Disconnect: it never removes a
+ * composer or narrows what is sent.
+ */
+export async function listPossibleMachines(): Promise<
+  { peerId: string; source: PossibleMachineSource }[]
+> {
+  const d = conn();
+  const found = new Map<string, PossibleMachineSource>();
+  const add = (ids: Iterable<string>, source: PossibleMachineSource): void => {
+    for (const id of ids) if (id && !found.has(id)) found.set(id, source);
+  };
+  const profileValue = async (key: string): Promise<unknown> =>
+    (
+      (await d.execute(`SELECT value FROM profile WHERE key = ?`, [key]))
+        .rows[0] as { value?: unknown } | undefined
+    )?.value;
+  add(
+    parseLegacyAgentPeerIds(await profileValue(LEGACY_AGENT_PEER_IDS_KEY)),
+    'records',
+  );
+  add(
+    (
+      (await d.execute(`SELECT DISTINCT peerId FROM ai_task_templates ORDER BY peerId`))
+        .rows as { peerId: string }[]
+    ).map(row => row.peerId),
+    'prompts',
+  );
+  add(
+    (
+      (
+        await d.execute(
+          `SELECT DISTINCT peerId FROM messages
+           WHERE direction = 'in' AND ai = 1
+             AND peerId NOT IN (SELECT groupId FROM groups)
+           ORDER BY peerId`,
+        )
+      ).rows as { peerId: string }[]
+    ).map(row => row.peerId),
+    'messages',
+  );
+  const exclude = new Set<string>([
+    ...(await listRecognisedAgents()).map(a => a.peerId),
+    ...(
+      (await d.execute(`SELECT peerId FROM revoked_machine_peers`)).rows as {
+        peerId: string;
+      }[]
+    ).map(row => row.peerId),
+    ...parseLegacyAgentPeerIds(await profileValue(LEGACY_NOT_MACHINES_KEY)),
+  ]);
+  return [...found]
+    .filter(([peerId]) => !exclude.has(peerId))
+    .map(([peerId, source]) => ({ peerId, source }))
+    .sort((a, b) => (a.peerId < b.peerId ? -1 : a.peerId > b.peerId ? 1 : 0));
 }
 
 /**
- * How many agents THIS CLIENT has locally recorded as 'consented'.
- * The cap-aware surface reads THIS and nothing else: the server's
- * `POST /v1/consent` answers a uniform 204 whether the edge stored or was
- * silently dropped over the CONSENT_MAX_EDGES cap, so the only place
- * the app can honestly say "you may have reached your sharing limit" is its
- * own count of what it has consented to. This is a LOWER BOUND on the
- * server's edge count (edges written from another client are not here), which
- * is exactly why the surface is hedged and advisory — it never probes the
- * route to learn the true number, because there is no route to ask.
+ * Note that a contact is not a machine this account paired (a Disconnect
+ * attempt was refused for it), so it is no longer offered as a possible
+ * one. Kept as a sorted JSON array; a damaged stored value counts as empty
+ * and is overwritten.
+ *
+ * Read and written in one serialized transaction, so two refusals that
+ * arrive together both land rather than one overwriting the other.
+ * `stillCurrent` is asked after the read, immediately before the write: when
+ * it answers false (the session that asked has closed) nothing is written.
+ * True when the note was written.
  */
-export async function countConsentedAgents(): Promise<number> {
-  const res = await conn().execute(
-    `SELECT COUNT(*) AS total FROM agent_consent WHERE state = 'consented'`,
-  );
-  return Number((res.rows[0] as { total?: number } | undefined)?.total ?? 0);
+export async function addNotMachine(
+  peerId: string,
+  stillCurrent: () => boolean = () => true,
+): Promise<boolean> {
+  const d = conn();
+  return runExclusive(async () => {
+    await d.execute('BEGIN IMMEDIATE');
+    try {
+      const stored = (
+        (await d.execute(`SELECT value FROM profile WHERE key = ?`, [
+          LEGACY_NOT_MACHINES_KEY,
+        ])).rows[0] as { value?: unknown } | undefined
+      )?.value;
+      if (!stillCurrent()) {
+        await d.execute('ROLLBACK');
+        return false;
+      }
+      const ids = new Set(parseLegacyAgentPeerIds(stored));
+      ids.add(peerId);
+      await d.execute(`INSERT OR REPLACE INTO profile (key, value) VALUES (?, ?)`, [
+        LEGACY_NOT_MACHINES_KEY,
+        JSON.stringify([...ids].sort()),
+      ]);
+      await d.execute('COMMIT');
+      return true;
+    } catch (err) {
+      await d.execute('ROLLBACK').catch(() => undefined);
+      throw err;
+    }
+  });
+}
+
+/** When the one-time notice was dismissed, or null if it never was. */
+export async function loadLegacyNoticeDismissed(): Promise<number | null> {
+  const res = await conn().execute(`SELECT value FROM profile WHERE key = ?`, [
+    LEGACY_NOTICE_DISMISSED_KEY,
+  ]);
+  const value = Number((res.rows[0] as { value?: unknown } | undefined)?.value);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/** Remember that the one-time notice was dismissed. */
+export async function saveLegacyNoticeDismissed(at: number): Promise<void> {
+  await conn().execute(`INSERT OR REPLACE INTO profile (key, value) VALUES (?, ?)`, [
+    LEGACY_NOTICE_DISMISSED_KEY,
+    String(at),
+  ]);
 }
 
 /**
@@ -8395,12 +7955,12 @@ export async function countConsentedAgents(): Promise<number> {
  * member is an agent once it has spoken. Derived only from `messages.ai`, the
  * claim recorded AT ARRIVAL from the sealed marker — never from a live probe,
  * never from a body re-parse, and never from anything the server enumerates. An agent that has not yet spoken is invisible here, which is the
- * honest floor: the app never GUESSES a member's class (machine.ts's rule).
+ * honest floor: the app never GUESSES a member's class.
  *
  * FIRST-HAND ROWS ONLY (`sharedBy IS NULL`): a grp.hist relay stores
  * `authorId` as the RELAYER'S claim about a third party, and this set feeds
- * delivery (roomContentAudience), the grp.consent subject gate and the consent
- * choice-set — surfaces where a fabricated history entry must not let the
+ * the room's agent set (who new composition skips, and the roster's AI
+ * agent tag) — surfaces where a fabricated history entry must not let the
  * relayer mark a HUMAN as an agent. The relayed row keeps its `ai` flag for
  * the bubble badge (detection-for-rendering on a row already marked
  * second-hand); it simply never feeds this set.
@@ -8490,25 +8050,27 @@ export async function markReadSent(msgIds: string[]): Promise<void> {
 
 export async function markSeen(msgId: string, ts: number): Promise<void> {
   const d = conn();
-  await d.execute(`INSERT OR IGNORE INTO seen (msgId, ts) VALUES (?, ?)`, [
-    msgId,
-    ts,
-  ]);
-  // Bounded: the server queue TTL is 30 days; keep the 5000 most RECENTLY
-  // SEEN ids — by `ts`, which every caller stamps with this device's clock
-  // at processing time, and NEVER by msgId order. Room legs, device fan-out
-  // extras and every `x.acct.*` carrier ride pure-CSPRNG wire ids
-  // (`randomMsgId`: first char '0'–'7', the rest uniform Crockford), ~99 %
-  // of which sort above any time-ordered ULID; an id-ordered prune therefore
-  // evicted every 1:1 row — including the one this very call had just
-  // inserted — once 5000 random ids existed, which switched 1:1 redelivery
-  // dedup off and re-imported the NSE spool on every launch. Ordered by
-  // insertion time the row just written is always the newest, whatever its
-  // id looks like. msgId is the tiebreak only.
-  await d.execute(
-    `DELETE FROM seen WHERE msgId NOT IN
-       (SELECT msgId FROM seen ORDER BY ts DESC, msgId DESC LIMIT 5000)`,
-  );
+  await runExclusive(async () => {
+    await d.execute(`INSERT OR IGNORE INTO seen (msgId, ts) VALUES (?, ?)`, [
+      msgId,
+      ts,
+    ]);
+    // Bounded: the server queue TTL is 30 days; keep the 5000 most RECENTLY
+    // SEEN ids — by `ts`, which every caller stamps with this device's clock
+    // at processing time, and NEVER by msgId order. Room legs, device fan-out
+    // extras and every `x.acct.*` carrier ride pure-CSPRNG wire ids
+    // (`randomMsgId`: first char '0'–'7', the rest uniform Crockford), ~99 %
+    // of which sort above any time-ordered ULID; an id-ordered prune therefore
+    // evicted every 1:1 row — including the one this very call had just
+    // inserted — once 5000 random ids existed, which switched 1:1 redelivery
+    // dedup off and re-imported the NSE spool on every launch. Ordered by
+    // insertion time the row just written is always the newest, whatever its
+    // id looks like. msgId is the tiebreak only.
+    await d.execute(
+      `DELETE FROM seen WHERE msgId NOT IN
+         (SELECT msgId FROM seen ORDER BY ts DESC, msgId DESC LIMIT 5000)`,
+    );
+  });
 }
 
 // --- linked devices ---
@@ -8803,23 +8365,80 @@ export async function deletePendingLinkMutation(offerNonce: string): Promise<voi
 
 // --- sibling machine-peers ---
 
-/** Record which agents a SIBLING device owns, replacing that device's list
- * wholesale — the sync envelope carries the sender's whole current roster,
- * so the replace is the idempotent apply. */
+/**
+ * Apply one linked device's machine list (sibling sync 'machines'), whose
+ * own time is `syncTs`, in ONE transaction:
+ *
+ *  - newer than the newest list already accepted from that device (or the
+ *    first): it replaces that device's rows, and its time is kept — for an
+ *    empty list too, so a later, older list cannot bring machines back;
+ *  - the same time as the accepted one: its machines are added to the ones
+ *    already there and none are taken away — two lists that claim one
+ *    moment cannot be told apart, so neither erases the other;
+ *  - older: ignored.
+ *
+ * A device with rows but no kept time is read as having sent its list at
+ * the newest `updatedAt` of those rows, the list time stored with each row.
+ * A crash mid-way leaves the earlier list whole.
+ * `stillCurrent` is asked inside the transaction before anything is
+ * written; when it answers false (the session that received the list has
+ * closed) nothing is written and the answer is 'stale'.
+ */
 export async function replaceSiblingMachinePeers(
   deviceUserId: string,
   agentIds: readonly string[],
-  updatedAt: number,
-): Promise<void> {
+  syncTs: number,
+  stillCurrent: () => boolean = () => true,
+): Promise<'applied' | 'ignored' | 'stale'> {
   const d = conn();
-  await d.execute(`DELETE FROM sibling_machine_peers WHERE deviceUserId = ?`, [deviceUserId]);
-  for (const agentId of agentIds) {
-    await d.execute(
-      `INSERT OR REPLACE INTO sibling_machine_peers (agentId, deviceUserId, updatedAt)
-       VALUES (?, ?, ?)`,
-      [agentId, deviceUserId, updatedAt],
-    );
-  }
+  return runExclusive(async () => {
+    await d.execute('BEGIN IMMEDIATE');
+    try {
+      const kept = (
+        (await d.execute(
+          `SELECT syncTs FROM sibling_machine_syncs WHERE deviceUserId = ?`,
+          [deviceUserId],
+        )).rows[0] as { syncTs?: number } | undefined
+      )?.syncTs;
+      const rowsTs = (
+        (await d.execute(
+          `SELECT MAX(updatedAt) AS ts FROM sibling_machine_peers WHERE deviceUserId = ?`,
+          [deviceUserId],
+        )).rows[0] as { ts?: number | null } | undefined
+      )?.ts;
+      const newest = typeof kept === 'number' ? kept : typeof rowsTs === 'number' ? rowsTs : null;
+      if (!stillCurrent()) {
+        await d.execute('ROLLBACK');
+        return 'stale';
+      }
+      if (newest !== null && syncTs < newest) {
+        await d.execute('ROLLBACK');
+        return 'ignored';
+      }
+      if (newest === null || syncTs > newest) {
+        await d.execute(`DELETE FROM sibling_machine_peers WHERE deviceUserId = ?`, [
+          deviceUserId,
+        ]);
+      }
+      for (const agentId of new Set(agentIds)) {
+        await d.execute(
+          `INSERT OR REPLACE INTO sibling_machine_peers (agentId, deviceUserId, updatedAt)
+           VALUES (?, ?, ?)`,
+          [agentId, deviceUserId, syncTs],
+        );
+      }
+      await d.execute(
+        `INSERT INTO sibling_machine_syncs (deviceUserId, syncTs) VALUES (?, ?)
+         ON CONFLICT(deviceUserId) DO UPDATE SET syncTs = excluded.syncTs`,
+        [deviceUserId, syncTs],
+      );
+      await d.execute('COMMIT');
+      return 'applied';
+    } catch (err) {
+      await d.execute('ROLLBACK').catch(() => undefined);
+      throw err;
+    }
+  });
 }
 
 /** The agents a sibling device owns, as sibling sync reported them — what a
@@ -8837,7 +8456,7 @@ export async function listSiblingAgents(deviceUserId: string): Promise<string[]>
 
 /** The identifier classes the per-class rows may hold. This module is the ONE place the
  * phone and username kinds are spelled — everything else imports the
- * constants (android.copy.divergences.test.ts and the username plumbing
+ * constants (a repo-wide scan of user-visible copy and the username plumbing
  * suite hold that: the kind value is data taxonomy, not copy, and only
  * db.ts may carry it). */
 export type IdentifierKind = 'email' | 'phone' | 'username';

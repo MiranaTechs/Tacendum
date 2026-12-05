@@ -29,15 +29,16 @@ import {
   isPackagingRun,
   resolveOutDir,
 } from '../build-guards.mjs';
+import { OWNERSHIP_LINE } from '../src/teardown-hosts.js';
 import { LICENSE } from '../src/version.js';
 
 /**
- * The publishable-package contract: the gap between "these commands
- * exist" and "this is a product".
+ * The package contract: the gap between "these commands exist" and "this is
+ * something a reader can build and run".
  *
- * These assertions pin the manifest facts a stranger's `npm i -g` depends on,
- * and run the build script against a scratch directory to prove the artifact
- * it produces is the one `bin` points at: executable, shebanged, and carrying
+ * These assertions pin the manifest facts a source build depends on, and run
+ * the build script against a scratch directory to prove the artifact it
+ * produces is the one `bin` points at: executable, shebanged, and carrying
  * the licence text. Scratch rather than the real dist/ because parallel test
  * workers may be reading dist/ while this file runs.
  */
@@ -62,7 +63,10 @@ describe('package manifest', () => {
   it('carries a real release version, not the 0.0.0 placeholder', () => {
     expect(pkg.version).toMatch(/^\d+\.\d+\.\d+$/);
     expect(pkg.version).not.toBe('0.0.0');
-    expect(pkg.private).toBeUndefined();
+  });
+
+  it('is private, so npm refuses to publish it', () => {
+    expect(pkg.private).toBe(true);
   });
 
   it('wires both bin names to the built artifact inside the shipped files', () => {
@@ -89,32 +93,32 @@ describe('package manifest', () => {
 });
 
 describe('README', () => {
-  // npm ships a package-root README automatically; absent, the npm page is
-  // blank and the tarball explains nothing.
+  // The README is the page a reader of the source repository opens for this
+  // package, and `npm pack` ships it in the tarball; absent, the tarball
+  // explains nothing.
   const readmePath = join(pkgRoot, 'README.md');
 
-  it('exists and tells a stranger how to install — a route that WORKS today', () => {
+  it('exists and tells a reader how to build it from source — the route that works', () => {
     expect(existsSync(readmePath)).toBe(true);
     const readme = readFileSync(readmePath, 'utf8');
-    // The registry install is the intended one and is NOT available: `npm view
-    // @tacendum/cli version` answers 404 (checked 2026-09-03). This assertion
-    // used to pin the bare `npm install -g @tacendum/cli` line, which made the
-    // suite the guardian of the one flatly false claim on the product's front
-    // door — the reader who follows it gets an error, not a CLI. So the line
-    // may still appear, but only carrying its disclaimer, and a route that
-    // works must appear beside it.
-    expect(readme).toContain('not yet published to npm');
-    expect(readme).toContain('npm pack');
-    expect(readme).toContain('npm install -g ./tacendum-cli-<version>.tgz');
-    // Publication day is meant to be a one-line edit, so the disclaimer and
-    // the registry line stay adjacent: whoever deletes one must see the other.
-    const disclaimer = readme.indexOf('not yet published to npm');
-    const registryLine = readme.indexOf('npm install -g @tacendum/cli');
-    expect(registryLine).toBeGreaterThan(-1);
-    expect(Math.abs(registryLine - disclaimer)).toBeLessThan(200);
+    const prose = readme.replace(/\s+/g, ' ');
+    // The package is private and is installed from nowhere: not from a
+    // registry, and not globally from a packed tarball either. The route the
+    // README offers is a source build of a release tag, run as the built file.
+    expect(readme).toContain('is private and is not published to a registry');
+    expect(readme).not.toContain('npm install -g');
+    expect(readme).not.toContain('npm pack');
+    expect(readme).toContain('git clone --branch v1.2-b36');
+    expect(readme).toContain('pnpm --filter @tacendum/cli build');
+    expect(readme).toContain('node packages/cli/dist/main.js');
+    // The workspace install and the built file's runtime are stated apart,
+    // with the pair this release was checked with.
+    expect(prose).toContain('whose app declares Node.js 22.11 or newer');
+    expect(prose).toContain('built and checked with Node.js 22.21.1 and pnpm 11.10.0');
+    expect(prose).toContain('The built file itself runs on Node.js **20.12 or newer**');
   });
 
-  it('tells the reader how to check what they installed (M2 is why --version says more than a number)', () => {
+  it('tells the reader how to check what they built (--version says more than a number)', () => {
     const readme = readFileSync(readmePath, 'utf8');
     // version.ts: `--version` prints version, commit and SOURCE_URL, and a
     // build.mjs stamp may carry `-dirty`. An install path that does not say
@@ -127,87 +131,51 @@ describe('README', () => {
   it('states the licence and the exit-2 guarantee', () => {
     const readme = readFileSync(readmePath, 'utf8');
     expect(readme).toContain('AGPL-3.0-only');
-    // The one behaviour every agent host depends on; the README is where a
-    // hook author reads it.
+    // exit.ts: 2 is never used. A hook an earlier install wired may still call
+    // this CLI, and agent hosts read a hook's exit 2 as "block the action".
     expect(readme).toContain('**2 is deliberately never used.**');
   });
 
-  // The claims below were each FALSE and each gate-reproduced against the
-  // running code (external review). A README is the most-read
-  // false-comment surface there is, and this one becomes the npm page, so
-  // the corrected wording is pinned: these assertions fail if any claim
-  // drifts back toward the flattering lie.
-  it('states the TRUE send boundary: owner or crew, not "exactly one person"', () => {
-    const readme = readFileSync(readmePath, 'utf8');
-    // ws.ts's send predicate: owner, or a fellow INTEGRATION in the crew the
-    // owner assembled (sameCrew). Two crewed integrations CAN message each
-    // other — reproduced through the real handler — so "one recipient per
-    // integration" must not be claimed.
-    expect(readme).toContain('crew');
-    expect(readme).not.toContain('exactly one person');
-    expect(readme).not.toContain('One recipient per integration');
-    expect(readme).toContain('never to strangers');
-  });
-
-  it('does not call the MCP tools read-only: acknowledge persists read state', () => {
-    const readme = readFileSync(readmePath, 'utf8');
-    // mcp.ts's own security property is narrower and true: there is no send
-    // tool. tacendum_acknowledge_messages writes the read mark and starts
-    // the retention clock that purges bodies — not read-only.
-    expect(readme).toContain('no send tool');
-    expect(readme.toLowerCase()).not.toContain('read-only tools');
-  });
-
-  it('qualifies "no send tool" with the two opt-in flags that add one (mcp.ts:23-39)', () => {
-    const readme = readFileSync(readmePath, 'utf8');
-    // "no send tool" unqualified was true only of the DEFAULT launch:
-    // mcp-notify.ts:345 registers tacendum_notify_owner under --notify-owner
-    // and mcp-ask.ts:408 registers tacendum_ask_owner under --ask-owner.
-    // A reader who configures either and still believes the README is a
-    // reader whose agent can send.
-    expect(readme).toContain('--notify-owner');
-    expect(readme).toContain('tacendum_notify_owner');
-    expect(readme).toContain('--ask-owner');
-    expect(readme).toContain('tacendum_ask_owner');
-    // The flag decides what a host sees; the server decides what may be sent.
-    expect(readme).toContain('the flag is not the enforcement');
-    // mcp.ts:233-239 (ShapedMessage): provenance first, sender-controlled
-    // `body` LAST and alone. The injection defence is that structure, not a
-    // wrapper string — §2 records why a wrapper does not hold.
-    expect(readme).toContain('structured records');
-    expect(readme).toContain('`body` last and alone');
-  });
-
-  it('states §2 honestly: omitting a tool is not access control', () => {
-    const readme = readFileSync(readmePath, 'utf8');
-    // mcp.ts:16-18 records the review verdict verbatim in substance: a
-    // client-side allowlist is theatre because the hosts that matter have a
-    // shell, so `tacendum send` is one command away. The README is where a
-    // reader decides how much the MCP surface protects them.
-    expect(readme).toContain('not access control');
-    expect(readme).toContain('`tacendum send`');
-    // ws.ts:1574-1577 — write-once bind, read-time resolution to the owner's
-    // whole device group. Both halves are what "bound to you" actually means.
-    expect(readme).toContain('written once at pairing and never');
-    expect(readme).toContain('device group');
-    // No claim the code does not enforce. The client sandboxes nothing.
-    expect(readme).not.toContain('sandbox');
-    expect(readme).not.toContain('cannot exfiltrate');
-  });
-
-  it('surfaces the report-to-you loop, not just the notify half', () => {
-    const readme = readFileSync(readmePath, 'utf8');
-    // main.ts:1677/1687/1716 — sync, inbox and doctor are the durable half of
-    // the product ("a machine that reports to you"), and were one-liners in a
-    // trailing list while setup/notify/run/credential each had a worked
-    // example. A command a reader never sees is a command a reader never runs.
-    for (const heading of [
-      '### `tacendum sync`',
-      '### `tacendum inbox`',
-      '### `tacendum doctor`',
-    ]) {
-      expect(readme).toContain(heading);
+  it('documents teardown: no account name, the plan first, and what it deletes', () => {
+    // Read as prose: a re-wrapped paragraph must not turn a true claim red.
+    const readme = readFileSync(readmePath, 'utf8').replace(/\s+/g, ' ');
+    expect(readme).toContain('## Retiring an agent install');
+    expect(readme).toContain('tacendum teardown');
+    for (const flag of ['--dry-run', '--yes', '--purge-local']) {
+      expect(readme).toContain(flag);
     }
+    // teardown.ts ARGUMENT_REFUSAL: a bare word is refused, never read as an
+    // account to retire.
+    expect(readme).toContain('It takes no account name.');
+    // The irreversible part, stated as the help text states it.
+    expect(readme).toContain("A deleted account's key can never sign in again.");
+    expect(readme).toContain('Ordinary accounts are never deleted.');
+    // Every other command refuses an integration account.
+    expect(readme).toContain(
+      'Integration accounts are no longer supported by any other command of this CLI.',
+    );
+  });
+
+  it('documents no command this CLI does not have', () => {
+    // The one exception is quoted, not documented: the ownership line an
+    // earlier install wrote into its skill file names the command that wrote
+    // it, and the README quotes it whole so a reader can recognise the file.
+    // It must be the very line teardown checks for.
+    const raw = readFileSync(readmePath, 'utf8');
+    expect(raw).toContain(`\`${OWNERSHIP_LINE}\``);
+    const readme = raw.split(OWNERSHIP_LINE).join('');
+    for (const removed of ['mcp', 'crew', 'attend', 'setup', 'notify', 'run', 'pair', 'service']) {
+      expect(readme, `the README documents \`tacendum ${removed}\``).not.toMatch(
+        new RegExp(`tacendum ${removed}\\b`),
+      );
+    }
+    expect(readme).not.toContain('consent grant');
+    expect(readme).toContain('tacendum consent revoke');
+    expect(readme).toContain('tacendum consent list');
+  });
+
+  it('keeps the inbox retention rule and the doctor rule visible', () => {
+    const readme = readFileSync(readmePath, 'utf8');
     // msglog.ts's retention policy is a data-loss-shaped surprise if unsaid:
     // reading marks read, and marking read schedules the body's purge.
     expect(readme).toContain('**Reading marks read, and marking read is');
@@ -217,24 +185,188 @@ describe('README', () => {
     expect(readme).toContain('observes and never repairs');
   });
 
-  it("run's drop-in claim carries its one exception: child exit 2 becomes 1", () => {
-    const readme = readFileSync(readmePath, 'utf8');
-    // wrapperExitCode (run.ts): a child exit of 2 is deliberately remapped to
-    // 1, so "returns the child's exit code" unqualified is false.
-    expect(readme).toContain('a child exit of **2 is reported as 1**');
-  });
-
-  it('the exit table matches the code: 3 can mean restore-from-backup, 7 covers the QR wait, 8 covers ws frames', () => {
+  it('the exit table matches the code: 3 can mean restore-from-backup, 8 covers ws frames', () => {
     const readme = readFileSync(readmePath, 'utf8');
     // keychain.ts: a lost/foreign credential says "restore identity.json from
-    // backup" — re-pair is the wrong remedy there, the key IS the account.
+    // backup" — the key IS the account and cannot be re-minted.
     expect(readme).toContain('restore `identity.json` from backup');
-    // setup.ts throws EXIT.TIMEOUT when the QR wait ends before ANY frame was
-    // accepted — not only after a server accepted a frame.
-    expect(readme).toContain("`setup`'s QR wait");
     // wsclient.ts maps the server's `rate_limited` error frame to exit 8 —
     // not only an HTTP 429.
     expect(readme).toContain('`rate_limited` WebSocket error frame');
+  });
+});
+
+describe('README: what the client does, stated as the code does it', () => {
+  // Read as prose, so re-wrapping a paragraph cannot turn a true claim red.
+  const prose = readFileSync(join(pkgRoot, 'README.md'), 'utf8').replace(/\s+/g, ' ');
+
+  it('calls are a signalling test with fixture media descriptions (call.ts `fixtureSdp`)', () => {
+    expect(prose).toContain(
+      'Its calls are a signalling test: they carry fixture media descriptions (SDP), and no ' +
+        'microphone, camera or media playback is involved.',
+    );
+    // `cmdListenCalls` takes `--seconds` (default 30, 0 = until stopped);
+    // plain `listen` never reads it.
+    expect(prose).toContain(
+      '`listen --calls` stops after `--seconds N` (default 30; `0` waits until it is stopped); ' +
+        'plain `listen` has no time limit.',
+    );
+  });
+
+  it('a new room message goes to each eligible member, and to no agent or consent grantee this machine’s or the room’s records name', () => {
+    expect(prose).toContain('A new message goes as one pairwise-encrypted copy to each eligible member');
+    expect(prose).toContain(
+      "an AI agent that this machine's records or the room's own records name gets none, and " +
+        'neither does an account this account granted AI-agent consent to.',
+    );
+    expect(prose).not.toContain('a set of pairwise-encrypted messages, one to each member');
+  });
+
+  it('--save-dir saves the files of one-to-one messages; the file line is output and never logged', () => {
+    // inbound.ts saves only a top-level `file` body; render.ts `maySpool`
+    // keeps no `file` row (attachment-output.test.ts pins both).
+    expect(prose).toContain('the files people send you in one-to-one messages');
+    expect(prose).toContain('shows only as a line of output (`[file <name> (<size> bytes)]`)');
+    expect(prose).toContain('the message log keeps no line, id or key for it');
+    expect(prose).toContain('A file sent in a room is not saved either way.');
+    expect(prose).not.toContain('an attachment shows as a line in the log');
+  });
+
+  it('a file is encrypted with AES-GCM, its key inside the Signal-encrypted message', () => {
+    expect(prose).toContain(
+      "A file's bytes are encrypted with AES-GCM, under a key that travels only inside the " +
+        'Signal-encrypted message.',
+    );
+  });
+
+  it('plaintext is where the reader asked for it: the log, inbox and the --json records', () => {
+    expect(prose).toContain('as decrypted text');
+    expect(prose).toContain('`inbox --json` prints them too, on purpose');
+    expect(prose).toContain('their `--json` records carry message bodies and peer ids on purpose');
+    expect(prose).not.toContain('kept out of log lines, error messages, `--json` records');
+    // A body on the command line can be read back; stdin is the private way.
+    expect(prose).toContain('give anything private on stdin instead');
+  });
+
+  it('retention acts on a pass, and a log nobody opens keeps its bodies', () => {
+    expect(prose).toContain(
+      'Retention acts only during a pass, and a pass happens when `listen`, `sync`, `inbox` or a ' +
+        'call opens the log: there is no daemon.',
+    );
+    expect(prose).toContain(
+      'A log that no command opens keeps everything in it, bodies included, until the next pass.',
+    );
+    expect(prose).not.toContain('Nothing outlives 30 days');
+  });
+
+  it('commands move the credential into a keychain on their own; the file stays', () => {
+    expect(prose).toContain('the credential is moved into it automatically');
+    expect(prose).toContain('Set `TACENDUM_CREDENTIAL_STORE=file` to keep the credential in the file.');
+  });
+
+  it('a revoke ends only what the consent allowed, and queued messages can still arrive', () => {
+    expect(prose).toContain('new messages between you and that agent that only the consent allowed');
+    expect(prose).toContain('messages between you still go through');
+    expect(prose).toContain("until the queue's 30-day expiry setting lets them go");
+    // The grant restriction (retired-agents.ts): what this machine records
+    // as granted, this CLI does not send to until the revoke.
+    expect(prose).toContain(
+      'this CLI does not send that agent messages, call it, answer its calls or add it to rooms ' +
+        'from that account, until `consent revoke` removes the record; what the agent sends you ' +
+        'still arrives.',
+    );
+    expect(prose).toContain('With no such record, it sends, and the server decides.');
+  });
+
+  it('gives the safety-number steps in the order that works: trust, then compare the new number', () => {
+    const trust = prose.indexOf('Run `tacendum trust <name> <peer>`');
+    const compare = prose.indexOf('Compare the new safety number');
+    expect(trust).toBeGreaterThan(-1);
+    expect(compare).toBeGreaterThan(trust);
+    expect(prose).toContain(
+      'Someone who reinstalls the app without keeping its old identity key gets a new account ' +
+        'with a new user id.',
+    );
+  });
+
+  it('says where requests go and that a redirect is never followed (api.ts `NO_REDIRECTS`)', () => {
+    expect(prose).toContain('A redirect is refused, never followed.');
+  });
+
+  it('warns about a pending deletion of the person’s own account before the retirement commands', () => {
+    const warning =
+      '**If you previously asked Tacendum to delete your own account, retiring your last machine ' +
+      'can let that deletion finish the next time you unlock the app. Your account and its local ' +
+      'data can be deleted without another question.**';
+    expect(prose).toContain(warning);
+    expect(prose.indexOf(warning)).toBeLessThan(prose.indexOf('teardown --dry-run'));
+  });
+
+  it('the retirement recipe names the release, the expected server line and each home', () => {
+    expect(prose).toContain('`tacendum: api api.tacendum.com (aws)`');
+    expect(prose).toContain('Run it once for each `TACENDUM_HOME` the old installs used');
+    expect(prose).toContain('do not use `sudo`');
+    expect(prose).toContain('keep them closed until teardown has finished');
+    expect(prose).not.toContain('phone no longer lists');
+  });
+
+  it('--purge-local acts only on this machine’s record of a deletion it set out to send to the same server and on that server’s answer, and says what it did', () => {
+    // teardown.ts: a deleted receipt for exactly this server, account and key.
+    expect(prose).toContain(
+      "removes a machine account's local files and keychain item only when this machine holds a " +
+        'record that it set out to delete exactly that account on that server — the same server ' +
+        'address and path, the same account id and the same key — and that the server has since ' +
+        'answered in one of two ways: the deletion request succeeded, or a later sign-in with that ' +
+        'key was refused because the server no longer accepts that key for that account. Without ' +
+        "that record, teardown removes none of the account's local files and not its keychain " +
+        'item; removing the hook and MCP entries and the login services (step 3) does not depend ' +
+        'on it.',
+    );
+    expect(prose).not.toContain('confirmed deleting');
+    expect(prose).toContain('"This server could not confirm retirement"');
+    expect(prose).toContain(
+      '"Retirement could not be confirmed. Local account files were kept. Retry on the same server."',
+    );
+    // keychain.ts and teardown.ts: the item's fate is reported, and a
+    // keychain that cannot be cleaned stops the removal before anything in
+    // the account's folder; the account's state directory is removed before
+    // the keychain item, and a removal that resumes does not find what an
+    // earlier run already removed.
+    expect(prose).toContain('left for you to inspect');
+    expect(prose).toContain(
+      "teardown stops removing that account there, before it removes anything from the account's " +
+        "folder, so a later run can finish; the account's local message state may already be " +
+        'removed. A run that finishes a removal an earlier run began may find some of the ' +
+        "account's files already gone.",
+    );
+  });
+
+  it('says which accounts teardown leaves alone, and what its JSON result carries', () => {
+    // teardown.ts: the linked, reserved and changed statuses; config.ts
+    // reserves the two shared folder names for new accounts.
+    expect(prose).toContain(
+      'An account folder that is a symbolic link is not acted on: teardown looks through the link ' +
+        'only to see whether a profile is there, and does not sign in as that account, delete it ' +
+        'or remove its local files, though the hook and MCP entries and login services that name ' +
+        'it are removed like any other',
+    );
+    expect(prose).toContain('An account named `state` or `locks`');
+    expect(prose).toContain('The names `state` and `locks`, in any mix of capitals, are reserved');
+    expect(prose).toContain('Started as root, it refuses and changes nothing.');
+    expect(prose).toContain(
+      'gives each account a `status` — among them `not-confirmed`, `unconfirmed`, `changed`, ' +
+        '`linked` and `reserved`.',
+    );
+  });
+
+  it('manual removal goes by what an entry runs, and names the pasted comment lines', () => {
+    expect(prose).toContain('by what it runs rather than by its name');
+    expect(prose).toContain('An entry named `tacendum` that runs any other program is not Tacendum');
+    expect(prose).toContain('then the folder only if nothing else is left in it');
+    expect(prose).toContain('`notify = ["/usr/bin/env", "<NAME>=<value>", …, <argv>]`');
+    expect(prose).toContain(
+      'they begin `# merge into:` or `# As configured here the tacendum MCP server`',
+    );
   });
 });
 

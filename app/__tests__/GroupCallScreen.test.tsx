@@ -301,16 +301,21 @@ describe('tile status lines', () => {
   });
 
   it('turns "Calling…" into "May be offline" as the clock passes, in a live tree', () => {
-    let clock = T;
+    jest.setSystemTime(T);
     const { tree } = render({
       view: view({ legs: [leg(ANA, 'inviting')], connectedAt: null }),
-      now: () => clock,
+      now: Date.now,
     });
-    expect(renderedText(tree)).toContain('Calling…');
+    expect(labels(tree)).toContain('Ana, calling');
     ReactTestRenderer.act(() => {
-      clock = T + MAY_BE_OFFLINE_MS;
-      jest.advanceTimersByTime(1000);
+      jest.advanceTimersByTime(MAY_BE_OFFLINE_MS - 1);
     });
+    expect(labels(tree)).toContain('Ana, calling');
+    expect(renderedText(tree)).not.toContain(MAY_BE_OFFLINE);
+    ReactTestRenderer.act(() => {
+      jest.advanceTimersByTime(1);
+    });
+    expect(labels(tree)).toContain('Ana, may be offline');
     expect(renderedText(tree)).toContain(MAY_BE_OFFLINE);
   });
 
@@ -1276,8 +1281,7 @@ describe('the loudspeaker', () => {
   });
 
   it('is absent while the session is still ringing here', () => {
-    // Rule 25, the same reason mute is absent: nothing is open yet, so there
-    // is no route to choose and no call to route.
+    // Audio is not open while the call is ringing, so there is no route to choose.
     const { tree } = render({
       view: view({ phase: 'ringing', starterId: ANA, connectedAt: null }),
       onAnswer: jest.fn(),
@@ -1407,8 +1411,7 @@ describe('layout and copy', () => {
     });
     expect(byLabel('Answer')).toBeTruthy();
     expect(byLabel('Decline')).toBeTruthy();
-    // No mute button before the call is answered: there is nothing to mute,
-    // and rule 25 keeps media closed until a human says yes.
+    // Media stays closed until the call is answered, so there is nothing to mute.
     expect(tree.root.findAll(n => n.props.testID === 'group-call-mute')).toHaveLength(0);
   });
 
@@ -1443,11 +1446,8 @@ describe('layout and copy', () => {
   });
 
   it('an audio call is an app screen — the app’s own ground, no new colour', () => {
-    // RE-CUT (the white palette, 2026-10-04). Every v1 group call is audio,
-    // and only a surface that carries or awaits video stays media black, so
-    // this screen sits on the app's ground — white in light — like a 1:1
-    // audio call and the incoming-call screen. FALSIFYING CASE: the old
-    // ground, `mediaBlack`, fails the first assertion.
+    // Audio calls use the app's ground. Surfaces carrying or awaiting video
+    // use the media background.
     const { tree } = render();
     const root = tree.root.findByProps({ accessibilityLabel: 'Group call' });
     const flat = StyleSheet.flatten(root.props.style) as { backgroundColor?: string };
@@ -1558,6 +1558,61 @@ describe('layout and copy', () => {
 
 function describeAppOwnedStateAcrossCoordinatorSessions() {
   describe('App-owned state across coordinator sessions', () => {
+    it('keeps the Room video cap without offering an unavailable local camera', async () => {
+      jest.useRealTimers();
+      const roster = [ME, ANA, BEN, CARA, DEE];
+      expect(roster).toHaveLength(SMALL_GROUP_CALL_MAX_VIDEO_PARTICIPANTS);
+      const hook = jest.spyOn(calling, 'useGroupCallState').mockReturnValue(
+        view({
+          roomId: ROOM,
+          video: true,
+          localVideoAvailable: false,
+          roster,
+          legs: roster.slice(1).map(id => leg(id, 'connected')),
+        }),
+      );
+      const room = jest.spyOn(db, 'getGroup').mockResolvedValue({
+        groupId: ROOM,
+        ownerId: ME,
+        name: 'Kitchen',
+      });
+      const slots = jest.spyOn(db, 'listGroupMemberSlots').mockResolvedValue(
+        [...roster, EVE].map(memberId => ({
+          memberId,
+          writerId: ME,
+          seq: 1,
+          state: 'in',
+        })),
+      );
+      let tree!: ReactTestRenderer.ReactTestRenderer;
+      try {
+        await ReactTestRenderer.act(async () => {
+          tree = ReactTestRenderer.create(<App />);
+        });
+        const screen = tree.root.findByType(GroupCallScreen);
+        const add = tree.root.findAll(
+          node => node.props.testID === 'group-call-add' && node.props.accessibilityState,
+        )[0];
+        expect({
+          video: screen.props.view.video,
+          cameraOn: screen.props.cameraOn,
+          cameraControls: tree.root.findAllByProps({ testID: 'group-call-camera' }).length,
+          addDisabled: add?.props.accessibilityState.disabled,
+        }).toEqual({
+          video: true,
+          cameraOn: false,
+          cameraControls: 0,
+          addDisabled: true,
+        });
+      } finally {
+        if (tree) await ReactTestRenderer.act(async () => tree.unmount());
+        slots.mockRestore();
+        room.mockRestore();
+        hook.mockRestore();
+        await db.close();
+      }
+    });
+
     it('never commits A camera or picker state in B\'s first frame', async () => {
       // These two booleans live in App, not GroupCallScreen, and App keeps the
       // overlay mounted for as long as any group session exists. Resetting

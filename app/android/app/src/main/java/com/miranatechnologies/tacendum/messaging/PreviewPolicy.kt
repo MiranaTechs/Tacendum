@@ -52,27 +52,62 @@ internal object PreviewPolicy {
   private const val PLAUSIBLE_MS = 8L * 24 * 60 * 60 * 1000
 
   /**
-   * The marker is a LEASE — `{"v":1,"deadline":<ms>}` — not a flag, and the
+   * The marker is a LEASE — `{"v":2,"deadline":<ms>}` — not a flag, and the
    * reason is written down in previews.ts: a flag can only be revoked by a
    * write, and the moment revocation matters most is the moment writes may be
    * impossible. Anything that does not parse as a LIVE lease — a truncated
    * write, the disarm fallback's '0', an expired or implausible deadline —
    * reads as disarmed.
    */
-  private fun leaseIsLive(text: String?): Boolean {
+  internal fun leaseIsLive(text: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
     if (text.isNullOrEmpty()) return false
     return try {
       val obj = JSONObject(text)
-      if (obj.optInt("v", 0) != 1) return false
-      if (!obj.has("deadline")) return false
-      val deadline = obj.optDouble("deadline", Double.NaN)
-      if (deadline.isNaN()) return false
-      val now = System.currentTimeMillis().toDouble()
-      now < deadline && deadline < now + PLAUSIBLE_MS
+      liveDeadline(obj.opt("v"), obj.opt("deadline"), nowMs)
     } catch (unparseable: Exception) {
       false
     }
   }
+
+  internal fun liveDeadline(version: Any?, rawDeadline: Any?, nowMs: Long): Boolean {
+    if ((version as? Number)?.toDouble() != 2.0) return false
+    val deadline = (rawDeadline as? Number)?.toDouble() ?: return false
+    val now = nowMs.toDouble()
+    return now < deadline && deadline < now + PLAUSIBLE_MS
+  }
+
+  @Volatile private var withdrawnLease: String? = null
+
+  /** Do not reuse a lease that survived a lock sweep. */
+  fun withdraw(context: Context) {
+    SharedState.read(context, ARMED_FILE)?.let { withdrawnLease = it }
+  }
+
+  data class Permission(val lease: String, val level: Level, val selfId: String)
+
+  /**
+   * The stored values that let a notice name someone: a live version-2 lease
+   * that a lock sweep has not withdrawn, the level `sender` or `full`, and a
+   * published self id. The same rule names a missed call and a ring.
+   */
+  internal fun grants(liveLease: Boolean, withdrawn: Boolean, level: Level, selfId: String?): Boolean =
+      liveLease && !withdrawn && level != Level.NONE && selfId != null
+
+  fun capture(context: Context): Permission? {
+    val lease = SharedState.read(context, ARMED_FILE) ?: return null
+    val level = level(context)
+    val selfId = selfUserId(context) ?: return null
+    if (!grants(leaseIsLive(lease), lease == withdrawnLease, level, selfId) ||
+        !armedAndWritable(context)) return null
+    return Permission(lease, level, selfId).takeIf { isCurrent(context, it) }
+  }
+
+  fun isCurrent(context: Context, permission: Permission): Boolean =
+      permission.lease != withdrawnLease &&
+          level(context) == permission.level &&
+          selfUserId(context) == permission.selfId &&
+          SharedState.read(context, ARMED_FILE) == permission.lease &&
+          leaseIsLive(permission.lease)
 
   /** May this notification show anything beyond the generic body? */
   fun armed(context: Context): Boolean = leaseIsLive(SharedState.read(context, ARMED_FILE))

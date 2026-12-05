@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -14,28 +14,34 @@ const { FileStores } = await import('../src/stores.js');
 const { MessageLog } = await import('../src/msglog.js');
 const { saveProfile } = await import('../src/profile.js');
 const { Reporter } = await import('../src/output.js');
+const { CliError, EXIT } = await import('../src/exit.js');
 const { applyGroupNew, foldRoster, ownerOnlyPolicy } = await import(
   '@tacendum/shared/group-fold'
 );
 
 /**
- * ROSTER-WRITE CARRIES CLASS, CLI writer + consumer half.
+ * The room CLASS claims, as this client keeps and forwards them.
  *
- * WRITER (owner only): `room create` and an owner's `room add` set the class
- * for a member the owner's OWN records name an integration — the adopt record
- * (`machine-peers.json`, the app's machine_peers pattern) or a same-home
- * profile whose accountClass is 'integration'. A member the CLI cannot know
- * simply gets no field: absent is safe. Non-owner writes NEVER emit class.
+ * INBOUND: a room owner's `ic` (on `grp.new`) and `c` (on `grp.roster`) are
+ * folded, so this client knows which members are AI agents.
  *
- * CONSUMERS: `roomAgentAuthorIds` becomes marker-record ∨ fold-class, so the
- * The agent-leg exclusion no longer waits for the agent to have spoken; `room show`
- * names the class on the roster line — the anonymous-row defect.
+ * OUTBOUND: this client adds to a room no member this machine's records name
+ * as an AI agent, and `room add` also refuses one the room's own records name
+ * — both refuse before anything is applied or sent, so no member is classed
+ * anew. The classes a room already holds are forwarded in
+ * every invitation snapshot the owner sends, so a newcomer — on this build or
+ * an earlier one — learns which members are agents, and the owner's removal
+ * of a classed member repeats its class, so the removal does not erase it.
+ * Membership keeps its audience: a removed agent is still told it was
+ * removed.
  */
 
 const OWNER = '01AAAAAAAAAAAAAAAAAAAAAAAA';
 const HUMAN = '01BBBBBBBBBBBBBBBBBBBBBBBB';
 const AGENT = '01CCCCCCCCCCCCCCCCCCCCCCCC';
 const AGENT_LOCAL = '01DDDDDDDDDDDDDDDDDDDDDDDD';
+const NEWCOMER = '01FFFFFFFFFFFFFFFFFFFFFFFF';
+const ADOPTED = '01EEEEEEEEEEEEEEEEEEEEEEEE';
 
 saveProfile({
   name: 'owner',
@@ -53,9 +59,7 @@ saveProfile({
   registrationId: 1,
   deviceId: 1,
 });
-// A same-home integration profile — the OTHER thing a CLI owner's disk can
-// honestly know (`pair` runs on the integration account, so its profile
-// carries the class the server fixed at registration).
+// An integration account registered on this machine with an earlier build.
 saveProfile({
   name: 'int-local',
   identityKey: 'test-key',
@@ -64,7 +68,6 @@ saveProfile({
   registrationId: 1,
   deviceId: 1,
   accountClass: 'integration',
-  ownerUserId: OWNER,
 });
 
 function recordingDeliver(captured: FanoutLeg[][]): RoomDelivery {
@@ -78,141 +81,315 @@ async function runRoom(argv: string[], deliver: RoomDelivery, json = true): Prom
   return cmdRoom(argv, new Reporter({ json, plain: true }), deliver);
 }
 
-function newestGid(account: string): string {
-  const rooms = listRooms(account);
-  return rooms[rooms.length - 1]!.groupId;
+async function refusedRoom(argv: string[], deliver: RoomDelivery): Promise<unknown> {
+  return runRoom(argv, deliver).then(
+    () => null,
+    (e: unknown) => e,
+  );
 }
 
-describe('the adopt record — FileStores machine peers (machine_peers pattern)', () => {
-  it('records once, first write wins, and reads back', () => {
-    const stores = new FileStores('owner');
-    stores.recordMachinePeer(AGENT, 1000);
-    stores.recordMachinePeer(AGENT, 2000); // append-only: never re-dated
-    expect(stores.loadMachinePeers()).toEqual({ [AGENT]: 1000 });
+/**
+ * The adopt record as builds up to 34 wrote it: `machine-peers.json`, peer id
+ * to the epoch ms it was first learned, first write kept. This client reads
+ * it and no longer writes it, so the tests plant it the way those builds did.
+ */
+function seedMachinePeer(account: string, peerId: string, learnedAtMs: number): void {
+  const stores = new FileStores(account);
+  mkdirSync(stores.root, { recursive: true });
+  const peers = stores.loadMachinePeers();
+  if (peers[peerId] === undefined) peers[peerId] = learnedAtMs;
+  writeFileSync(join(stores.root, 'machine-peers.json'), JSON.stringify(peers));
+}
+
+/** A room this owner made with an earlier build, holding `members`, with
+ * `agents` classed in its own authority lane. */
+function ownerRoom(gid: string, members: string[], agents: string[] = []): void {
+  const store = FileGroupStore.load('owner', gid);
+  applyGroupNew(
+    store,
+    OWNER,
+    {
+      writerId: OWNER,
+      members: [OWNER, ...members],
+      seq: 1,
+      ...(agents.length > 0 ? { integrations: agents } : {}),
+    },
+    ownerOnlyPolicy,
+  );
+  store.setName('Earlier');
+  store.persist();
+}
+
+function roomFile(account: string, gid: string): string | null {
+  const path = join(home, 'state', account, 'rooms', `${gid}.json`);
+  return existsSync(path) ? readFileSync(path, 'utf8') : null;
+}
+
+function bodies(captured: FanoutLeg[][]): Record<string, unknown>[] {
+  return captured.flat().map(l => JSON.parse(l.body) as Record<string, unknown>);
+}
+
+describe('the adopt record — FileStores machine peers', () => {
+  it('reads back the record an earlier build wrote', () => {
+    seedMachinePeer('owner', ADOPTED, 1000);
+    seedMachinePeer('owner', ADOPTED, 2000); // the writer kept the first date
+    expect(new FileStores('owner').loadMachinePeers()).toEqual({ [ADOPTED]: 1000 });
   });
 
-  it('a corrupt record costs the nicety, never the capability', () => {
-    const stores = new FileStores('guest');
+  it('the store reads a corrupt record back as nothing; what this client sends does not rely on that reading', () => {
+    // An account of its own: a corrupt record now stops that account's sends
+    // (retired-agents.test.ts), so it must not be planted on one that sends.
+    const stores = new FileStores('corrupt-record');
     mkdirSync(stores.root, { recursive: true });
     writeFileSync(join(stores.root, 'machine-peers.json'), 'not json');
     expect(stores.loadMachinePeers()).toEqual({});
   });
 });
 
-describe('owner writes carry class — create', () => {
-  it('room create classes a RECORDED machine peer in the grp.new (ic) and in its own store', async () => {
-    new FileStores('owner').recordMachinePeer(AGENT, Date.now());
-    const captured: FanoutLeg[][] = [];
-    expect(await runRoom(['create', 'owner', 'Kitchen', HUMAN, AGENT], recordingDeliver(captured))).toBe(0);
-    const gid = newestGid('owner');
-    // The wire: every invite leg's grp.new names the agent in ic.
-    const bodies = captured.flat().map(l => JSON.parse(l.body) as { tcm: string; ic?: string[] });
-    expect(bodies.length).toBeGreaterThan(0);
-    for (const b of bodies) {
-      expect(b.tcm).toBe('grp.new');
-      expect(b.ic).toEqual([AGENT]);
-    }
-    // The owner's own store: the seed slot is classed, and the fold reads it.
-    const store = FileGroupStore.load('owner', gid);
+describe('an owner’s class claims from an earlier build are folded', () => {
+  it('grp.new ic and an owner’s grp.roster c both class the member in this client’s fold', async () => {
+    const { renderBody } = await import('../src/render.js');
+    const { groupBodyRenderer } = await import('../src/room-render.js');
+    const gid = '01RRRRRRRRRRRRRRRRRRRRRRR1';
+    const render = (from: string, body: unknown): void => {
+      renderBody(JSON.stringify(body), groupBodyRenderer('guest', HUMAN, from));
+    };
+    render(OWNER, { tcm: 'grp.new', g: gid, nm: 'Folded', ms: [OWNER, HUMAN, AGENT], n: 1, ic: [AGENT] });
+    render(OWNER, { tcm: 'grp.roster', g: gid, m: AGENT_LOCAL, s: 'in', n: 2, c: 'integration' });
+    const store = FileGroupStore.load('guest', gid);
     const fold = foldRoster(OWNER, store.listSlots(), ownerOnlyPolicy);
     expect(fold.classes[AGENT]).toBe('integration');
+    expect(fold.classes[AGENT_LOCAL]).toBe('integration');
     expect(fold.classes[HUMAN]).toBeUndefined();
-  });
-
-  it('room create classes a member named by a SAME-HOME integration profile', async () => {
-    const captured: FanoutLeg[][] = [];
-    expect(
-      await runRoom(['create', 'owner', 'Local', HUMAN, 'int-local'], recordingDeliver(captured)),
-    ).toBe(0);
-    const bodies = captured.flat().map(l => JSON.parse(l.body) as { ic?: string[] });
-    for (const b of bodies) expect(b.ic).toContain(AGENT_LOCAL);
-  });
-
-  it('a room of humans alone carries NO ic — absent is the safe default', async () => {
-    const captured: FanoutLeg[][] = [];
-    expect(await runRoom(['create', 'guest', 'Humans', OWNER], recordingDeliver(captured))).toBe(0);
-    const bodies = captured.flat().map(l => JSON.parse(l.body) as Record<string, unknown>);
-    for (const b of bodies) expect('ic' in b).toBe(false);
   });
 });
 
-describe('owner writes carry class — add', () => {
-  it('an owner ADD of a recorded machine carries c on the roster write and ic on the invite leg', async () => {
-    new FileStores('owner').recordMachinePeer(AGENT, Date.now());
-    const created: FanoutLeg[][] = [];
-    expect(await runRoom(['create', 'owner', 'AddRoom', HUMAN], recordingDeliver(created))).toBe(0);
-    const gid = newestGid('owner');
+describe('room create refuses an AI agent before anything is created or sent', () => {
+  for (const [what, member] of [
+    ['an adopted machine', ADOPTED],
+    ['a same-home integration account, by id', AGENT_LOCAL],
+    ['a same-home integration account, by its local name', 'int-local'],
+  ] as const) {
+    it(what, async () => {
+      seedMachinePeer('owner', ADOPTED, Date.now());
+      const roomsBefore = listRooms('owner').length;
+      const captured: FanoutLeg[][] = [];
+      const err = await refusedRoom(
+        ['create', 'owner', 'WithAgent', HUMAN, member],
+        recordingDeliver(captured),
+      );
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as InstanceType<typeof CliError>).exitCode).toBe(EXIT.REFUSED);
+      expect((err as Error).message).toBe(
+        'that member is an AI agent; agents can no longer be added to rooms — nothing was ' +
+          'created and nothing was sent',
+      );
+      expect(listRooms('owner').length).toBe(roomsBefore);
+      expect(captured).toEqual([]);
+    });
+  }
+
+  it('a room of people carries no ic', async () => {
     const captured: FanoutLeg[][] = [];
-    expect(await runRoom(['add', 'owner', gid, AGENT], recordingDeliver(captured))).toBe(0);
-    const bodies = captured.flat().map(l => JSON.parse(l.body) as Record<string, unknown>);
-    const roster = bodies.filter(b => b.tcm === 'grp.roster');
-    const invite = bodies.filter(b => b.tcm === 'grp.new');
-    expect(roster.length).toBeGreaterThan(0);
-    for (const b of roster) expect(b.c).toBe('integration');
-    // The brand-new member's own leg is a grp.new snapshot — it carries ic,
-    // so the AGENT itself (and anyone folding from the snapshot) learns too.
-    expect(invite.length).toBe(1);
-    expect(invite[0]!.ic).toContain(AGENT);
-    // And the owner's own slot is classed.
-    const fold = foldRoster(OWNER, FileGroupStore.load('owner', gid).listSlots(), ownerOnlyPolicy);
-    expect(fold.classes[AGENT]).toBe('integration');
+    expect(await runRoom(['create', 'guest', 'Humans', OWNER], recordingDeliver(captured))).toBe(0);
+    const sent = bodies(captured);
+    expect(sent.length).toBeGreaterThan(0);
+    for (const b of sent) expect('ic' in b).toBe(false);
+  });
+});
+
+describe('room add refuses an AI agent before anything is applied or sent', () => {
+  it('a member the owner’s roster classes as an agent', async () => {
+    const gid = '01RRRRRRRRRRRRRRRRRRRRRRR2';
+    ownerRoom(gid, [HUMAN, AGENT], [AGENT]);
+    const before = roomFile('owner', gid);
+    const captured: FanoutLeg[][] = [];
+    const err = await refusedRoom(['add', 'owner', gid, AGENT], recordingDeliver(captured));
+    expect((err as InstanceType<typeof CliError>).exitCode).toBe(EXIT.REFUSED);
+    expect((err as Error).message).toBe(
+      'that member is an AI agent; agents can no longer be added to rooms — nothing changed ' +
+        'and nothing was sent',
+    );
+    expect(roomFile('owner', gid)).toBe(before);
+    expect(captured).toEqual([]);
   });
 
-  it('adding a HUMAN to a room that already holds a classed agent carries the class into THEIR snapshot — the bootstrap path', async () => {
-    // The core scenario: the agent is in the room FIRST, the second human
-    // arrives LATER. Their first fold is the grp.new snapshot minted here, so
-    // the room's EXISTING classes must ride it (inviteIc's fold-class
-    // disjunct) — the added member itself is unclassed, so the other disjunct
-    // contributes nothing. Delete the fold-class disjunct and this reddens.
-    new FileStores('owner').recordMachinePeer(AGENT, Date.now());
-    const created: FanoutLeg[][] = [];
-    expect(await runRoom(['create', 'owner', 'LateHuman', AGENT], recordingDeliver(created))).toBe(0);
-    const gid = newestGid('owner');
-    const NEWCOMER = '01FFFFFFFFFFFFFFFFFFFFFFFF';
+  it('a member heard posting AI-marked messages in the room, with no class', async () => {
+    const gid = '01RRRRRRRRRRRRRRRRRRRRRRR3';
+    ownerRoom(gid, [HUMAN]);
+    new MessageLog('owner').append({
+      id: '01AGENTROW0000000000000003',
+      dir: 'in',
+      peer: AGENT,
+      ts: Date.now(),
+      tcm: 'grp.msg',
+      text: 'hi',
+      read: true,
+      grp: gid,
+      ai: true,
+    });
+    const before = roomFile('owner', gid);
+    const captured: FanoutLeg[][] = [];
+    const err = await refusedRoom(['add', 'owner', gid, AGENT], recordingDeliver(captured));
+    expect((err as InstanceType<typeof CliError>).exitCode).toBe(EXIT.REFUSED);
+    expect(roomFile('owner', gid)).toBe(before);
+    expect(captured).toEqual([]);
+  });
+
+  for (const [what, member] of [
+    ['an adopted machine', ADOPTED],
+    ['a same-home integration account', 'int-local'],
+  ] as const) {
+    it(`an agent this machine records: ${what}`, async () => {
+      seedMachinePeer('owner', ADOPTED, Date.now());
+      const gid = what === 'an adopted machine' ? '01RRRRRRRRRRRRRRRRRRRRRRR4' : '01RRRRRRRRRRRRRRRRRRRRRRR5';
+      ownerRoom(gid, [HUMAN]);
+      const before = roomFile('owner', gid);
+      const captured: FanoutLeg[][] = [];
+      const err = await refusedRoom(['add', 'owner', gid, member], recordingDeliver(captured));
+      expect((err as InstanceType<typeof CliError>).exitCode).toBe(EXIT.REFUSED);
+      expect(roomFile('owner', gid)).toBe(before);
+      expect(captured).toEqual([]);
+    });
+  }
+});
+
+describe('the claims a room already holds reach a newcomer', () => {
+  it('an owner adding a person to a room with an agent sends an invitation whose ic is exactly the existing classes, and a roster write without c', async () => {
+    const gid = '01RRRRRRRRRRRRRRRRRRRRRRR6';
+    ownerRoom(gid, [HUMAN, AGENT, AGENT_LOCAL], [AGENT_LOCAL, AGENT]);
     const captured: FanoutLeg[][] = [];
     expect(await runRoom(['add', 'owner', gid, NEWCOMER], recordingDeliver(captured))).toBe(0);
-    const bodies = captured.flat().map(l => JSON.parse(l.body) as Record<string, unknown>);
-    // The newcomer's leg is the snapshot, and it names the room's agent.
-    const invite = bodies.filter(b => b.tcm === 'grp.new');
+    const sent = bodies(captured);
+    const invite = sent.filter(b => b.tcm === 'grp.new');
     expect(invite).toHaveLength(1);
-    expect(invite[0]!.ic).toEqual([AGENT]);
-    // The human's own roster write carries NO c — nothing was guessed.
-    const roster = bodies.filter(b => b.tcm === 'grp.roster');
+    expect(invite[0]!.ic).toEqual([AGENT, AGENT_LOCAL].sort());
+    const roster = sent.filter(b => b.tcm === 'grp.roster');
     expect(roster.length).toBeGreaterThan(0);
     for (const b of roster) expect('c' in b).toBe(false);
+    // Membership keeps its audience: the agents already in the room are told.
+    expect(captured.flat().map(l => l.to)).toEqual(expect.arrayContaining([AGENT, AGENT_LOCAL]));
   });
 
-  it('an owner ADD of an unknown member carries NO c — the CLI never guesses', async () => {
-    const created: FanoutLeg[][] = [];
-    expect(await runRoom(['create', 'owner', 'NoGuess', HUMAN], recordingDeliver(created))).toBe(0);
-    const gid = newestGid('owner');
-    const captured: FanoutLeg[][] = [];
-    const STRANGER = '01EEEEEEEEEEEEEEEEEEEEEEEE';
-    expect(await runRoom(['add', 'owner', gid, STRANGER], recordingDeliver(captured))).toBe(0);
-    const bodies = captured.flat().map(l => JSON.parse(l.body) as Record<string, unknown>);
-    for (const b of bodies) expect('c' in b).toBe(false);
-  });
-
-  it('a NON-owner self write (accept) carries NO c even from an integration account', async () => {
-    // Build guest's copy of an owner room by the receiver's own apply path,
-    // then have guest accept: the sovereign write must be classless — class
-    // is the owner's statement, and a non-owner lane never counts anyway.
-    const gid = '01GGGGGGGGGGGGGGGGGGGGGGGG';
+  it('a non-owner’s accept carries neither c nor ic', async () => {
+    const gid = '01RRRRRRRRRRRRRRRRRRRRRRR7';
     const store = FileGroupStore.load('guest', gid);
-    applyGroupNew(store, HUMAN, { writerId: OWNER, members: [OWNER, HUMAN], seq: 1 });
+    applyGroupNew(store, HUMAN, {
+      writerId: OWNER,
+      members: [OWNER, HUMAN, AGENT],
+      seq: 1,
+      integrations: [AGENT],
+    });
     store.setName('Accept');
     store.persist();
-    new FileStores('guest').recordMachinePeer(HUMAN, Date.now()); // even a (nonsense) record
     const captured: FanoutLeg[][] = [];
     expect(await runRoom(['accept', 'guest', gid], recordingDeliver(captured))).toBe(0);
-    const bodies = captured.flat().map(l => JSON.parse(l.body) as Record<string, unknown>);
-    expect(bodies.length).toBeGreaterThan(0);
-    for (const b of bodies) expect('c' in b).toBe(false);
+    const sent = bodies(captured);
+    expect(sent.length).toBeGreaterThan(0);
+    for (const b of sent) {
+      expect('c' in b).toBe(false);
+      expect('ic' in b).toBe(false);
+    }
+  });
+
+  it('room remove of an agent still tells the agent it was removed', async () => {
+    const gid = '01RRRRRRRRRRRRRRRRRRRRRRR8';
+    ownerRoom(gid, [HUMAN, AGENT], [AGENT]);
+    const captured: FanoutLeg[][] = [];
+    expect(await runRoom(['remove', 'owner', gid, AGENT], recordingDeliver(captured))).toBe(0);
+    expect(captured.flat().map(l => l.to).sort()).toEqual([AGENT, HUMAN].sort());
+  });
+});
+
+describe('removing an agent keeps its class', () => {
+  // Classed by the owner's roster and by nothing else: never heard
+  // AI-marked, and no record on this machine. The fold reads a member's class
+  // from the owner's winning roster slot alone, so a removal that said
+  // nothing about the class would leave this agent looking like a person.
+  const FOLD_ONLY = '01GGGGGGGGGGGGGGGGGGGGGGGG';
+
+  it('the removal reaches the agent, both clients keep its class, and adding it back is refused', async () => {
+    const gid = '01RRRRRRRRRRRRRRRRRRRRRRR9';
+    ownerRoom(gid, [HUMAN, FOLD_ONLY], [FOLD_ONLY]);
+    // The guest holds the same room, from the owner's invitation.
+    const { renderBody } = await import('../src/render.js');
+    const { groupBodyRenderer } = await import('../src/room-render.js');
+    const asGuest = (body: string): void => {
+      renderBody(body, groupBodyRenderer('guest', HUMAN, OWNER));
+    };
+    asGuest(
+      JSON.stringify({
+        tcm: 'grp.new',
+        g: gid,
+        nm: 'Earlier',
+        ms: [OWNER, HUMAN, FOLD_ONLY],
+        n: 1,
+        ic: [FOLD_ONLY],
+      }),
+    );
+
+    const captured: FanoutLeg[][] = [];
+    expect(await runRoom(['remove', 'owner', gid, FOLD_ONLY], recordingDeliver(captured))).toBe(0);
+
+    // The removed agent is told, and so is the person.
+    const legs = captured.flat();
+    expect(legs.map(l => l.to).sort()).toEqual([FOLD_ONLY, HUMAN].sort());
+    // Every copy of the removal says what the member is.
+    for (const leg of legs) {
+      expect(JSON.parse(leg.body)).toMatchObject({
+        tcm: 'grp.roster',
+        g: gid,
+        m: FOLD_ONLY,
+        s: 'out',
+        c: 'integration',
+      });
+    }
+
+    // The owner's client: out, and still an agent.
+    const ownerFold = foldRoster(
+      OWNER,
+      FileGroupStore.load('owner', gid).listSlots(),
+      ownerOnlyPolicy,
+    );
+    expect(ownerFold.members).not.toContain(FOLD_ONLY);
+    expect(ownerFold.classes[FOLD_ONLY]).toBe('integration');
+
+    // The guest's client, from the copy addressed to it: the same.
+    asGuest(legs.find(l => l.to === HUMAN)!.body);
+    const guestFold = foldRoster(
+      OWNER,
+      FileGroupStore.load('guest', gid).listSlots(),
+      ownerOnlyPolicy,
+    );
+    expect(guestFold.members).not.toContain(FOLD_ONLY);
+    expect(guestFold.classes[FOLD_ONLY]).toBe('integration');
+
+    // And so it cannot be added back.
+    const before = roomFile('owner', gid);
+    const again: FanoutLeg[][] = [];
+    const err = await refusedRoom(['add', 'owner', gid, FOLD_ONLY], recordingDeliver(again));
+    expect((err as InstanceType<typeof CliError>).exitCode).toBe(EXIT.REFUSED);
+    expect((err as Error).message).toBe(
+      'that member is an AI agent; agents can no longer be added to rooms — nothing changed ' +
+        'and nothing was sent',
+    );
+    expect(roomFile('owner', gid)).toBe(before);
+    expect(again).toEqual([]);
+  });
+
+  it('removing a person carries no class', async () => {
+    const gid = '01RRRRRRRRRRRRRRRRRRRRRRRA';
+    ownerRoom(gid, [HUMAN, FOLD_ONLY], [FOLD_ONLY]);
+    const captured: FanoutLeg[][] = [];
+    expect(await runRoom(['remove', 'owner', gid, HUMAN], recordingDeliver(captured))).toBe(0);
+    const sent = bodies(captured);
+    expect(sent.length).toBeGreaterThan(0);
+    for (const b of sent) expect('c' in b).toBe(false);
   });
 });
 
 describe('roomAgentAuthorIds — marker-record ∨ fold-class', () => {
-  it('a CLASS-ONLY agent (never spoken) is in the set — exclusion no longer waits for speech', () => {
+  it('a CLASS-ONLY agent (never spoken) is in the set', () => {
     const gid = '01HHHHHHHHHHHHHHHHHHHHHHHH';
     const store = FileGroupStore.load('guest', gid);
     applyGroupNew(store, HUMAN, {
@@ -226,7 +403,7 @@ describe('roomAgentAuthorIds — marker-record ∨ fold-class', () => {
     expect(roomAgentAuthorIds('guest', gid)).toEqual(new Set([AGENT]));
   });
 
-  it('a MARKER-ONLY agent (spoken AI-marked, unclassed roster) stays in the set — the pre-field rooms keep working', () => {
+  it('a MARKER-ONLY agent (spoken AI-marked, unclassed roster) stays in the set', () => {
     const gid = '01JJJJJJJJJJJJJJJJJJJJJJJJ';
     const store = FileGroupStore.load('guest', gid);
     applyGroupNew(store, HUMAN, { writerId: OWNER, members: [OWNER, HUMAN, AGENT], seq: 1 });
@@ -256,8 +433,8 @@ describe('roomAgentAuthorIds — marker-record ∨ fold-class', () => {
   });
 });
 
-describe('room show names the class — the anonymous-row defect', () => {
-  it('the classed member’s roster line says it is an AI agent; --json lists it', async () => {
+describe('room show names the class', () => {
+  it('the classed member’s roster line says it is an agent; --json lists it', async () => {
     const gid = '01MMMMMMMMMMMMMMMMMMMMMMMM';
     const store = FileGroupStore.load('guest', gid);
     applyGroupNew(store, HUMAN, {
@@ -278,9 +455,9 @@ describe('room show names the class — the anonymous-row defect', () => {
     }) as typeof plain.line;
     expect(await cmdRoom(['show', 'guest', gid], plain)).toBe(0);
     const agentLine = lines.find(l => l.includes(AGENT) && !l.startsWith('room ') && !l.startsWith('owner '));
-    expect(agentLine).toContain('AI agent');
+    expect(agentLine).toContain('  (agent)');
     const humanLine = lines.find(l => l.includes(HUMAN) && !l.startsWith('room ') && !l.startsWith('owner '));
-    expect(humanLine).not.toContain('AI agent');
+    expect(humanLine).not.toContain('(agent)');
 
     const emitted: unknown[] = [];
     const json = new Reporter({ json: true, plain: true });

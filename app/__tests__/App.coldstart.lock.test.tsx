@@ -95,10 +95,12 @@ interface FakeCrypto {
    * rejection used to be caught into "not locked" (the defect:
    * two fail-open lock windows, foreground-resume and cold boot). */
   getSecret: jest.Mock;
-  /** The App Group file write behind `armPreviews` — the last awaited step on
-   * the REAL unlock arm before it closes the database, and therefore the seam
-   * a test parks that arm on. */
+  /** Every Keychain/Keystore delete: the retired AI keys are removed by name
+   * on every launch, including one whose lock status cannot be read. */
+  deleteSecret: jest.Mock;
   writeSharedState: jest.Mock;
+  readSharedState: jest.Mock;
+  deleteSharedState: jest.Mock;
   /** The native call `databaseLocation()` makes before every open. It is the
    * one step on the unlock path that throws rather than swallowing — an App
    * Group container that cannot be prepared — which makes it the honest way
@@ -229,6 +231,453 @@ async function enterCode(
   for (const key of digits) await press(boot, tree, `pin-key-${key}`);
   await press(boot, tree, 'pin-submit');
 }
+
+test.each(['unlocked', 'real', 'duress'] as const)(
+  'iOS starts the attachment sweep before the %s verdict without waiting for it',
+  async verdict => {
+    const boot = coldStart();
+    if (verdict !== 'unlocked') {
+      boot.crypto.__keychain.set('lock.enabled', '1');
+      boot.crypto.__keychain.set('lock.passcode', '123456');
+    }
+    seedWorkspace(boot.sqlite, 'tacendum.sqlite', 'account-alice');
+    seedWorkspace(boot.sqlite, 'tacendum-decoy.sqlite', 'account-rose');
+    let finish!: (reason: unknown) => void;
+    const startup = new Promise<void>((_, reject) => { finish = reject; });
+    const dismissPreview = jest.fn(async () => {}).mockReturnValueOnce(startup);
+    Object.assign(jest.requireMock('tacendum-attach'), { dismissPreview });
+    const status = jest.spyOn(require('../src/lock'), 'status');
+    const tree = await boot.render();
+
+    expect(dismissPreview).toHaveBeenCalledTimes(1);
+    expect(dismissPreview.mock.invocationCallOrder[0]).toBeLessThan(status.mock.invocationCallOrder[0]!);
+    if (verdict !== 'unlocked') {
+      expect(tree.root.findAllByProps({ testID: 'lock-screen' }).length).toBeGreaterThan(0);
+      await enterCode(boot, tree, [...(verdict === 'real' ? '123456' : '654321')]);
+    }
+    expect(boot.sqlite.opened).toContain(verdict === 'duress' ? 'tacendum-decoy.sqlite' : 'tacendum.sqlite');
+    // The duress transition already dismisses an owned preview.
+    expect(dismissPreview).toHaveBeenCalledTimes(verdict === 'duress' ? 2 : 1);
+    await boot.renderer.act(async () => { finish(Object.assign(new Error(), { code: 'sweep_failed' })); });
+  },
+);
+
+test('locked launch removes a previously armed preview before showing the lock screen', async () => {
+  const boot = coldStart();
+  boot.crypto.__keychain.set('lock.enabled', '1');
+  boot.crypto.__keychain.set('lock.passcode', '123456');
+  await boot.crypto.writeSharedState('preview-level', 'full');
+  await boot.crypto.writeSharedState('previews-armed', JSON.stringify({
+    v: 1,
+    deadline: Date.now() + 60_000,
+  }));
+
+  const tree = await boot.render();
+
+  expect(tree.root.findAllByProps({ testID: 'lock-screen' }).length).toBeGreaterThan(0);
+  await expect(boot.crypto.readSharedState('previews-armed')).resolves.toBeNull();
+  await expect(boot.crypto.readSharedState('preview-level')).resolves.toBe('full');
+}, 20_000);
+
+test.each([0, 300])('App Lock keeps previews off after unlocking and backgrounding with a %i-second timeout', async seconds => {
+  const boot = coldStart();
+  boot.crypto.__keychain.set('lock.enabled', '1');
+  boot.crypto.__keychain.set('lock.passcode', '123456');
+  boot.crypto.__keychain.set('lock.autolockSec', String(seconds));
+  await boot.crypto.writeSharedState('preview-level', 'full');
+  seedWorkspace(boot.sqlite, 'tacendum.sqlite', 'account-alice');
+
+  const tree = await boot.render();
+  await enterCode(boot, tree, ['1', '2', '3', '4', '5', '6']);
+  expect(tree.root.findAllByProps({ testID: 'lock-screen' })).toHaveLength(0);
+  await boot.appState('background');
+
+  await expect(boot.crypto.readSharedState('previews-armed')).resolves.toBeNull();
+  await expect(boot.crypto.readSharedState('preview-level')).resolves.toBe('full');
+});
+
+test.each(['relock', 'duress'] as const)('%s waits for the owned preview to dismiss', async transition => {
+  const boot = coldStart();
+  boot.crypto.__keychain.set('lock.enabled', '1');
+  boot.crypto.__keychain.set('lock.passcode', '123456');
+  seedWorkspace(boot.sqlite, 'tacendum.sqlite', 'account-alice');
+  seedWorkspace(boot.sqlite, 'tacendum-decoy.sqlite', 'account-rose');
+  let finish!: () => void;
+  const dismissed = new Promise<void>(resolve => { finish = resolve; });
+  const dismissPreview = jest.fn(() => dismissed).mockResolvedValueOnce(undefined);
+  Object.assign(jest.requireMock('tacendum-attach'), { dismissPreview });
+
+  const tree = await boot.render();
+  if (transition === 'relock') {
+    await enterCode(boot, tree, [...'123456']);
+    await boot.appState('background');
+    await boot.appState('active');
+  } else {
+    await enterCode(boot, tree, [...'654321']);
+  }
+
+  expect(dismissPreview).toHaveBeenCalledTimes(2);
+  expect(tree.root.findAllByProps({ testID: 'lock-screen' }).length > 0)
+    .toBe(transition === 'duress');
+  if (transition === 'duress') {
+    expect(boot.sqlite.opened).not.toContain('tacendum-decoy.sqlite');
+    expect(boot.fetchMock).not.toHaveBeenCalled();
+  }
+  finish();
+  await settle(boot);
+
+  expect(tree.root.findAllByProps({ testID: 'lock-screen' }).length > 0)
+    .toBe(transition === 'relock');
+  if (transition === 'duress') {
+    expect(boot.sqlite.opened).toContain('tacendum-decoy.sqlite');
+    expect(boot.fetchMock).not.toHaveBeenCalled();
+  }
+});
+
+test.each([
+  ['relock', 'dismiss_unconfirmed'],
+  ['duress', 'dismiss_failed'],
+] as const)('%s retries a refused preview dismissal before changing workspaces', async (transition, code) => {
+  const boot = coldStart();
+  boot.crypto.__keychain.set('lock.enabled', '1');
+  boot.crypto.__keychain.set('lock.passcode', '123456');
+  seedWorkspace(boot.sqlite, 'tacendum.sqlite', 'account-alice');
+  seedWorkspace(boot.sqlite, 'tacendum-decoy.sqlite', 'account-rose');
+  let finish!: () => void;
+  const retry = new Promise<void>(resolve => { finish = resolve; });
+  const dismissPreview = jest.fn(async () => {})
+    .mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(Object.assign(new Error(), { code }))
+    .mockReturnValueOnce(retry);
+  Object.assign(jest.requireMock('tacendum-attach'), { dismissPreview });
+
+  const tree = await boot.render();
+  if (transition === 'relock') {
+    await enterCode(boot, tree, [...'123456']);
+    await boot.appState('background');
+    await boot.appState('active');
+  } else {
+    await enterCode(boot, tree, [...'654321']);
+  }
+
+  try {
+    expect(dismissPreview).toHaveBeenCalledTimes(3);
+    expect(tree.root.findAllByProps({ testID: 'lock-screen' }).length > 0).toBe(transition === 'duress');
+  } finally {
+    finish();
+    await settle(boot);
+  }
+  expect(tree.root.findAllByProps({ testID: 'lock-screen' }).length > 0).toBe(transition === 'relock');
+});
+
+test('a late preview dismissal cannot relock the next opening', async () => {
+  const boot = coldStart();
+  boot.crypto.__keychain.set('lock.enabled', '1');
+  boot.crypto.__keychain.set('lock.passcode', '123456');
+  seedWorkspace(boot.sqlite, 'tacendum.sqlite', 'account-alice');
+  let finish!: () => void;
+  const first = new Promise<void>(resolve => { finish = resolve; });
+  const dismissPreview = jest.fn(async () => {})
+    .mockResolvedValueOnce(undefined).mockReturnValueOnce(first);
+  Object.assign(jest.requireMock('tacendum-attach'), { dismissPreview });
+
+  const tree = await boot.render();
+  await enterCode(boot, tree, [...'123456']);
+  await boot.appState('background');
+  await boot.appState('active');
+  await boot.appState('background');
+  await boot.appState('active');
+  expect(dismissPreview).toHaveBeenCalledTimes(3);
+  await enterCode(boot, tree, [...'123456']);
+  expect(tree.root.findAllByProps({ testID: 'lock-screen' })).toHaveLength(0);
+
+  finish();
+  await settle(boot);
+  expect(tree.root.findAllByProps({ testID: 'lock-screen' })).toHaveLength(0);
+});
+
+test('lock removes private notices and duress removes all message and missed-call notices before opening', async () => {
+  const boot = coldStart();
+  boot.crypto.__keychain.set('lock.enabled', '1');
+  boot.crypto.__keychain.set('lock.passcode', '123456');
+  seedWorkspace(boot.sqlite, 'tacendum.sqlite', 'account-alice');
+  seedWorkspace(boot.sqlite, 'tacendum-decoy.sqlite', 'account-rose');
+  const removePrivateNotices = jest.fn();
+  let finish!: () => void;
+  const removed = new Promise<void>(resolve => { finish = resolve; });
+  const removeAllMessageAndMissedCallNotices = jest.fn(() => removed);
+  const { NativeModules } = require('react-native') as typeof import('react-native');
+  NativeModules.TacendumMessaging = { removePrivateNotices, removeAllMessageAndMissedCallNotices };
+  try {
+    const tree = await boot.render();
+    expect(removePrivateNotices).toHaveBeenCalledTimes(1);
+    await enterCode(boot, tree, [...'123456']);
+    await boot.appState('background');
+    await boot.appState('active');
+    expect(removePrivateNotices).toHaveBeenCalledTimes(2);
+    expect(removeAllMessageAndMissedCallNotices).not.toHaveBeenCalled();
+
+    boot.fetchMock.mockClear();
+    await enterCode(boot, tree, [...'654321']);
+    expect(removeAllMessageAndMissedCallNotices).toHaveBeenCalledTimes(1);
+    expect(boot.sqlite.opened).not.toContain('tacendum-decoy.sqlite');
+    finish();
+    await settle(boot);
+    expect(boot.sqlite.opened).toContain('tacendum-decoy.sqlite');
+    expect(boot.fetchMock).not.toHaveBeenCalled();
+  } finally {
+    finish();
+    delete NativeModules.TacendumMessaging;
+  }
+});
+
+function seedThread(boot: Boot, peerId: string, file = 'tacendum.sqlite'): void {
+  seedWorkspace(boot.sqlite, file, 'account-alice');
+  jest.spyOn(boot.db, 'listChats').mockResolvedValue([{
+    peerId,
+    displayName: 'Ben',
+    lastMessageAt: null,
+    lastMessageText: null,
+    about: null,
+    avatarB64: null,
+    profileVersion: null,
+    safetyCheckedAt: null,
+    localName: null,
+    createdAt: 1,
+    lastOpenedAt: null,
+    identityChangedAt: null,
+    safetyMismatchAt: null,
+  }]);
+}
+
+function expectCallRefusal(
+  tree: ReactTestRenderer.ReactTestRenderer,
+  announcement: jest.Mock,
+  message: string,
+  testID = 'thread-call-refusal',
+): void {
+  expect(tree.root.findAllByProps({ testID }).length).toBeGreaterThan(0);
+  const { Text } = require('react-native') as typeof import('react-native');
+  expect(tree.root.findAllByType(Text).some(node => node.props.children === message)).toBe(true);
+  expect(announcement).toHaveBeenCalledWith(message, { queue: true });
+}
+
+test('a denied microphone explains Call and Redial and offers system Settings', async () => {
+  const boot = coldStart();
+  seedThread(boot, 'account-ben');
+  jest.spyOn(boot.db, 'listCallLog').mockResolvedValue([{
+    cid: 'previous-call',
+    peerId: 'account-ben',
+    direction: 'out',
+    kind: 'audio',
+    state: 'ended',
+    reason: 'declined',
+    startedAt: 100,
+    endedAt: 200,
+    connectedAt: null,
+    lastSeenAt: 200,
+    missed: 0,
+  }]);
+  const native = jest.requireMock('tacendum-call') as { requestPermissions: jest.Mock };
+  native.requestPermissions.mockResolvedValue({ mic: 'denied', camera: 'granted' });
+  const rn = require('react-native') as typeof import('react-native');
+  const announce = rn.AccessibilityInfo.announceForAccessibilityWithOptions as jest.Mock;
+  const openSettings = jest.spyOn(rn.Linking, 'openSettings').mockResolvedValue(undefined);
+  const calling = require('../src/call') as typeof import('../src/call');
+  const tree = await boot.render();
+  const dial = jest.spyOn(calling.callController(), 'placeCall').mockResolvedValue(undefined);
+  await press(boot, tree, 'chat-account-ben');
+  await press(boot, tree, 'start-call-audio');
+
+  const message = 'Microphone access is off. Turn it on in Settings to make calls.';
+  expectCallRefusal(tree, announce, message);
+  expect(dial).not.toHaveBeenCalled();
+  await press(boot, tree, 'call-open-settings');
+  expect(openSettings).toHaveBeenCalledTimes(1);
+
+  announce.mockClear();
+  await boot.renderer.act(async () => {
+    tree.root.findAll(node =>
+      node.props.accessibilityRole === 'button' &&
+      String(node.props.accessibilityLabel).endsWith('Call back.'),
+    )[0]!.props.onPress();
+  });
+  expectCallRefusal(tree, announce, message);
+  expect(dial).not.toHaveBeenCalled();
+
+  native.requestPermissions.mockResolvedValue({ mic: 'granted', camera: 'granted' });
+  await press(boot, tree, 'start-call-audio');
+  expect(dial).toHaveBeenCalledTimes(1);
+  expect(tree.root.findAllByProps({ testID: 'thread-call-refusal' })).toHaveLength(0);
+}, 20_000);
+
+test('a cancelled permission prompt reaches the thread call refusal', async () => {
+  const boot = coldStart();
+  seedThread(boot, 'account-ben');
+  const native = jest.requireMock('tacendum-call') as { requestPermissions: jest.Mock; createOffer: jest.Mock };
+  native.requestPermissions.mockRejectedValueOnce(Object.assign(new Error(), { code: 'permission_cancelled' }));
+  const rn = require('react-native') as typeof import('react-native');
+  const { CALL_REFUSAL } = require('../src/callRefusalCopy') as typeof import('../src/callRefusalCopy');
+  const tree = await boot.render();
+  await press(boot, tree, 'chat-account-ben');
+  await press(boot, tree, 'start-call-audio');
+
+  expect(native.requestPermissions).toHaveBeenCalledWith(false);
+  expectCallRefusal(tree, jest.mocked(rn.AccessibilityInfo.announceForAccessibilityWithOptions), CALL_REFUSAL.unavailable);
+  expect(native.createOffer).not.toHaveBeenCalled();
+});
+
+test('a busy Room call explains the refusal without starting a call and can be retried', async () => {
+  const boot = coldStart();
+  const roomId = 'room-picnic';
+  const room = { groupId: roomId, ownerId: 'account-alice', name: 'Picnic' };
+  seedThread(boot, roomId);
+  jest.spyOn(boot.db, 'getGroup').mockResolvedValue(room);
+  jest.spyOn(boot.db, 'listGroups').mockResolvedValue([room]);
+  jest.spyOn(boot.db, 'listGroupMemberSlots').mockResolvedValue([{
+    memberId: 'account-ben',
+    writerId: 'account-alice',
+    seq: 1,
+    state: 'in',
+  }]);
+  const native = jest.requireMock('tacendum-call') as { createOffer: jest.Mock };
+  const rn = require('react-native') as typeof import('react-native');
+  const announce = rn.AccessibilityInfo.announceForAccessibilityWithOptions as jest.Mock;
+  const calling = require('../src/call') as typeof import('../src/call');
+  const { GroupCallRefusedError } = require('../src/call/group') as typeof import('../src/call/group');
+  const tree = await boot.render();
+  const dial = jest.spyOn(calling.groupCall(), 'startGroupCall')
+    .mockRejectedValueOnce(new GroupCallRefusedError('busy'))
+    .mockResolvedValueOnce('new-call');
+  await press(boot, tree, 'chat-room-picnic');
+  await press(boot, tree, 'start-call-audio');
+
+  expectCallRefusal(tree, announce, 'You are already in a call.');
+  expect(tree.root.findAllByProps({ testID: 'call-open-settings' })).toHaveLength(0);
+  expect(native.createOffer).not.toHaveBeenCalled();
+
+  await press(boot, tree, 'start-call-audio');
+  expect(dial).toHaveBeenCalledTimes(2);
+  expect(dial).toHaveBeenLastCalledWith(['account-ben'], false, roomId, expect.any(Function));
+  expect(tree.root.findAllByProps({ testID: 'thread-call-refusal' })).toHaveLength(0);
+}, 20_000);
+
+test.each(['direct', 'room'] as const)('a %s call cannot start after quiescing during relay setup', async kind => {
+  const boot = coldStart();
+  const peerId = kind === 'room' ? 'room-picnic' : 'account-ben';
+  seedThread(boot, peerId);
+  if (kind === 'room') {
+    const selfId = '01HQ5E1F00000000000000000A';
+    seedWorkspace(boot.sqlite, 'tacendum.sqlite', selfId);
+    const room = { groupId: peerId, ownerId: selfId, name: 'Picnic' };
+    jest.spyOn(boot.db, 'getGroup').mockResolvedValue(room);
+    jest.spyOn(boot.db, 'listGroups').mockResolvedValue([room]);
+    jest.spyOn(boot.db, 'listGroupMemberSlots').mockResolvedValue([{
+      memberId: '01HQBBBB00000000000000000A', writerId: selfId, seq: 1, state: 'in',
+    }]);
+  }
+  const api = require('../src/api') as typeof import('../src/api');
+  const calling = require('../src/call') as typeof import('../src/call');
+  const { messaging } = require('../src/messaging') as typeof import('../src/messaging');
+  const sendInvite = jest.spyOn(messaging, 'sendGroupCallEnvelope').mockResolvedValue(undefined);
+  const native = jest.requireMock('tacendum-call') as {
+    createOffer: jest.Mock;
+    reportOutgoingCall: jest.Mock;
+  };
+  let supply!: (result: Awaited<ReturnType<typeof api.apiTurnCredentials>>) => void;
+  const fetchCredentials = jest.spyOn(api, 'apiTurnCredentials').mockReturnValue(
+    new Promise(resolve => { supply = resolve; }),
+  );
+  const tree = await boot.render();
+  const dial = kind === 'room'
+    ? jest.spyOn(calling.groupCall(), 'startGroupCall')
+    : jest.spyOn(calling.callController(), 'placeCall');
+  await press(boot, tree, `chat-${peerId}`);
+  await press(boot, tree, 'start-call-audio');
+  expect(dial).toHaveBeenCalledTimes(1);
+  expect(fetchCredentials).toHaveBeenCalledTimes(1);
+  expect(native.createOffer).not.toHaveBeenCalled();
+  expect(calling.groupCall().view).toBeNull();
+
+  await boot.renderer.act(async () => {
+    await calling.endCallOnQuiesce();
+    supply({ iceServers: [], ttlSeconds: 600 });
+    await dial.mock.results[0]!.value?.catch(() => undefined);
+  });
+
+  expect(native.createOffer).not.toHaveBeenCalled();
+  expect(native.reportOutgoingCall).not.toHaveBeenCalled();
+  expect(sendInvite).not.toHaveBeenCalled();
+  expect(calling.groupCall().view).toBeNull();
+  expect(tree.root.findAllByProps({ testID: 'thread-call-refusal' })).toHaveLength(0);
+}, 20_000);
+
+test.each([
+  ['real', 'thread'], ['duress', 'thread'], ['real', 'redial'], ['duress', 'redial'],
+] as const)('a %s %s waits before showing that a call is unavailable', async (mode, surface) => {
+  const boot = coldStart();
+  const file = mode === 'duress' ? 'tacendum-decoy.sqlite' : 'tacendum.sqlite';
+  seedThread(boot, 'account-ben', file);
+  boot.crypto.__keychain.set('lock.enabled', '1');
+  boot.crypto.__keychain.set('lock.passcode', '123456');
+  boot.crypto.__keychain.set('tacendum.alwaysRelay', '1');
+  const rn = require('react-native') as typeof import('react-native');
+  const announce = rn.AccessibilityInfo.announceForAccessibilityWithOptions as jest.Mock;
+  const api = require('../src/api') as typeof import('../src/api');
+  let failRelay!: (err: Error) => void;
+  const fetchCredentials = jest.spyOn(api, 'apiTurnCredentials').mockReturnValue(
+    new Promise((_, reject) => { failRelay = reject; }),
+  );
+  const tree = await boot.render();
+  await enterCode(boot, tree, [...(mode === 'duress' ? '654321' : '123456')]);
+  expect(boot.session.mode).toBe(mode);
+  let dial: () => Promise<void>;
+  if (surface === 'thread') {
+    await press(boot, tree, 'chat-account-ben');
+    dial = () => press(boot, tree, 'start-call-audio');
+  } else {
+    jest.spyOn(boot.db, 'listAllCalls').mockResolvedValue([{
+      cid: 'previous-call', peerId: 'account-ben', direction: 'out', kind: 'audio',
+      state: 'ended', reason: 'decline', startedAt: 100, endedAt: 200,
+      connectedAt: null, lastSeenAt: 200, missed: 0,
+    }]);
+    await boot.renderer.act(async () => {
+      tree.root.find(n => n.props.active === 'chats' && typeof n.props.onSelect === 'function')
+        .props.onSelect('calls');
+    });
+    dial = async () => {
+      await boot.renderer.act(async () => {
+        tree.root.find(n => typeof n.type !== 'string' &&
+          n.props.accessibilityLabel === 'Audio call Ben' && typeof n.props.onPress === 'function')
+          .props.onPress();
+      });
+    };
+  }
+  const refusalId = surface === 'thread' ? 'thread-call-refusal' : 'calls-refusal';
+  const native = jest.requireMock('tacendum-call') as { requestPermissions: jest.Mock };
+  jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+  try {
+    await dial();
+    await dial();
+    expect(native.requestPermissions).toHaveBeenCalledTimes(1);
+    expect(fetchCredentials).toHaveBeenCalledTimes(mode === 'duress' ? 0 : 1);
+    await boot.renderer.act(async () => { await jest.advanceTimersByTimeAsync(5_999); });
+    expect(tree.root.findAllByProps({ testID: refusalId })).toHaveLength(0);
+    await boot.renderer.act(async () => {
+      if (mode === 'real') failRelay(new Error('relay unavailable'));
+      await jest.advanceTimersByTimeAsync(1);
+    });
+    expectCallRefusal(tree, announce, 'Couldn’t start the call. Check your connection and try again.', refusalId);
+    expect(tree.root.findAllByProps({ testID: 'call-open-settings' })).toHaveLength(0);
+    if (mode === 'duress') {
+      expect(boot.sqlite.opened).not.toContain('tacendum.sqlite');
+      expect(boot.ws.calls.start).not.toHaveBeenCalled();
+      expect(boot.fetchMock).not.toHaveBeenCalled();
+    }
+  } finally {
+    jest.useRealTimers();
+  }
+}, 20_000);
 
 /** The rows a decoy (or real) workspace must answer with so `initSchema`'s
  * destructive-rebuild probe does not decide the file is an old shape and
@@ -380,6 +829,9 @@ afterEach(async () => {
   globalThis.fetch = realFetch;
 });
 
+// The first test in this file pays for the first load of the whole app
+// module, which on a busy machine takes far longer than jest's default
+// five seconds; the timeout says so, and nothing about the start changes.
 test('a cold start behind the lock screen opens no workspace and says nothing on the wire', async () => {
   const boot = coldStart();
   boot.crypto.__keychain.set('lock.enabled', '1');
@@ -400,7 +852,7 @@ test('a cold start behind the lock screen opens no workspace and says nothing on
   // account's bearer token, so a PUT here is this device telling the server
   // who owns it before anyone has proved they are that person.
   expect(boot.fetchMock).not.toHaveBeenCalled();
-});
+}, 60_000);
 
 test('a duress unlock from cold opens the decoy FIRST and never registers a push token', async () => {
   const boot = coldStart();
@@ -741,18 +1193,19 @@ test('a press INSIDE the real unlock arm after a duress session reaches the real
     release = resolve;
   });
   let held = false;
-  const write = boot.crypto.writeSharedState.getMockImplementation()!;
-  boot.crypto.writeSharedState.mockImplementation(async (name: string, value: string) => {
+  const remove = boot.crypto.deleteSharedState.getMockImplementation()!;
+  boot.crypto.deleteSharedState.mockImplementation(async (name: string) => {
     if (!held && name === 'previews-armed') {
       held = true;
       await parked;
     }
-    return write(name, value);
+    return remove(name);
   });
   const decoyBefore = sqlAgainst(boot.sqlite, 'tacendum-decoy.sqlite').length;
   const realBefore = sqlAgainst(boot.sqlite, 'tacendum.sqlite').length;
 
   await enterCode(boot, tree, ['1', '2', '3', '4', '5', '6']);
+  expect(held).toBe(true);
   boot.call.emit('callKitEnd', { cid: SID });
   await settle(boot);
   release();
@@ -1515,6 +1968,67 @@ test('a duress unlock after a boot-time status rejection behaves exactly like an
   expect(boot.ws.calls.start).not.toHaveBeenCalled();
   expect(pushTokenCalls(boot.fetchMock)).toEqual([]);
   expect(housekeeping(boot.sqlite, 'tacendum-decoy.sqlite')).toHaveLength(3);
+});
+
+/** The three values earlier builds kept for the writing assistant, by the
+ * names the launch purge deletes. */
+const RETIRED_AI_KEYS = ['aiWriting.openai', 'aiWriting.anthropic', 'aiWriting.external'];
+
+test('a cold boot whose lock.status read rejects still tries to delete all three retired AI keys, and ends locked with nothing opened', async () => {
+  // One unreadable lock value must not spare three values that can each be
+  // deleted on their own. The boot still fails closed: locked, no workspace,
+  // nothing on the wire.
+  const boot = coldStart();
+  boot.crypto.__keychain.set('lock.enabled', '1');
+  boot.crypto.__keychain.set('lock.passcode', '123456');
+  for (const key of RETIRED_AI_KEYS) boot.crypto.__keychain.set(key, 'left-by-old-build');
+  seedWorkspace(boot.sqlite, 'tacendum.sqlite', REAL_ULID);
+  sealLockEnabledRead(boot);
+
+  const tree = await boot.render();
+  await settle(boot);
+
+  const deleted = boot.crypto.deleteSecret.mock.calls.map(c => String(c[0]));
+  expect(deleted.filter(key => RETIRED_AI_KEYS.includes(key))).toEqual(RETIRED_AI_KEYS);
+  for (const key of RETIRED_AI_KEYS) expect(boot.crypto.__keychain.has(key)).toBe(false);
+  expect(
+    tree.root.findAllByProps({ testID: 'lock-screen' }).length,
+  ).toBeGreaterThan(0);
+  expect(boot.sqlite.opened).toHaveLength(0);
+  expect(boot.ws.calls.start).not.toHaveBeenCalled();
+  expect(boot.fetchMock).not.toHaveBeenCalled();
+});
+
+test('a switch to duress during that purge begins no further delete in secure storage', async () => {
+  const boot = coldStart();
+  boot.crypto.__keychain.set('lock.enabled', '1');
+  boot.crypto.__keychain.set('lock.passcode', '123456');
+  for (const key of RETIRED_AI_KEYS) boot.crypto.__keychain.set(key, 'left-by-old-build');
+  seedWorkspace(boot.sqlite, 'tacendum.sqlite', REAL_ULID);
+  sealLockEnabledRead(boot);
+  // Each delete records the session it began in; the first one ends with
+  // the session in duress.
+  const begun: Array<[string, string]> = [];
+  boot.crypto.deleteSecret.mockImplementation(async (key: string) => {
+    begun.push([key, boot.session.mode]);
+    if (key === RETIRED_AI_KEYS[0]) boot.session.setMode('duress');
+    boot.crypto.__keychain.delete(key);
+  });
+
+  const tree = await boot.render();
+  await settle(boot);
+
+  expect(begun.filter(([key]) => RETIRED_AI_KEYS.includes(key))).toEqual([
+    [RETIRED_AI_KEYS[0], 'real'],
+  ]);
+  expect(begun.filter(([, mode]) => mode !== 'real')).toEqual([]);
+  expect(boot.crypto.__keychain.has(RETIRED_AI_KEYS[1]!)).toBe(true);
+  expect(boot.crypto.__keychain.has(RETIRED_AI_KEYS[2]!)).toBe(true);
+  expect(
+    tree.root.findAllByProps({ testID: 'lock-screen' }).length,
+  ).toBeGreaterThan(0);
+  expect(boot.sqlite.opened).toHaveLength(0);
+  expect(boot.fetchMock).not.toHaveBeenCalled();
 });
 
 test('a launch that dies into its landing decision still fails closed when THAT status read rejects', async () => {

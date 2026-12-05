@@ -57,7 +57,10 @@ import javax.crypto.spec.GCMParameterSpec
  *   tmp/<key>      in-flight atomic writes (renamed into values/)
  * The tmp/ subdirectory exists because the key alphabet admits '.', so ANY
  * sibling suffix scheme would itself be a readable key name; a separate
- * directory can never collide with a value.
+ * directory can never collide with a value. A write that a crash
+ * interrupted can leave a sealed value staged at tmp/<key>, so `delete`
+ * removes both files; it never touches the Keystore key, which every other
+ * value still needs.
  */
 class SecretStore
 /**
@@ -143,13 +146,21 @@ internal constructor(
     }
   }
 
-  /** Delete-of-absent is success — the relock/duress paths delete blind. */
+  /**
+   * Delete-of-absent is success — the relock/duress paths delete blind.
+   * Removes the value and any copy an interrupted write left staged, under
+   * the same lock `set` writes under, so no write can land between the two.
+   */
   @Throws(IOException::class)
   fun delete(key: String) {
     requireValidKey(key)
     synchronized(lock) {
       val file = File(valuesDir, key)
       if (file.isFile && !file.delete()) {
+        throw IOException("secret delete failed")
+      }
+      val staged = File(tmpDir, key)
+      if (staged.isFile && !staged.delete()) {
         throw IOException("secret delete failed")
       }
     }

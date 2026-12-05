@@ -29,6 +29,9 @@ output/
 # stray tooling temp files
 _tmp_*
 .playwright-mcp/
+# watchman leaves zero-byte cookies under app/ when a jest run is cut short;
+# an untracked file under app/ blocks the iOS archive script.
+.watchman-cookie-*
 
 # Secrets must never reach the remote. None are tracked, and these patterns
 # are here so an accident stays local:

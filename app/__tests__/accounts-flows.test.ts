@@ -831,7 +831,7 @@ describe('every identifier write invalidates the cached account state (fix/usern
   });
 });
 
-/* ── the gate pass (2026-10-08): the daily 429, the shared pacing ledger,
+/* ── the daily 429, the shared pacing ledger,
  *    refusals that drop the cache, the downgrade's username rows ───────── */
 
 /** A verified email row, as this device records one after an attach. */
@@ -846,7 +846,7 @@ function attachedRow(): db.AccountIdentifierRow {
   };
 }
 
-describe('the gate pass: the request step tells the DAY’s allowance from the minute’s burst by Retry-After', () => {
+describe('the request step tells the DAY’s allowance from the minute’s burst by Retry-After', () => {
   it('a 429 whose Retry-After is longer than the burst window is rate_limited_today; seconds, or no header, stay rate_limited', async () => {
     const outcomes: Array<[number | null, string]> = [];
     for (const retryAfter of [7_200, 61, 60, 30, null]) {
@@ -873,7 +873,7 @@ describe('the gate pass: the request step tells the DAY’s allowance from the m
   });
 });
 
-describe('the gate pass: the email legs draw the shared identifier-route window, so they count in its pacing ledger', () => {
+describe('the email legs draw the shared identifier-route window, so they count in its pacing ledger', () => {
   beforeEach(() => accountsUsername.clearIdentifierRoutePacing());
   afterEach(() => accountsUsername.clearIdentifierRoutePacing());
 
@@ -893,7 +893,7 @@ describe('the gate pass: the email legs draw the shared identifier-route window,
   });
 });
 
-describe('the gate pass: a REFUSED request-code, consent or remove drops the cached account state (a sibling changed it)', () => {
+describe('a REFUSED request-code, consent or remove drops the cached account state (a sibling changed it)', () => {
   const wire = (ledger: number[]): IdentifierStateDeps => ({
     api: {
       identifierState: async () => {
@@ -952,7 +952,7 @@ describe('the gate pass: a REFUSED request-code, consent or remove drops the cac
   });
 });
 
-describe('the gate pass: the downgrade takes the username rows with it where a ceremonial group dissolved', () => {
+describe('the downgrade takes the username rows with it where a ceremonial group dissolved', () => {
   function withUsernameRows(group: { groupId: string; rosterEpoch: number } | null) {
     const made = fakeDeps();
     const cleared: string[] = [];

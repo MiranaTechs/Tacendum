@@ -126,6 +126,52 @@ test('a file renders as a named card, a location as a card — never raw JSON', 
   expect(text).not.toContain('37.33182');
 });
 
+test.each(['present_failed', 'busy'])('a refused document preview (%s) offers another tap', async code => {
+  const instance = sqlite.instances.get('tacendum.sqlite')!;
+  const base = instance.execute.getMockImplementation()!;
+  instance.execute.mockImplementation(async (sql: string, params?: unknown) => {
+    if (sql.includes('FROM attachments')) {
+      return { rows: [{ msgId: FILE_IN.msgId, direction: 'in', state: 'ready', dataB64: 'eA==', b64len: 4 }] };
+    }
+    return base(sql, params);
+  });
+  const { previewFile } = jest.requireMock('tacendum-attach') as { previewFile: jest.Mock };
+  previewFile.mockClear().mockRejectedValueOnce(Object.assign(new Error('native detail'), { code }));
+  const tree = await renderThread();
+  try {
+    const card = () => tree.root.findAll(
+      node => typeof node.props.accessibilityLabel === 'string' &&
+        node.props.accessibilityLabel.startsWith('Document, lease-agreement.pdf,') && node.props.onPress,
+    )[0]!;
+    await ReactTestRenderer.act(async () => card().props.onPress());
+    expect(previewFile).toHaveBeenCalledWith('eA==', 'lease-agreement.pdf');
+    expect(renderedText(tree)).toContain('Tap to retry');
+    expect(renderedText(tree)).not.toContain('native detail');
+
+    await ReactTestRenderer.act(async () => card().props.onPress());
+    expect(previewFile).toHaveBeenCalledTimes(2);
+    expect(renderedText(tree)).not.toContain('Tap to retry');
+  } finally {
+    await ReactTestRenderer.act(() => tree.unmount());
+  }
+});
+
+test('a refused document picker reaches the existing document error', async () => {
+  const { pickDocument } = jest.requireMock('tacendum-attach') as { pickDocument: jest.Mock };
+  pickDocument.mockRejectedValueOnce(Object.assign(new Error('native detail'), { code: 'present_failed' }));
+  const tree = await renderThread();
+  try {
+    const plus = tree.root.findAllByProps({ testID: 'composer-attach' }).find(n => n.props.onPress)!;
+    await ReactTestRenderer.act(async () => plus.props.onPress());
+    const document = tree.root.findAllByProps({ testID: 'attach-document' }).find(n => n.props.onPress)!;
+    await ReactTestRenderer.act(async () => document.props.onPress());
+    expect(renderedText(tree)).toContain('The document wasn’t sent. Check your connection and try again.');
+    expect(renderedText(tree)).not.toContain('native detail');
+  } finally {
+    await ReactTestRenderer.act(() => tree.unmount());
+  }
+});
+
 test('the location card opens Apple Maps and fetches nothing itself', async () => {
   const { Linking } = require('react-native');
   const spy = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);

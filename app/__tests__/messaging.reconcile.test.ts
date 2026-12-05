@@ -140,6 +140,7 @@ beforeEach(() => {
   for (const [name, value] of [
     ['getChat', undefined],
     ['getGroup', null],
+    ['putAttachment', true],
     ['hasSeen', false],
     ['getMessage', null],
     ['listOutbox', []],

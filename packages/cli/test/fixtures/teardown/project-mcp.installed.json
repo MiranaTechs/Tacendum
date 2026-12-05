@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "tacendum": {
+      "command": "@@NODE@@",
+      "args": [
+        "@@ENTRY@@",
+        "mcp",
+        "--account",
+        "fixture-one"
+      ]
+    }
+  }
+}

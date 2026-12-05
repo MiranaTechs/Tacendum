@@ -1,5 +1,6 @@
+import { linkMessageNotice, removeMessageNotice, removeMessageWake } from './notificationCleanup';
+import { AppState, Platform } from 'react-native';
 import {
-  CONSENT_MAX_EDGES,
   MAX_ATTACHMENT_BYTES,
   MAX_PAYLOAD_B64_LENGTH,
   encodeCallEnvelope,
@@ -12,7 +13,6 @@ import {
   type GroupSibling,
   type MsgFrame,
   type PrekeyBundle,
-  type StreamEditEnvelope,
   type TypingMsgFrame,
 } from '@tacendum/shared';
 import {
@@ -68,7 +68,6 @@ import { syncBadge } from './badge';
 import { publishBlockedPeers, publishPeerNames, publishSelfId } from './nse';
 import {
   apiConsentDelete,
-  apiConsentWrite,
   apiCreateAttachment,
   apiGetAttachmentUrl,
   apiGetPrekeyBundle,
@@ -94,7 +93,9 @@ import { FileEnvelope,
   VOICE_MAX_SECONDS,
   encodeEnvelope,
   aiOriginOf,
+  declaresReservedCarrier,
   isCarrierEnvelope,
+  isReservedCarrierBody,
   MAX_READ_IDS,
   mentionWho,
   parseEnvelope,
@@ -134,6 +135,7 @@ import {
 import { buildDeviceLegs, deviceFanoutTargets, type DeviceFanoutDeps } from './deviceFanout';
 import {
   chimeForArrival,
+  focusedConversation,
   loadMessageSound,
   noteTransportOpen,
 } from './messageSound';
@@ -149,8 +151,7 @@ import {
   suspendReauth,
 } from './reauth';
 import { session } from './session';
-import { streamEdits } from './streamEdits';
-import { WsClient, type WsState } from './ws';
+import { WsClient, type WsAuthOutcome, type WsState } from './ws';
 
 /**
  * Messaging core: session bootstrap on first send,
@@ -387,6 +388,7 @@ function isGroupEnvelope(envelope: Envelope): envelope is GroupEnvelope {
  * — never in the switch arms.
  */
 interface ContentContext {
+  parkedReplay?: boolean;
   gen: number;
   /** The frame's dispatch token (claimed at handleIncoming's synchronous
    * top) — what orders this frame's chat-line write among the line's
@@ -398,6 +400,10 @@ interface ContentContext {
   senderId: string;
   /** The frame's wire msgId: what is marked seen and acked. */
   wireMsgId: string;
+  /** How many wrappers `text` came out of: 0 for a one-to-one frame's own
+   * body, 1 for what a room message or device leg carried. The
+   * reserved-carrier rule allows no wrapper inside one. */
+  enclosingWrappers: 0 | 1;
   /** The local row key content addresses: the wire msgId in a 1:1,
    * `${authorId}.${m}` in a room. */
   rowMsgId: string;
@@ -425,6 +431,8 @@ interface ContentContext {
   spooled: boolean;
 }
 
+type AttachmentParent = Pick<db.MessageRow, 'msgId' | 'direction' | 'peerId' | 'body' | 'ts'>;
+
 /** Split a room content ref `${authorId}.${m}`. A ULID cannot
  * contain '.', so the first dot is unambiguous; anything else is not a room
  * ref and resolves to nothing. */
@@ -432,6 +440,13 @@ function splitRoomRef(ref: string): { authorId: string; m: string } | null {
   const dot = ref.indexOf('.');
   if (dot <= 0 || dot === ref.length - 1) return null;
   return { authorId: ref.slice(0, dot), m: ref.slice(dot + 1) };
+}
+
+/** The members a room's folded roster classes as AI agents. */
+function classedAgents(fold: ReturnType<typeof foldRoster>): string[] {
+  return Object.entries(fold.classes)
+    .filter(([, cls]) => cls === 'integration')
+    .map(([id]) => id);
 }
 
 /**
@@ -476,6 +491,56 @@ export class BlockedPeerError extends Error {
   constructor(message = 'blocked') {
     super(message);
     this.name = 'BlockedPeerError';
+  }
+}
+
+/**
+ * "This account is an AI agent one of your own devices recorded, so nothing
+ * new goes to it." Thrown at the one-to-one choke point (encryptAndEnqueue)
+ * before any prekey fetch, encryption or row; the silent paths (typing, read
+ * receipts, profile cards) return without throwing instead. Matched by
+ * `name`, for BlockedPeerError's reason.
+ */
+export class MachinePeerError extends Error {
+  constructor(message = 'this account is an AI agent; nothing new is sent to it') {
+    super(message);
+    this.name = 'MachinePeerError';
+  }
+}
+
+/**
+ * Someone picked to join a room cannot join it: at the moment of the change
+ * this app treats them as an AI agent (`agentIds` names them), or a record
+ * that decides it could not be read (`reason: 'unchecked'`, `agentIds`
+ * empty), so nobody was checked and nobody was added. Thrown by
+ * checkNewRoomMembers before applying or sending the change. The final
+ * check can run after a sequence number has been reserved.
+ * Matched by `name`, for BlockedPeerError's reason.
+ */
+export class RoomMemberRefusedError extends Error {
+  readonly reason: 'ai_agent' | 'unchecked';
+  readonly agentIds: readonly string[];
+  constructor(reason: 'ai_agent' | 'unchecked', agentIds: readonly string[] = []) {
+    super(
+      reason === 'ai_agent'
+        ? 'an AI agent cannot join a room'
+        : 'who can join this room could not be checked',
+    );
+    this.name = 'RoomMemberRefusedError';
+    this.reason = reason;
+    this.agentIds = [...agentIds];
+  }
+}
+
+/**
+ * The server withdrew a sharing grant but this device could not record that
+ * (stopSharingWithAgent). The account is still treated as an agent here
+ * until the record is written; trying again is safe. Matched by `name`.
+ */
+export class SharingNotRecordedError extends Error {
+  constructor(message = 'sharing stopped on the server but was not recorded here') {
+    super(message);
+    this.name = 'SharingNotRecordedError';
   }
 }
 
@@ -722,6 +787,24 @@ class MessagingService {
    */
   private blockedPeers = new Set<string>();
   /**
+   * The accounts one of this user's own devices holds a record of as an AI
+   * agent (db.listRecognisedAgents), by source. Nothing new is composed to
+   * them one-to-one, and their calls are declined without ringing. Loaded at
+   * start(), refreshed when a linked device's machine list arrives; an
+   * unreadable store leaves it empty, which sends as before.
+   */
+  private recognisedAgentIds = new Map<string, db.RecognisedAgentSource>();
+  /**
+   * Orders the changes to `recognisedAgentIds`. Every re-read takes a ticket
+   * when it starts and every change made here by hand takes one when it is
+   * made; a re-read's answer replaces the set only when no newer ticket has
+   * been applied, so a re-read that began before a linked device's machine
+   * list was merged in cannot take the merged accounts back out, and of two
+   * overlapping re-reads the older never overwrites the newer.
+   */
+  private recognisedTicket = 0;
+  private recognisedAppliedTicket = 0;
+  /**
    * The blocked-peers MIRROR (the App Group file the notification
    * extension and CallKit read) is known to be out of step with the database.
    * Set when a mirror write fails after the DB block committed; cleared when a
@@ -873,14 +956,19 @@ class MessagingService {
     ts: number,
     makePreview: () => Promise<string>,
     token: number = this.claimDispatchToken(),
-  ): Promise<void> {
+    sourceId?: string,
+  ): Promise<boolean> {
     const gen = this.generation;
     return this.runChatLine(convId, async () => {
       const preview = await makePreview();
-      if (this.stale(gen)) return;
-      if ((this.chatLineSeq.get(convId) ?? 0) > token) return;
+      if (this.stale(gen)) return false;
+      if ((this.chatLineSeq.get(convId) ?? 0) > token) return true;
+      const wrote = sourceId === undefined
+        ? await db.touchChat(convId, preview, ts)
+        : await db.touchChat(convId, preview, ts, sourceId);
+      if (wrote === false || this.stale(gen)) return false;
       this.chatLineSeq.set(convId, token);
-      await db.touchChat(convId, preview, ts);
+      return true;
     });
   }
 
@@ -892,16 +980,6 @@ class MessagingService {
   subscribe(listener: Listener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
-  }
-
-  /**
-   * Repaint after a debug fixture writes through db APIs. Production callers
-   * cannot use this as a second mutation path: release builds refuse it, and
-   * the dev hook separately requires the local target and real workspace.
-   */
-  debugNotifyForFixtures(): void {
-    if (!__DEV__) return;
-    this.notify();
   }
 
   /**
@@ -1063,6 +1141,7 @@ class MessagingService {
     if (!typingIndicatorsEnabled()) return;
     if (session.mode === 'duress') return;
     if (!maySendTo('typingState', this.blockStateFor(peerUserId))) return;
+    if (this.recognisedAgentIds.has(peerUserId)) return;
     if (!this.ws.isOpen) return;
     if (this.flushing) return; // Never contend with a live outbox flush.
     const pacer = this.typingPacer;
@@ -1143,7 +1222,16 @@ class MessagingService {
     }
   }
 
+  private connectionStartsRevoked = false;
+
+  /** Cancel pending starts and reconnects without closing the call's transport. */
+  revokeConnectionStarts(): void {
+    this.connectionStartsRevoked = true;
+    this.generation++;
+  }
+
   async start(selfUserId: string): Promise<void> {
+    if (this.connectionStartsRevoked) return;
     // Defense in depth: a duress session is
     // network-silent. App.tsx never calls start() in duress; if some future
     // path does, refuse rather than connect.
@@ -1151,8 +1239,10 @@ class MessagingService {
       throw new Error('messaging unavailable');
     }
     if (this.selfUserId === selfUserId && this.token) return; // already running
+    const gen = this.generation;
     this.selfUserId = selfUserId;
     const token = await getSecret(AUTH_TOKEN_KEY);
+    if (this.stale(gen)) return;
     if (!token) throw new Error('no auth token — register first');
     this.token = token;
     // Fresh per start(), empty at birth — see the field's comment for why an
@@ -1224,7 +1314,9 @@ class MessagingService {
     // between opening the socket and reading the table would be a window in
     // which a send to a changed identity slips through.
     try {
-      for (const id of await db.listIdentityChanged()) {
+      const changed = await db.listIdentityChanged();
+      if (this.stale(gen)) return;
+      for (const id of changed) {
         this.identityChanged.add(id);
       }
     } catch {
@@ -1238,12 +1330,19 @@ class MessagingService {
     // throws on listIdentityChanged must not also skip the block seed, or a
     // failure in the less serious feature would silently disable this one.
     try {
-      for (const id of await db.listBlockedPeers()) {
+      const blocked = await db.listBlockedPeers();
+      if (this.stale(gen)) return;
+      for (const id of blocked) {
         this.blockedPeers.add(id);
       }
     } catch {
       // Same posture: never fail boot over it.
     }
+    // The recorded AI agents, seeded before the socket opens for the block
+    // seed's reason, in their own try: a store that cannot answer leaves the
+    // set empty, and sending then behaves as it always did.
+    if (this.stale(gen)) return;
+    await this.refreshRecognisedAgents();
     // The durable partial-enforcement marker, read once so the UI
     // reflects a mirror a prior session could not write even before this
     // session's re-publish below reconciles it. Never fail boot over it.
@@ -1266,8 +1365,15 @@ class MessagingService {
     // reaches here and duress never does, which is exactly the "at init and
     // on every real unlock" rule the Keychain preferences get from App.tsx —
     // loaded before the socket can deliver anything, and never throws.
+    if (this.stale(gen)) return;
     await loadMessageSound();
-    await this.drainInbox();
+    if (this.stale(gen)) return;
+    await this.drainInbox(gen);
+    if (this.stale(gen)) return;
+    await this.replayPendingRoomTraffic(gen);
+    if (this.stale(gen)) return;
+    await this.sweepDisappearing().catch(() => undefined);
+    if (this.stale(gen)) return;
     // The drain may have imported unread messages, and at a cold launch no
     // AppState transition has fired yet — nothing else recomputes the icon
     // until the app is backgrounded. This also resets the extension's
@@ -1300,7 +1406,7 @@ class MessagingService {
     // The socket's disambiguation probe. It reads
     // `this.token` at call time rather than closing over `token`, so a
     // renewal that has already happened is the credential the probe checks.
-    this.ws.start(token, () => probeAndHeal(this.token), () => this.mintWsTicket());
+    this.ws.start(token, () => this.checkTransportAuth(gen), () => this.mintWsTicket(gen));
     // BACKGROUND DELIVERY, after the dial and never
     // before it: the foreground service is the permission to KEEP a socket,
     // not the thing that opens one, and starting it first would put
@@ -1450,15 +1556,26 @@ class MessagingService {
    * messages are inside.
    */
   async resume(): Promise<void> {
+    if (this.connectionStartsRevoked) return;
     if (!this.token || !this.selfUserId) return;
-    // Only a PAUSED session resumes. iOS fires inactive→active for Control
+    const gen = this.generation;
+    // Only a paused session reconnects. iOS fires inactive→active for Control
     // Center and the notification shade without any 'background' in between,
     // so an unguarded resume would dial a second socket over a live one.
-    if (!this.paused) return;
+    if (!this.paused) {
+      await this.replayPendingRoomTraffic(gen);
+      if (!this.stale(gen)) await this.sweepDisappearing().catch(() => undefined);
+      return;
+    }
     this.paused = false;
-    await this.drainInbox();
+    await this.drainInbox(gen);
+    if (this.stale(gen)) return;
+    await this.replayPendingRoomTraffic(gen);
+    if (this.stale(gen)) return;
+    await this.sweepDisappearing().catch(() => undefined);
+    if (this.stale(gen)) return;
     void syncBadge();
-    this.ws.start(this.token, () => probeAndHeal(this.token), () => this.mintWsTicket());
+    this.ws.start(this.token, () => this.checkTransportAuth(gen), () => this.mintWsTicket(gen));
   }
 
   /** A process-lifetime hook; callers own their idempotent disposer. */
@@ -1493,14 +1610,24 @@ class MessagingService {
    * never 404 — and a downgrade any middlebox could induce with a status code
    * is not a fallback, it is the defect with a trigger.
    */
-  private async mintWsTicket(): Promise<string | null> {
+  private async mintWsTicket(gen: number): Promise<string | null> {
     const bearer = this.token;
     if (!bearer) return null;
-    return apiWsTicket(bearer);
+    if (this.stale(gen)) throw new Error('messaging unavailable');
+    const ticket = await apiWsTicket(bearer);
+    if (this.stale(gen)) throw new Error('messaging unavailable');
+    return ticket;
+  }
+
+  private async checkTransportAuth(gen: number): Promise<WsAuthOutcome> {
+    if (this.stale(gen)) return { verdict: 'blip' };
+    const result = await probeAndHeal(this.token);
+    return this.stale(gen) ? { verdict: 'blip' } : result;
   }
 
   stop(): void {
     this.generation++;
+    this.connectionStartsRevoked = false;
     this.paused = false;
     // A busy-retry timer poking the store after a relock would race the next
     // workspace's own drain; the generation check inside the callback already
@@ -1541,11 +1668,7 @@ class MessagingService {
     // duress session must never inherit the real session's list, and vice
     // versa.
     this.blockedPeers.clear();
-    // The stream overlay is per-workspace memory under the same rules: a
-    // decoy session must not inherit the real session's half-written
-    // replies, and a continuation that survives the relock is refused by
-    // its generation before it can repaint (applyStreamEdit's guard).
-    streamEdits.clear();
+    this.recognisedAgentIds.clear();
     // The same rule, applied to the rest of the per-workspace state rather than
     // to one Set of it. `identityChanged` is re-seeded by start() from the
     // workspace that opens next, exactly as `blockedPeers` is; the other two
@@ -1611,6 +1734,60 @@ class MessagingService {
 
   /** Whether sending to this peer is currently blocked by an unaccepted
    * safety-number change. */
+  /** Which record makes `peerUserId` a recognised AI agent, if any. */
+  recognisedAgentSource(peerUserId: string): db.RecognisedAgentSource | undefined {
+    return this.recognisedAgentIds.get(peerUserId);
+  }
+
+  /**
+   * Re-read the recognised AI agents from the store. Never throws. Only a
+   * read that succeeded replaces the set: at start the set is empty, so a
+   * failed first read sends as before, and on a later refresh a failed read
+   * keeps the set this session already knew rather than emptying it. True
+   * when the set now matches the store; false when the read failed or a
+   * relock crossed it, so a caller that just changed one record can apply
+   * that one change itself.
+   */
+  async refreshRecognisedAgents(): Promise<boolean> {
+    const gen = this.generation;
+    const ticket = ++this.recognisedTicket;
+    let rows: Awaited<ReturnType<typeof db.listRecognisedAgents>>;
+    try {
+      rows = await db.listRecognisedAgents();
+    } catch {
+      // Never fail a boot or a sync over it.
+      return false;
+    }
+    // A relock crossed the read: the next workspace keeps its own set.
+    if (this.stale(gen)) return false;
+    // A newer re-read, or a change made here since this read began, has
+    // already set the set: this answer may predate it.
+    if (ticket < this.recognisedAppliedTicket) return false;
+    this.recognisedAgentIds = new Map(rows.map(r => [r.peerId, r.source]));
+    this.recognisedAppliedTicket = ticket;
+    return true;
+  }
+
+  /** Mark a change made to the recognised agents by hand as the newest. */
+  private noteRecognisedChange(): void {
+    this.recognisedAppliedTicket = ++this.recognisedTicket;
+  }
+
+  /**
+   * The accounts a linked device's machine list just committed, made
+   * recognised in this session at once — before the list is acknowledged,
+   * and whether or not the re-read that follows succeeds. A machine this
+   * device recorded itself stays recorded as its own.
+   */
+  private mergeSiblingMachines(agentIds: readonly string[]): void {
+    for (const id of agentIds) {
+      if (this.recognisedAgentIds.get(id) !== 'machine') {
+        this.recognisedAgentIds.set(id, 'sibling');
+      }
+    }
+    this.noteRecognisedChange();
+  }
+
   isPeerBlocked(peerUserId: string): boolean {
     return this.identityChanged.has(peerUserId);
   }
@@ -1638,6 +1815,7 @@ class MessagingService {
     // seeded and set by start()/the wire, both refused in duress), but it must
     // not become reachable by accident either.
     if (session.mode === 'duress') throw new Error('messaging unavailable');
+    const gen = this.generation;
     await db.setSafetyChecked(peerUserId, null);
     await db.setSafetyMismatch(peerUserId, null);
     // The PAIR record too: the id being accepted
@@ -1681,16 +1859,21 @@ class MessagingService {
     // human's review here IS the acceptance that ends the block-and-warn,
     // exactly the identityChanged contract the hold borrowed. The
     // roster-keyed block extension inside acceptPeerDevice still applies.
+    let acceptedDevice = false;
     try {
       for (const row of await db.listPeerDevices(peerUserId)) {
         if (row.state === 'pending') {
           await acceptPeerDevice(row.userId, this.peerDeviceDeps());
+          acceptedDevice = true;
         }
       }
     } catch {
       // The identity acceptance stands either way; the hold resurfaces on
       // the next frame if the row write failed.
     }
+    if (this.stale(gen)) return;
+    if (acceptedDevice) await this.replayPendingRoomTraffic(gen);
+    if (this.stale(gen)) return;
     // Accepting the change is what the room banner asked for: their future
     // legs send again, so the banner naming them comes down in every room. Messages skipped meanwhile are NOT re-sent — the
     // same accepted residual as the 1:1 pause.
@@ -1905,8 +2088,20 @@ class MessagingService {
     return mirrored;
   }
 
+  private captureSendFence(): () => void {
+    const sameSession = session.captureIdentity();
+    const gen = this.generation;
+    const sender = this.selfUserId;
+    return () => {
+      if (!sameSession() || this.stale(gen) || this.selfUserId !== sender) {
+        throw new Error('messaging not started');
+      }
+    };
+  }
+
   /** Send a text: ensure session (X3DH/PQXDH), encrypt, enqueue, flush. */
   async sendText(peerUserId: string, text: string): Promise<void> {
+    const assertCurrent = this.captureSendFence();
     // Above the duress branch: a blocked conversation writes no local echo
     // either, in either world.
     if (!maySendTo('message', this.blockStateFor(peerUserId))) {
@@ -1917,6 +2112,7 @@ class MessagingService {
       return;
     }
     await this.encryptAndEnqueue(peerUserId, text, { preview: text });
+    assertCurrent();
     void this.shareProfileWith(peerUserId);
   }
 
@@ -1930,18 +2126,15 @@ class MessagingService {
     body: string,
     preview: string | null,
     onEnqueued?: (msgId: string, ts: number) => Promise<void>,
+    timed = true,
   ): Promise<void> {
+    const assertCurrent = this.captureSendFence();
     const gen = this.generation;
     const msgId = await nextMsgId();
     const ts = Date.now();
-    if (this.stale(gen)) return;
-    // The SAME expiry the real path stamps. A decoy row is still a row in a
-    // room with a timer, and a decoy that outlives the setting is a decoy
-    // that stands out — the one thing a decoy must never do. (Document bytes
-    // and coordinates were the loudest version of this: they survived a
-    // sweep that took every text around them.)
-    const timer = (await db.getChat(peerId).catch(() => null))?.disappearSec ?? 0;
-    if (this.stale(gen)) return;
+    assertCurrent();
+    const timer = timed ? await this.localEchoTimer(peerId, assertCurrent) : 0;
+    assertCurrent();
     await db.insertMessage({
       msgId,
       peerId,
@@ -1951,12 +2144,32 @@ class MessagingService {
       status: 'sent',
       expiresAt: timer > 0 ? ts + timer * 1000 : null,
     });
+    assertCurrent();
+    if (timer > 0) this.scheduleExpirySweep(ts + timer * 1000, gen);
     if (preview !== null) {
       const line = preview;
       await this.touchChatOrdered(peerId, ts, async () => line);
     }
+    assertCurrent();
     await onEnqueued?.(msgId, ts);
+    assertCurrent();
     this.notify();
+  }
+
+  private async localEchoTimer(peerId: string, assertCurrent: () => void): Promise<number> {
+    const room = await db.getGroup(peerId);
+    assertCurrent();
+    if (!room) return (await db.getChat(peerId))?.disappearSec ?? 0;
+    const members = await db.listGroupMemberSlots(peerId);
+    assertCurrent();
+    return this.outgoingRoomTimer(peerId, foldRoster(room.ownerId, members, ownerOnlyPolicy));
+  }
+
+  private async outgoingRoomTimer(
+    groupId: string,
+    fold: ReturnType<typeof foldRoster>,
+  ): Promise<number> {
+    return effectiveDisappearSec(await db.listGroupSettingsSlots(groupId), fold, unconditionalPolicy);
   }
 
   // --- Rooms: the send path ------------------------
@@ -2009,43 +2222,30 @@ class MessagingService {
   }
 
   /**
-   * The mention-audience rule: the recipients of a room CONTENT (`grp.msg`)
-   * message, with every AGENT member this message does not @mention removed.
-   * The rule is per-agent, per-message: agent X keeps its leg iff the
-   * structured mention `who[]` names X; a HUMAN member always keeps its leg.
+   * The audience of a room CONTENT (`grp.msg`) message or room typing signal.
    *
-   * This is a SENDER DEFAULT, not a server rule — the honest ceiling the design
-   * states out loud: a modified co-member client can still send an agent
-   * anything the consent predicate allows, so the claim upgrades only to
-   * "by default, agents receive only messages that mention them", never to
-   * "provably". Because it is a default and not a refusal, a dropped agent is
-   * simply NOT a recipient: it never reaches the leg ledger, so it renders no
-   * failed/refused leg (that surface is the consent-refused case, where a
-   * leg was ATTEMPTED and the server refused — a different thing kept
-   * distinct here and in the tests).
+   * Every kind but one — text, mentions, replies, edits, reactions,
+   * screenshot notices, typing — reaches people only: the recipients with
+   * every agent of `roomAgentIdsFor` removed (the accounts this user's
+   * devices recorded as AI agents, the members the owner's roster classes as
+   * agents, and the members whose own messages here carried the AI marker).
    *
-   * ROSTER-CLASS fan-out does NOT come through here: `grp.new`, `grp.roster`,
+   * A RETRACTION (`del`) reaches exactly whom builds up to 34 sent it to,
+   * because it takes back words those builds delivered: it is decided with
+   * their agent set (this phone's machine records, the roster class and the
+   * AI-marked authors), every other member receives it, and of those agents
+   * it reaches the ones that may hold the words (`retractionAgents`). A
+   * tombstone carries an id and no words. Humans are never removed.
+   *
+   * This is a sender default, not a server rule: a modified co-member client
+   * can still send an agent anything. A dropped agent is simply not a
+   * recipient: it never reaches the leg ledger, so it renders no failed or
+   * refused leg. It only ever narrows who receives; it is never read on
+   * receive.
+   *
+   * Membership fan-out does NOT come through here: `grp.new`, `grp.roster`,
    * `grp.set`, `grp.del`, `grp.consent` and history relay all ride
-   * `fanOutMembership`. Those fan to the whole folded roster except for the
-   * ruled hold stance: after revocation it reaches human members and
-   * no recognized agent. Only non-mention `grp.msg` content legs to agents
-   * use the separate audience rule below.
-   *
-   * The agent set is the same three-signal set the consent surface reads
-   * (`handleGroupConsent`): the owner's adopted machines (`machine_peers`) ∪
-   * the room's AI-marked authors (`listRoomAgentAuthorIds`) ∪
-   * the fold's roster classes — the owner's authoritative write.
-   * The owner's client therefore excludes its own agents even before they
-   * speak, and since the roster class, so does every co-member's: exclusion
-   * no longer waits for the agent to have spoken. Humans are never here —
-   * class comes only from the owner's authority slot. A malicious owner's
-   * false mark costs a human, in that owner's room alone, the non-mention
-   * content and typing legs PLUS the unmentioned-target lifecycle carriers
-   * (edit/del/react — keepLifecycleAgents keeps an agent only for mentioned
-   * targets) and a spoofable consent stance line (the class opens the
-   * subject gate) — sender defaults and render facts, never a refusal, and
-   * the mislabel badges visibly on every member's roster (the corrected
-   * bound).
+   * `fanOutMembership`, so a removed agent still learns it was removed.
    */
   private async roomContentAudience(
     groupId: string,
@@ -2055,93 +2255,47 @@ class MessagingService {
   ): Promise<string[]> {
     // The fold is THE CALLER'S — both call sites hold `{ group, fold }` from
     // roomComposeGates immediately before this call, so the audience is
-    // computed against the exact roster the gates checked: one anchor read,
-    // one fold (a remediation — this used to re-read the anchor and
-    // re-fold off independently-timed reads, so the audience could in
-    // principle see a roster the gates never did).
-    const classed = Object.entries(fold.classes)
-      .filter(([, cls]) => cls === 'integration')
-      .map(([id]) => id);
-    const agentIds = new Set<string>([
-      ...(await db.listMachinePeers()),
-      ...(await db.listRoomAgentAuthorIds(groupId)),
-      ...classed,
-    ]);
-    // No agents in this room ⇒ nothing to prune, and no lookups worth doing.
-    if (agentIds.size === 0) return [...recipients];
-    // The agents this frame is ADDRESSED TO or OWNED BY; every OTHER agent's content leg is dropped. Humans have no
-    // id in `agentIds`, so the predicate never touches them.
-    const addressed = await this.roomAddressedAgents(body, agentIds);
-    return recipients.filter(id => !(agentIds.has(id) && !addressed.has(id)));
-  }
-
-  /**
-   * The agents a room CONTENT frame is ADDRESSED TO or OWNED BY — the
-   * "addressed-or-owned" rule, which broadened the pure
-   * @mention test. An agent keeps its content leg iff any one holds:
-   *   1. the body @MENTIONS it (`mentionWho` — the original rule); OR
-   *   2. REPLY-TO-CONTINUE: a `reply` whose composite ref names a row the agent
-   *      AUTHORED. This MIRRORS attend's trigger owner branch exactly — there
-   *      `ROOM_REF_RE.exec(ref)` with `ref[1] === selfUserId`; here the app's
-   *      own canonical splitter `splitRoomRef` (the one `resolveRevisionTarget`
-   *      and `resolveReactionTarget` already route revisions and reactions by)
-   *      with `authorId === agentId`. The critical leg: the owner
-   *      replies to Claude's message and it must reach Claude. OR
-   *   3. LIFECYCLE CARRIER (edit/del/react): the agent already RECEIVED the
-   *      TARGET message. "Received" is read CONSERVATIVELY off this phone's own
-   *      messages store — the target's mention set (and, for a reaction, its
-   *      author) — never re-derived. An agent whose only tie to the target was
-   *      a reply-to-continue is UNDER-included, never over-included: harmless
-   *      for a tombstone (no body) and safe for an edit (no leak).
-   *
-   * Ordinary non-mention chatter is still excluded; a HUMAN is never excluded.
-   */
-  private async roomAddressedAgents(
-    body: string,
-    agentIds: ReadonlySet<string>,
-  ): Promise<Set<string>> {
-    const keep = new Set<string>();
-    for (const id of mentionWho(body)) if (agentIds.has(id)) keep.add(id);
+    // computed against the exact roster the gates checked.
     const env = parseEnvelope(body);
-    if (!env) return keep; // bare text @mentions nobody (the loop added none)
-    if (env.tcm === 'reply') {
-      // Reply-to-continue: the agent that AUTHORED the replied-to row.
-      const target = splitRoomRef(env.ref);
-      if (target && agentIds.has(target.authorId)) keep.add(target.authorId);
-      return keep;
+    if (env?.tcm === 'del') {
+      // A retraction is decided with the agent set builds up to 34 used —
+      // this phone's machine records, the owner's roster class and the
+      // authors of AI-marked rows here — because that is the set that
+      // decided who received the words it takes back. An agent this phone
+      // knows only from a linked device's list or a sharing grant was a
+      // person to those builds and received every message, so it still
+      // receives every retraction.
+      const earlier = new Set<string>([
+        ...(await db.listMachinePeers()),
+        ...(await db.listRoomAgentAuthorIds(groupId)),
+        ...classedAgents(fold),
+      ]);
+      if (earlier.size === 0) return [...recipients];
+      const keep = await this.retractionAgents(env.ref, earlier);
+      return recipients.filter(id => !earlier.has(id) || keep.has(id));
     }
-    if (env.tcm === 'edit' || env.tcm === 'del' || env.tcm === 'react') {
-      await this.keepLifecycleAgents(env.tcm, env.ref, agentIds, keep);
-    }
-    return keep;
+    const agentIds = await this.roomAgentSet(groupId, fold);
+    return recipients.filter(id => !agentIds.has(id));
   }
 
   /**
-   * Lifecycle carriers. The agent received the TARGET iff the
-   * target row (looked up in THIS phone's own store by the ref) MENTIONED the
-   * agent — or, for a reaction, was AUTHORED by it. Safe defaults when the
-   * target is NOT found, the asymmetry the rule draws because the carriers
-   * differ in what they carry:
-   *   - del   : a tombstone carries NO body → INCLUDE (a redundant tombstone on
-   *             a row the agent never had is a harmless no-op).
-   *   - edit  : carries a NEW body → EXCLUDE (default-including would LEAK the
-   *             new words to an unmentioned agent).
-   *   - react : metadata only, but undeterminable target → EXCLUDE.
+   * Of `agentIds` — the agent set builds up to 34 used, as roomContentAudience
+   * passes it — the agents a room RETRACTION still reaches: the ones that may
+   * hold the words it takes back, exactly as those builds decided it. The
+   * target row is looked up in this phone's own store by the ref; the agents
+   * it mentioned keep the leg. When the ref cannot be split or the row is not
+   * here, every agent keeps it — a tombstone for a row an agent never had is
+   * a harmless no-op, while a missed one leaves words standing. fanOut
+   * computes the audience before sendDelete's onEnqueued tombstones the row,
+   * so the lookup still sees the original.
    */
-  private async keepLifecycleAgents(
-    kind: 'edit' | 'del' | 'react',
+  private async retractionAgents(
     ref: string,
     agentIds: ReadonlySet<string>,
-    keep: Set<string>,
-  ): Promise<void> {
-    const includeAll = (): void => {
-      for (const a of agentIds) keep.add(a);
-    };
+  ): Promise<Set<string>> {
+    const everyAgent = new Set(agentIds);
     const target = splitRoomRef(ref);
-    if (!target) {
-      if (kind === 'del') includeAll(); // undeterminable tombstone is harmless
-      return; // edit/react: EXCLUDE when undeterminable
-    }
+    if (!target) return everyAgent;
     // Direction in this phone's own store: my own rows are 'out', a co-member's
     // 'in' — the ref's author prefix decides, as resolveReactionTarget does.
     const direction = target.authorId === this.selfUserId ? 'out' : 'in';
@@ -2151,15 +2305,86 @@ class MessagingService {
     } catch {
       row = null;
     }
-    if (!row) {
-      if (kind === 'del') includeAll(); // harmless tombstone
-      return; // edit/react: EXCLUDE when the target cannot be resolved
-    }
+    if (!row) return everyAgent;
     const mentioned = new Set(mentionWho(row.body));
-    for (const a of agentIds) {
-      if (mentioned.has(a)) keep.add(a);
-      else if (kind === 'react' && row.authorId === a) keep.add(a);
+    return new Set([...agentIds].filter(id => mentioned.has(id)));
+  }
+
+  /**
+   * The AI agents of one room: the accounts this user's devices recorded as
+   * agents, the members the owner's roster classes as agents, and the
+   * members whose own messages in this room carried the AI marker. Empty for
+   * an id that is not a room. Throws when the room or a record it is decided
+   * from cannot be read, so no caller can take a failed read for a room with
+   * no agents. Used only to narrow who new composition reaches (content,
+   * typing, mention choices, call candidates).
+   */
+  async roomAgentIdsFor(groupId: string): Promise<Set<string>> {
+    const group = await db.getGroup(groupId);
+    if (!group) return new Set();
+    const fold = foldRoster(
+      group.ownerId,
+      await db.listGroupMemberSlots(groupId),
+      ownerOnlyPolicy,
+    );
+    return this.roomAgentSet(groupId, fold);
+  }
+
+  /**
+   * Check, at the moment of the change, that the people about to join a room
+   * may join it. Decided from records read now rather than from the list a
+   * picker showed earlier, because a linked device's machine list, a
+   * Disconnect or a room message can make someone an AI agent in between:
+   *
+   *  - every account one of this user's devices holds a record of as an AI
+   *    agent (db.listRecognisedAgents, read again here, and the set this
+   *    session already holds);
+   *  - for an existing room (`groupId`), that room's own AI agents as well
+   *    (roomAgentIdsFor: the roster class and the AI-marked authors).
+   *
+   * Throws RoomMemberRefusedError naming the agents, or with reason
+   * 'unchecked' when any of those records cannot be read: a failed read must
+   * never pass for "no agents here". This user is never checked. A new room
+   * passes `null`; an Add passes the room. Removing someone and leaving never
+   * come through here, so both keep working whatever the records say.
+   * Callers run it before they reserve a sequence number or apply anything;
+   * fanOutMembership asks again immediately before its apply.
+   */
+  async checkNewRoomMembers(
+    groupId: string | null,
+    memberIds: readonly string[],
+  ): Promise<void> {
+    const joining = [...new Set(memberIds)].filter(id => id !== this.selfUserId);
+    if (joining.length === 0) return;
+    let agents: Set<string>;
+    try {
+      agents = new Set<string>([
+        ...(await db.listRecognisedAgents()).map(agent => agent.peerId),
+        ...this.recognisedAgentIds.keys(),
+      ]);
+      if (groupId !== null) {
+        if (!(await db.getGroup(groupId))) throw new Error('no such room');
+        for (const id of await this.roomAgentIdsFor(groupId)) agents.add(id);
+      }
+    } catch {
+      throw new RoomMemberRefusedError('unchecked');
     }
+    const refused = joining.filter(id => agents.has(id));
+    if (refused.length > 0) throw new RoomMemberRefusedError('ai_agent', refused);
+  }
+
+  private async roomAgentSet(
+    groupId: string,
+    fold: ReturnType<typeof foldRoster>,
+  ): Promise<Set<string>> {
+    return new Set<string>([
+      // Read from the store on every call, as builds up to 34 did, so a
+      // machine recorded since start() is never missed here.
+      ...(await db.listMachinePeers()),
+      ...this.recognisedAgentIds.keys(),
+      ...(await db.listRoomAgentAuthorIds(groupId)),
+      ...classedAgents(fold),
+    ]);
   }
 
   /**
@@ -2171,13 +2396,8 @@ class MessagingService {
    *
    * Gate order, and why it is this order:
    *
-   *  1. DURESS, its own explicit local-only seam mirroring `localEcho`: one
-   *     decoy row, nothing on the wire (the duress rule wants the
-   *     seam stated, not inherited from start()'s refusal). Above every
-   *     other gate, DELIBERATELY unlike sendText (whose block gate outranks
-   *     its duress branch): the gates below read the ROSTER, and a duress
-   *     session must not fold even the decoy's slot tables to decide
-   *     whether to fake a send — the decoy row lands unconditionally.
+   *  1. DURESS writes only a local echo. Its timer comes from the active
+   *     workspace's Room settings, without sending any membership legs.
    *  2. BLOCK, above everything else and before ANY allocation: a
    *     room containing someone you blocked is READ-ONLY. Sending around
    *     them is not offered, because omitting a member silently is itself
@@ -2207,6 +2427,7 @@ class MessagingService {
       onEnqueued?: (msgId: string, ts: number) => Promise<void>;
     } = {},
   ): Promise<{ localMsgId: string; skipped: string[] }> {
+    const assertCurrent = this.captureSendFence();
     // The DEFAULT resolves names (the mentions contract): retrySend re-fans a
     // STORED mention envelope with no preview — the original send passed its
     // own resolved words, the retry only holds the wire body — and a
@@ -2215,7 +2436,8 @@ class MessagingService {
     const preview =
       opts.preview !== undefined
         ? opts.preview
-        : (await this.previewWithNames(body)) || null;
+        : (await this.previewWithNames(body, assertCurrent)) || null;
+    assertCurrent();
     if (session.mode === 'duress') {
       let echoed = '';
       await this.localEcho(groupId, body, preview, async (id, ts) => {
@@ -2231,11 +2453,12 @@ class MessagingService {
     const selfId = this.selfUserId;
 
     const { group, fold } = await this.roomComposeGates(groupId);
-    // The CONTENT audience. An AGENT member this
-    // message does not @mention is dropped HERE, before the skip split, so
-    // it is never a recipient of this sealed copy — not a skipped leg, not a
-    // failed leg, simply absent (the clean-exclusion the paragraph draws,
-    // distinct from the consent-refused leg). Human legs are untouched.
+    // The CONTENT audience. An agent member is dropped HERE, before the skip
+    // split — every agent for every kind except a retraction, which still
+    // reaches the agents that may hold its words (roomContentAudience) — so
+    // it is never a recipient of this sealed copy: not a skipped leg, not a
+    // failed leg, simply absent. Human legs are untouched.
+    assertCurrent();
     const recipients = await this.roomContentAudience(
       groupId,
       body,
@@ -2250,13 +2473,20 @@ class MessagingService {
       (this.identityChanged.has(memberId) ? skipped : sendable).push(memberId);
     }
 
+    // Read the Room's expiry before reserving any outgoing sequence.
+    assertCurrent();
+    const timer = await this.outgoingRoomTimer(groupId, fold);
+
     // Allocations — only past every gate. `m` is the group-message id, minted
     // ONCE for all legs: it rides INSIDE the ciphertext, so a
     // time-ordered ULID is fine here; rule 19 binds the WIRE ids below, which
     // all come from randomMsgId.
+    assertCurrent();
     const sq = await db.reserveGroupSeq(groupId, 'msg');
+    assertCurrent();
     const m = await nextMsgId();
     const localMsgId = `${selfId}.${m}`;
+    assertCurrent();
     const rd = await composeRosterDigest(group.ownerId, fold.members, sha256);
     const wrapper = encodeEnvelope({
       tcm: 'grp.msg',
@@ -2270,21 +2500,13 @@ class MessagingService {
     // isCarrierEnvelope recurses through grp.msg into `b`, so a group
     // reaction inherits notify:false with no caller remembering a flag.
     const notify = !isCarrierEnvelope(wrapper);
-    // My own copy's expiry, from the room's folded minimum — the
-    // same clock-starts-at-send rule as a 1:1 send.
-    const timer = effectiveDisappearSec(
-      await db.listGroupSettingsSlots(groupId),
-      fold,
-      unconditionalPolicy,
-    );
-
     const legs: db.FanoutLeg[] = [];
     for (const memberId of sendable) {
       // A relock mid-fan-out must not let a leg write into the other
       // workspace (the quiesce row): checked per LEG, and because every
       // row lands in the single transaction below, a stale abort here leaves
       // nothing partial anywhere.
-      if (this.stale(gen)) throw new Error('messaging not started');
+      assertCurrent();
       // Defence in depth behind gate 2: a block that landed mid-compose
       // aborts the whole fan-out while nothing has been written yet.
       if (!maySendTo('groupMessage', this.blockStateFor(memberId))) {
@@ -2292,9 +2514,12 @@ class MessagingService {
       }
       try {
         if (!(await hasSession(memberId))) {
+          assertCurrent();
           const bundle = await apiGetPrekeyBundle(this.token, memberId);
+          assertCurrent();
           await processPreKeyBundle(bundle, selfId);
         }
+        assertCurrent();
         const { msgType, payload } = await encryptText(
           selfId,
           memberId,
@@ -2320,6 +2545,7 @@ class MessagingService {
           notify,
         });
       } catch (err) {
+        assertCurrent();
         if (isIdentityChangeError(err)) {
           // Gate 3's mid-compose twin: the change surfaced by THIS encrypt.
           // Skip that member only — the room does not pause.
@@ -2353,7 +2579,7 @@ class MessagingService {
     // uniform shuffle for free, from bytes already paid for.
     legs.sort((a, b) => (a.msgId < b.msgId ? -1 : a.msgId > b.msgId ? 1 : 0));
 
-    if (this.stale(gen)) throw new Error('messaging not started');
+    assertCurrent();
     const ts = Date.now();
     await db.enqueueOutgoingFanout(
       {
@@ -2369,21 +2595,26 @@ class MessagingService {
       },
       legs,
     );
+    assertCurrent();
+    if (timer > 0) this.scheduleExpirySweep(ts + timer * 1000, gen);
     // The side-effect seam, exactly where encryptAndEnqueue runs it: after
     // the commit (the row exists, the legs are durable) and before the first
     // flush below (the bytes exist by the time the wire can move).
     await opts.onEnqueued?.(localMsgId, ts);
     // Settles the degenerate ledgers in one place (every leg pre-failed, or
     // none sendable) instead of special-casing them above.
+    assertCurrent();
     await db.aggregateFanoutStatus(localMsgId);
     // Recorded only once the others' legs are durably queued: a banner that
     // said "not receiving" while an earlier throw meant NOBODY was receiving
     // would be false.
+    assertCurrent();
     if (skipped.length > 0) this.recordSkipped(groupId, skipped);
     if (preview !== null) {
       const line = preview;
       await this.touchChatOrdered(groupId, ts, async () => line);
     }
+    assertCurrent();
     this.notify();
     await this.flushPending();
     return { localMsgId, skipped };
@@ -2503,18 +2734,14 @@ class MessagingService {
     const announce = envelope.tcm !== 'grp.del' && !isTranscript;
 
     if (session.mode === 'duress') {
-      // The explicit seam, mirroring fanOut's: the apply runs against the
-      // decoy workspace (conn() already points there), the announcement lands
-      // as a decoy row, and NOTHING touches the wire. Above every other gate,
-      // exactly as fanOut: a duress session must not fold slot tables to
-      // decide whether to fake a send.
+      // Apply and announce locally. Membership notices do not expire with messages.
       const proceed = opts.apply ? await opts.apply() : true;
       if (!proceed) return null;
       let echoed: string | null = null;
       if (announce) {
         await this.localEcho(groupId, body, previewFor(body) || null, async id => {
           echoed = id;
-        });
+        }, false);
       }
       return { localMsgId: echoed, skipped: [], failed: [] };
     }
@@ -2587,17 +2814,11 @@ class MessagingService {
       // member, so a newcomer's very first fold already knows the room's
       // machines. A non-owner's snapshot claims nothing — their write never
       // counts, and the class is the owner's statement or nobody's.
+      // The claims the room already holds are carried, so a newcomer learns
+      // which members are agents; the member being added is never classed.
       const inviteIc =
         selfId === group.ownerId
-          ? inviteMs
-              .filter(
-                id =>
-                  fold!.classes[id] === 'integration' ||
-                  (envelope.tcm === 'grp.roster' &&
-                    envelope.c === 'integration' &&
-                    id === inviteTarget),
-              )
-              .sort()
+          ? inviteMs.filter(id => fold!.classes[id] === 'integration').sort()
           : [];
       inviteBody = encodeEnvelope({
         tcm: 'grp.new',
@@ -2630,6 +2851,29 @@ class MessagingService {
       }
     }
 
+    // The people this write brings in, checked once more against records read
+    // now, BEFORE the apply: someone picked as a person may have become an AI
+    // agent here since the picker was drawn, and an addition sent to phones
+    // on earlier builds would carry them in unclassed. A new room's members,
+    // or the one member an Add names; a removal, a leave and my own rejoin
+    // bring nobody in, so nothing here can stop them.
+    const joining =
+      envelope.tcm === 'grp.new'
+        ? envelope.ms.filter(id => id !== selfId)
+        : envelope.tcm === 'grp.roster' &&
+            envelope.s === 'in' &&
+            envelope.m !== selfId &&
+            (fold === null || verdictFor(fold, envelope.m) !== 'in')
+          ? [envelope.m]
+          : [];
+    if (joining.length > 0) {
+      await this.checkNewRoomMembers(
+        envelope.tcm === 'grp.new' ? null : groupId,
+        joining,
+      );
+      if (this.stale(gen)) throw new Error('messaging not started');
+    }
+
     // THE APPLY — under the same serialisation as the inbound apply path, so
     // a roster frame arriving mid-action cannot interleave its load/persist
     // with ours. False means declined or stale: nothing announced, nothing
@@ -2643,18 +2887,18 @@ class MessagingService {
     // its courtesy announcement goes to the HUMAN audience only. Keep the
     // full `recipients` set through the pre-apply block gate above — a hold
     // must not become a private exception to a read-only room — then narrow
-    // only the legs minted for this one envelope. The agent set is the same
-    // three-signal union used by roomContentAudience and the consent subject gate;
-    // `envelope.a` is included defensively even if this phone has not learned
-    // its class yet. Share and every other kind still fan to the complete
-    // folded roster.
+    // only the legs minted for this one envelope. The agent set is the room's
+    // whole agent set (`roomAgentIdsFor`: every account this user's devices
+    // recorded as an agent, a live sharing grant included, plus the roster
+    // class and the AI-marked authors here), so no agent this phone knows of
+    // hears another agent's hold. `envelope.a` is included defensively even
+    // if this phone has not learned its class yet. Share and every other kind
+    // still fan to the complete folded roster.
     let audience = recipients;
     if (envelope.tcm === 'grp.consent' && envelope.s === 'hold') {
       const agentIds = new Set<string>([
         envelope.a,
-        ...(await db.listMachinePeers()),
-        ...(await db.listRoomAgentAuthorIds(groupId)),
-        ...(fold?.members.filter(id => fold.classes[id] === 'integration') ?? []),
+        ...(fold ? await this.roomAgentSet(groupId, fold) : []),
       ]);
       audience = recipients.filter(memberId => !agentIds.has(memberId));
     }
@@ -2836,6 +3080,12 @@ class MessagingService {
     if (verdictFor(fold, newcomerId) !== 'in') {
       throw new Error('that person is not in this room');
     }
+    // Decided from the fold just read and from records read now: a record
+    // that cannot be read refuses the share, so a failed read never passes
+    // for "not an AI agent".
+    if (await this.historyRecipientIsAgent(groupId, fold, newcomerId)) {
+      throw new Error('history is not shared with an AI agent');
+    }
 
     const limit = Math.min(Math.max(Math.floor(extent), 0), MAX_HISTORY_SHARE);
     if (limit === 0) return { shared: 0, announced: false };
@@ -2862,8 +3112,31 @@ class MessagingService {
       return { shared: 0, announced: announced !== null };
     }
 
+    // Asked again before the first entry leaves, from the roster and records
+    // as they stand now: the announcement's own sending took time in which a
+    // linked device's machine list or a message here can have made the
+    // newcomer an AI agent, or the owner can have removed them. Either way,
+    // or when a record cannot be read, no entry goes.
+    const current = await db.getGroup(groupId);
+    if (!current) throw new Error('no such room');
+    const standing = foldRoster(
+      current.ownerId,
+      await db.listGroupMemberSlots(groupId),
+      ownerOnlyPolicy,
+    );
+    if (verdictFor(standing, newcomerId) !== 'in') {
+      throw new Error('that person is not in this room');
+    }
+    if (await this.historyRecipientIsAgent(groupId, standing, newcomerId)) {
+      throw new Error('history is not shared with an AI agent');
+    }
+
     let shared = 0;
     for (const entry of entries) {
+      // Recheck this session's recognized-agent set before sending each entry.
+      if (this.recognisedAgentIds.has(newcomerId)) {
+        throw new Error('history is not shared with an AI agent');
+      }
       // One entry per envelope: each was already a legal body, so nothing
       // needs chunking or reassembly, and a failure is one visible failed leg
       // instead of a silently truncated transcript.
@@ -2893,6 +3166,24 @@ class MessagingService {
       // committing quickly is not the thing the server can see.
     }
     return { shared, announced: true };
+  }
+
+  /**
+   * Whether the person history would go to is an AI agent: any account one
+   * of this user's devices holds a record of as one (read again here, and
+   * the set this session holds), or one of this room's agents decided from
+   * `fold` — the roster class and the AI-marked authors here. Throws when a
+   * record cannot be read.
+   */
+  private async historyRecipientIsAgent(
+    groupId: string,
+    fold: ReturnType<typeof foldRoster>,
+    newcomerId: string,
+  ): Promise<boolean> {
+    if ((await db.listRecognisedAgents()).some(agent => agent.peerId === newcomerId)) {
+      return true;
+    }
+    return (await this.roomAgentSet(groupId, fold)).has(newcomerId);
   }
 
   /** The banner's bookkeeping, shared by both fan-out paths. */
@@ -2951,6 +3242,7 @@ class MessagingService {
       // path that fires when someone edits their OWN name — a beacon they
       // never asked to send, to everyone they have ever talked to.
       if (!maySendTo('profileCard', this.blockStateFor(peerId))) continue;
+      if (this.recognisedAgentIds.has(peerId)) continue;
       await this.shareProfileWith(peerId, me);
     }
   }
@@ -3002,159 +3294,6 @@ class MessagingService {
   }
 
   /**
-   * Ask one configured agent to change how it pushes routine turn-complete
-   * reports. The request is a silent profile carrier so older peers harmlessly
-   * treat it as an ordinary profile refresh instead of feeding control text to
-   * an answerer. The database keeps the previous effective mode until that
-   * authenticated peer echoes this exact q+value.
-   */
-  async setAiRoutinePreference(
-    peerUserId: string,
-    routine: db.AiRoutineNotificationMode,
-  ): Promise<string> {
-    if (session.mode === 'duress') {
-      throw new Error('AI notification settings are unavailable while locked');
-    }
-    if (!maySendTo('profileCard', this.blockStateFor(peerUserId))) {
-      throw new BlockedPeerError('blocked');
-    }
-    const gen = this.generation;
-    const requireCurrent = (): void => {
-      if (this.stale(gen)) throw new Error('messaging not started');
-    };
-    const firstState = await db.getAiAgentState(peerUserId);
-    requireCurrent();
-    if (
-      firstState?.peerId !== peerUserId ||
-      firstState.capabilities?.notifications !== true
-    ) {
-      throw new Error('routine notifications are not configured for this agent');
-    }
-
-    // Re-read before allocating the request. Capability snapshots are
-    // configured support, not liveness, but a removed capability must not be
-    // ignored merely because this method began against an older snapshot.
-    const currentState = await db.getAiAgentState(peerUserId);
-    requireCurrent();
-    if (
-      currentState?.peerId !== peerUserId ||
-      currentState.provider !== firstState.provider ||
-      currentState.capabilities?.notifications !== true
-    ) {
-      throw new Error('routine notifications are not configured for this agent');
-    }
-
-    const q = await nextMsgId();
-    requireCurrent();
-    const requestedAt = Date.now();
-    const recorded = await db.beginAiNotifyPreference(
-      peerUserId,
-      q,
-      routine,
-      requestedAt,
-    );
-    requireCurrent();
-    if (!recorded) {
-      throw new Error('AI notification setting is not available');
-    }
-
-    const envelope = encodeEnvelope({
-      tcm: 'profile',
-      // A preference is control metadata, independent of whether this phone
-      // has ever published a profile. Inert v0 fields let older clients treat
-      // the carrier as a harmless profile refresh without leaking a name or
-      // coupling the control path to an avatar upload.
-      n: '',
-      a: '',
-      v: 0,
-      notifyPref: { q, routine },
-    });
-    let durable = false;
-    try {
-      await this.encryptAndEnqueue(peerUserId, envelope, {
-        preview: null,
-        onWire: () => {
-          durable = true;
-        },
-      });
-      return q;
-    } catch (error) {
-      // Once enqueueOutgoing commits, retry machinery owns the carrier and
-      // “waiting for the agent” is truthful even if the immediate flush
-      // failed. Before that point, retire only our own q; a newer choice wins.
-      if (durable) return q;
-      if (!this.stale(gen)) {
-        await db.clearAiNotifyPreferenceRequest(peerUserId, q);
-      }
-      throw error;
-    }
-  }
-
-  /** Re-send the exact still-pending request after an owner asks to retry. */
-  async retryAiRoutinePreference(peerUserId: string): Promise<string> {
-    if (session.mode === 'duress') {
-      throw new Error('AI notification settings are unavailable while locked');
-    }
-    if (!maySendTo('profileCard', this.blockStateFor(peerUserId))) {
-      throw new BlockedPeerError('blocked');
-    }
-    const gen = this.generation;
-    const requireCurrent = (): void => {
-      if (this.stale(gen)) throw new Error('messaging not started');
-    };
-    const pending = await db.getAiNotifyPreference(peerUserId);
-    requireCurrent();
-    if (pending.pendingQ === null || pending.requestedRoutine === null) {
-      throw new Error('there is no AI notification setting waiting to retry');
-    }
-
-    const firstState = await db.getAiAgentState(peerUserId);
-    requireCurrent();
-    if (
-      firstState?.peerId !== peerUserId ||
-      firstState.capabilities?.notifications !== true
-    ) {
-      throw new Error('routine notifications are not configured for this agent');
-    }
-    const currentState = await db.getAiAgentState(peerUserId);
-    requireCurrent();
-    const currentPending = await db.getAiNotifyPreference(peerUserId);
-    requireCurrent();
-    if (
-      currentState?.peerId !== peerUserId ||
-      currentState.provider !== firstState.provider ||
-      currentState.capabilities?.notifications !== true ||
-      currentPending.pendingQ !== pending.pendingQ ||
-      currentPending.requestedRoutine !== pending.requestedRoutine
-    ) {
-      throw new Error('the AI notification setting changed before retry');
-    }
-
-    const envelope = encodeEnvelope({
-      tcm: 'profile',
-      n: '',
-      a: '',
-      v: 0,
-      notifyPref: {
-        q: pending.pendingQ,
-        routine: pending.requestedRoutine,
-      },
-    });
-    let durable = false;
-    try {
-      await this.encryptAndEnqueue(peerUserId, envelope, {
-        preview: null,
-        onWire: () => {
-          durable = true;
-        },
-      });
-    } catch (error) {
-      if (!durable) throw error;
-    }
-    return pending.pendingQ;
-  }
-
-  /**
    * Encrypt + upload my avatar once per profile version, then reuse it.
    *
    * No block gate here on purpose: the only caller is shareProfileWith, which
@@ -3194,6 +3333,7 @@ class MessagingService {
     dataB64: string,
     kindWord: 'image' | 'file' | 'voice message',
   ): Promise<{ att: string; key: string }> {
+    const assertCurrent = this.captureSendFence();
     if (!this.token) throw new Error('messaging not started');
     // Reject BEFORE the native decode/encrypt round trip: the ciphertext b64
     // is ~40 chars longer than the plaintext b64, so an over-cap blob is
@@ -3202,6 +3342,7 @@ class MessagingService {
       throw new Error(`${kindWord} too large to send`);
     }
     const { keyB64, blobB64 } = await blobEncrypt(dataB64);
+    assertCurrent();
     if (blobB64.length > MAX_ATTACHMENT_BYTES) {
       throw new Error(`${kindWord} too large to send`);
     }
@@ -3212,6 +3353,7 @@ class MessagingService {
       this.token,
       blobB64.length,
     );
+    assertCurrent();
     await uploadBlob(uploadUrl, blobB64);
     return { att: attachmentId, key: keyB64 };
   }
@@ -3230,6 +3372,7 @@ class MessagingService {
     w: number,
     h: number,
   ): Promise<void> {
+    const assertCurrent = this.captureSendFence();
     // FIRST, above the duress branch and above the size check. blobEncrypt +
     // apiCreateAttachment + uploadBlob all run before the envelope is built, so
     // a gate placed any lower would already have put a blob in the shared
@@ -3240,9 +3383,7 @@ class MessagingService {
     if (session.mode === 'duress') {
       // Placeholder pointer (parse-safe, never fetched): the decoy attachment
       // row is written 'ready', so nothing ever tries to download it. The
-      // seam is the same whether the decoy thread is a person or a room —
-      // localEcho lands the row in whichever it is, and nothing here reads
-      // the roster to decide how to fake (fanOut's duress argument).
+      // echo uses the active workspace's local timer for the conversation.
       const envelope = encodeEnvelope({
         tcm: 'image',
         att: 'decoy',
@@ -3256,14 +3397,23 @@ class MessagingService {
       return;
     }
     if (!this.token) throw new Error('messaging not started');
+    // An account recorded as an AI agent is sent nothing new, and the refusal
+    // sits above the upload for the reason the block gate does: a blob in the
+    // shared store is itself a beacon. (A room id is never in this set.)
+    if (this.recognisedAgentIds.has(peerUserId)) throw new MachinePeerError();
     // The room seam. Definite answer only: anything short of
     // the anchor's "not a room" must throw rather than fall through, because
     // the 1:1 path would put the room id in SendFrame.to.
     const room = await db.getGroup(peerUserId);
+    assertCurrent();
     // The per-MEMBER block gate, BEFORE the upload — the same "gate above
     // the beacon" rule as the 1:1 gate at the top, N-shaped.
-    if (room) await this.roomComposeGates(peerUserId);
+    if (room) {
+      await this.roomComposeGates(peerUserId);
+      assertCurrent();
+    }
     const { att, key } = await this.composeAttachment(imageB64, 'image');
+    assertCurrent();
     const envelope = encodeEnvelope({ tcm: 'image', att, key, w, h });
     // The local plain image is written via onEnqueued — before the envelope
     // can flush — so no receipted message ever lacks its attachment row. If a
@@ -3281,8 +3431,10 @@ class MessagingService {
         onEnqueued: msgId =>
           db.putAttachment(msgId, 'out', 'ready', imageB64, w, h),
       });
+      assertCurrent();
       void this.shareProfileWith(peerUserId);
     }
+    assertCurrent();
     this.notify();
   }
 
@@ -3298,6 +3450,7 @@ class MessagingService {
     size: number,
     mime: string,
   ): Promise<void> {
+    const assertCurrent = this.captureSendFence();
     if (!maySendTo('message', this.blockStateFor(peerUserId))) {
       throw new BlockedPeerError('blocked');
     }
@@ -3316,11 +3469,18 @@ class MessagingService {
       return;
     }
     if (!this.token) throw new Error('messaging not started');
+    // Refused above the upload, as in sendImage.
+    if (this.recognisedAgentIds.has(peerUserId)) throw new MachinePeerError();
     // Room detection, then the per-member gate ABOVE the upload — sendImage's
     // ordering, for sendImage's reason.
     const room = await db.getGroup(peerUserId);
-    if (room) await this.roomComposeGates(peerUserId);
+    assertCurrent();
+    if (room) {
+      await this.roomComposeGates(peerUserId);
+      assertCurrent();
+    }
     const { att, key } = await this.composeAttachment(dataB64, 'file');
+    assertCurrent();
     const envelope = encodeEnvelope({
       tcm: 'file',
       att,
@@ -3341,8 +3501,10 @@ class MessagingService {
         onEnqueued: msgId =>
           db.putAttachment(msgId, 'out', 'ready', dataB64, null, null),
       });
+      assertCurrent();
       void this.shareProfileWith(peerUserId);
     }
+    assertCurrent();
     this.notify();
   }
 
@@ -3356,6 +3518,7 @@ class MessagingService {
     dataB64: string,
     durationSec: number,
   ): Promise<void> {
+    const assertCurrent = this.captureSendFence();
     if (!maySendTo('message', this.blockStateFor(peerUserId))) {
       throw new BlockedPeerError('blocked');
     }
@@ -3376,9 +3539,16 @@ class MessagingService {
       return;
     }
     if (!this.token) throw new Error('messaging not started');
+    // Refused above the upload, as in sendImage.
+    if (this.recognisedAgentIds.has(peerUserId)) throw new MachinePeerError();
     const room = await db.getGroup(peerUserId);
-    if (room) await this.roomComposeGates(peerUserId);
+    assertCurrent();
+    if (room) {
+      await this.roomComposeGates(peerUserId);
+      assertCurrent();
+    }
     const { att, key } = await this.composeAttachment(dataB64, 'voice message');
+    assertCurrent();
     const envelope = encodeEnvelope({ tcm: 'voice', att, key, dur });
     // PAST THIS LINE THE MESSAGE IS COMMITTED. Both enqueue cores write the
     // message row and the outbox row(s) in one transaction and only THEN run
@@ -3409,6 +3579,7 @@ class MessagingService {
       }
       throw err;
     }
+    assertCurrent();
     this.notify();
     if (!room) void this.shareProfileWith(peerUserId);
   }
@@ -3419,6 +3590,7 @@ class MessagingService {
     lat: number,
     lng: number,
   ): Promise<void> {
+    const assertCurrent = this.captureSendFence();
     if (!maySendTo('message', this.blockStateFor(peerUserId))) {
       throw new BlockedPeerError('blocked');
     }
@@ -3432,14 +3604,17 @@ class MessagingService {
     // coordinates ride inside each member's ratchet exactly as they ride the
     // one ratchet of a 1:1.
     const room = await db.getGroup(peerUserId);
+    assertCurrent();
     if (room) {
       await this.fanOut(peerUserId, envelope, { preview: 'Location' });
     } else {
       await this.encryptAndEnqueue(peerUserId, envelope, {
         preview: 'Location',
       });
+      assertCurrent();
       void this.shareProfileWith(peerUserId);
     }
+    assertCurrent();
     this.notify();
   }
 
@@ -3543,6 +3718,11 @@ class MessagingService {
     const version = Date.now();
     await db.setDisappearTimer(peerUserId, seconds, version);
     this.notify();
+    // An account recorded as an AI agent is sent nothing new, so here the
+    // timer is this phone's own setting: it is stored, nothing is sent, and
+    // the control and the store agree. It is not refused before the write:
+    // a timer left on by an earlier build must still be able to go off.
+    if (this.recognisedAgentIds.has(peerUserId)) return;
     const envelope = encodeEnvelope({ tcm: 'timer', s: seconds, v: version });
     // previewFor rather than a literal: the inbound branch previews the same
     // body through the same function, and two hand-written copies of one
@@ -3552,83 +3732,89 @@ class MessagingService {
     });
   }
 
-  /**
-   * The pending re-sweep, and the longest it is allowed to sleep.
-   *
-   * The sweep below runs on thread-open and on foreground, which is enough
-   * for a week and a lie for five minutes: between two looks nothing runs at
-   * all, so the shortest option would have meant "gone whenever you next
-   * happen to open this". One bounded timeout, armed by the pass that armed
-   * the rows, closes that — the rows this pass stamped come due exactly
-   * `seconds` from now, so that is when the next pass runs.
-   *
-   * A DAY IS THE CEILING, and not for taste. `setTimeout` takes a 32-bit
-   * delay; four weeks is 2,419,200,000 ms, past 2^31-1, and a delay that
-   * overflows fires IMMEDIATELY — the option where the wake matters least
-   * would have been the one that spun. Past a day the open/foreground passes
-   * cover it anyway, which is what they have always been enough for.
-   */
   private expirySweepTimer: ReturnType<typeof setTimeout> | null = null;
-  /**
-   * When the pending wake above is due, in epoch ms — 0 when none is pending.
-   *
-   * There is ONE handle and many threads, so the rule is SOONEST WINS:
-   * `setTimeout` will not report its own deadline, so the moment is kept here
-   * and a pending wake is replaced only by an earlier one. Without it, opening
-   * a five-minute thread and then a four-week one replaced a five-minute wake
-   * with a day-long one, and a foreground pass — which reads no thread and so
-   * has no timer of its own — cancelled whatever was pending outright.
-   */
   private expirySweepDueAt = 0;
+  private static readonly EXPIRY_SWEEP_RETRY_MS = 5_000;
   private static readonly EXPIRY_SWEEP_MAX_MS = 24 * 60 * 60 * 1000;
 
-  /**
-   * Start the clock on what is now on screen, then remove whatever is already
-   * past its time. Called when a thread is opened and when the app comes
-   * forward — the two moments a person is actually looking.
-   *
-   * Then arm one wake for when what was just stamped comes due (see the field
-   * above). Single-shot, never a heartbeat, replaced only by a SOONER wake,
-   * and cleared by `stop()`. The wake re-enters with NO peer: it sweeps, and
-   * it must never re-arm — expiry is stamped at READ time (`db.armExpiry`'s
-   * own rule), so a background pass that armed anything would start the clock
-   * on a message nobody has looked at.
-   */
+  private captureThreadView(peerId: string): () => boolean {
+    const gen = this.generation;
+    const sameSession = session.captureIdentity();
+    return () => !this.stale(gen) && sameSession()
+      && AppState.currentState === 'active' && focusedConversation() === peerId;
+  }
+
+  /** Only a thread view starts an inbound clock. Every pass then removes
+   * expired content and schedules the next deadline already on disk. */
   async sweepDisappearing(peerId?: string): Promise<void> {
     const gen = this.generation;
-    let armedFor = 0;
     if (peerId !== undefined) {
-      const chat = await db.getChat(peerId);
-      const seconds = chat?.disappearSec ?? 0;
-      if (seconds > 0 && !this.stale(gen)) {
-        await db.armExpiry(peerId, seconds, Date.now());
-        armedFor = seconds;
-      }
+      await this.armViewedExpiry(peerId, gen, this.captureThreadView(peerId)).catch(() => undefined);
     }
     if (this.stale(gen)) return;
-    const removed = await db.sweepExpired(Date.now());
-    if (removed > 0 && !this.stale(gen)) this.notify();
-    if (armedFor > 0 && !this.stale(gen)) {
-      const delay = Math.min(
-        armedFor * 1000,
-        MessagingService.EXPIRY_SWEEP_MAX_MS,
-      );
-      const dueAt = Date.now() + delay;
-      // Soonest wins. A five-minute thread opened before a four-week one keeps
-      // its own wake; the later, longer pass has nothing due before it.
-      if (this.expirySweepTimer === null || dueAt < this.expirySweepDueAt) {
-        if (this.expirySweepTimer !== null) {
-          clearTimeout(this.expirySweepTimer);
-        }
-        this.expirySweepDueAt = dueAt;
-        this.expirySweepTimer = setTimeout(() => {
-          this.expirySweepTimer = null;
-          this.expirySweepDueAt = 0;
-          if (this.stale(gen)) return;
-          void this.sweepDisappearing();
-        }, delay);
-      }
+    try {
+      const removed = await db.sweepExpired(Date.now());
+      if (this.stale(gen)) return;
+      if (removed > 0) this.notify();
+      const next = await db.nextExpiryAt();
+      this.scheduleExpirySweep(next, gen);
+    } catch (err) {
+      // A failed pass may leave no known deadline. Reuse this generation's
+      // expiry timer for a bounded delay before reading the store again.
+      this.scheduleExpirySweep(Date.now() + MessagingService.EXPIRY_SWEEP_RETRY_MS, gen);
+      throw err;
     }
+  }
+
+  private async armViewedExpiry(peerId: string, gen: number, stillViewing: () => boolean): Promise<void> {
+    const room = await db.getGroup(peerId);
+    if (this.stale(gen) || !stillViewing()) return;
+    if (room === null) {
+      const seconds = (await db.getChat(peerId))?.disappearSec ?? 0;
+      if (seconds > 0 && !this.stale(gen) && stillViewing()) {
+        await db.armExpiry(peerId, seconds, Date.now());
+      }
+      return;
+    }
+    const [members, settings] = await Promise.all([
+      db.listGroupMemberSlots(peerId), db.listGroupSettingsSlots(peerId),
+    ]);
+    const fold = foldRoster(room.ownerId, members, ownerOnlyPolicy);
+    const seconds = effectiveDisappearSec(settings, fold, unconditionalPolicy);
+    if (seconds <= 0 || this.stale(gen) || !stillViewing()) return;
+    const deadline = Date.now() + seconds * 1000;
+    await db.armRoomExpiry(peerId, deadline);
+    this.scheduleExpirySweep(deadline, gen);
+  }
+
+  private scheduleExpirySweep(deadline: number | null, gen: number): void {
+    if (this.stale(gen)) return;
+    const replay = this.roomReplayRetry?.gen === gen ? this.roomReplayRetry.dueAt : null;
+    const next = deadline === null ? replay : replay === null ? deadline : Math.min(deadline, replay);
+    if (next === null) return;
+    // Bound the sleep to stay within the platform timer's integer range.
+    const now = Date.now();
+    const delay = Math.max(0, Math.min(next - now, MessagingService.EXPIRY_SWEEP_MAX_MS));
+    const dueAt = now + delay;
+    if (this.expirySweepTimer !== null) {
+      if (this.expirySweepDueAt <= dueAt) return;
+      clearTimeout(this.expirySweepTimer);
+    }
+    this.expirySweepDueAt = dueAt;
+    this.expirySweepTimer = setTimeout(() => {
+      this.expirySweepTimer = null;
+      this.expirySweepDueAt = 0;
+      if (!this.stale(gen)) void this.runExpiryWake(gen).catch(() => undefined);
+    }, delay);
+  }
+
+  private async runExpiryWake(gen: number): Promise<void> {
+    const retry = this.roomReplayRetry;
+    if (retry?.gen === gen && retry.dueAt <= Date.now()) {
+      this.roomReplayRetry = null;
+      await this.replayPendingRoomTraffic(gen);
+    }
+    if (!this.stale(gen)) await this.sweepDisappearing();
   }
 
   /**
@@ -3666,7 +3852,12 @@ class MessagingService {
   async sendReadReceipt(peerUserId: string): Promise<void> {
     if (!readReceiptsEnabled()) return;
     if (!maySendTo('readReceipt', this.blockStateFor(peerUserId))) return;
+    // Fires on every inbound message while a thread is open: returns quietly
+    // for a recognised AI agent rather than throwing per message.
+    if (this.recognisedAgentIds.has(peerUserId)) return;
     if (session.mode === 'duress') return;
+    const stillViewing = this.captureThreadView(peerUserId);
+    if (!stillViewing()) return;
 
     // `undefined` (a failed read) is deliberately NOT `null` (the anchor
     // answered "no such room"): only the definite answer proceeds.
@@ -3680,6 +3871,7 @@ class MessagingService {
     // bounded, not so the tail of a long thread is silently never
     // acknowledged.
     for (let i = 0; i < pending.length; i += MAX_READ_IDS) {
+      if (!stillViewing()) return;
       const batch = pending.slice(i, i + MAX_READ_IDS);
       try {
         await this.encryptAndEnqueue(
@@ -3688,7 +3880,7 @@ class MessagingService {
           // `preview: null` — a read receipt must not touch the chat list.
           // Being told someone read you is not a new message, and a preview
           // line saying so would reorder the list and look like traffic.
-          { preview: null },
+          { preview: null, stillViewing },
         );
       } catch {
         // Blocked, in duress, or the ratchet refused. Leave `readSent` alone
@@ -3697,6 +3889,7 @@ class MessagingService {
       }
       // AFTER the enqueue, so a failure above leaves them unacknowledged
       // rather than marking them sent for an envelope that never existed.
+      if (!stillViewing()) return;
       await db.markReadSent(batch).catch(() => undefined);
     }
   }
@@ -3716,11 +3909,7 @@ class MessagingService {
     const envelope = encodeEnvelope({ tcm: 'shot' });
     try {
       if (session.mode === 'duress') {
-        // Rule 15: the decoy thread shows the notice; nothing real is
-        // touched. Identical whether the decoy thread is a person or a room
-        // — localEcho lands the row in whichever it is — and deliberately
-        // ABOVE the anchor read below, fanOut's own duress argument: a
-        // duress session must not read room state to decide how to fake.
+        // The decoy thread shows the notice locally and uses its own timer.
         await this.localEcho(peerUserId, envelope, 'Screenshot');
         return;
       }
@@ -4000,6 +4189,15 @@ class MessagingService {
         await this.localEcho(peerUserId, body, previewFor(body), commit);
         return;
       }
+      // An account recorded as an AI agent is sent nothing new, but an item
+      // an earlier build stored in this conversation must still be removable
+      // from this phone: the removal is committed here, with no row and no
+      // frame. Saving stays refused (encryptAndEnqueue below throws).
+      if (op.op === 'del' && this.recognisedAgentIds.has(peerUserId)) {
+        await commit('', Date.now());
+        this.notify();
+        return;
+      }
       // previewFor rather than a literal, for the reason setDisappearTimer
       // gives: the inbound branch previews the same body through the same
       // function, and two hand-written copies of one sentence drift the moment
@@ -4055,17 +4253,6 @@ class MessagingService {
      * residual) leave it false, which touches nothing. */
     ai = false,
   ): Promise<boolean> {
-    // A durable edit of an INBOUND row is the stream's final word —
-    // the overlay key for (peer, that msgId) closes for good, and every
-    // late relay frame for it repaints nothing. Closed BEFORE the row
-    // rewrite so an intermediate racing this apply cannot slip in between;
-    // closed even when the apply below no-ops (parked, stale, redelivered)
-    // because an edit ARRIVING at all means the turn is over. Both inbound
-    // apply sites — the direct arm and held-revision replay — funnel
-    // through here, which is why the hook lives here and not in the arm.
-    // 'out' edits are my own compose path and duress decoys: no overlay
-    // has ever existed for those keys, and the peer scope would be wrong.
-    if (direction === 'in') streamEdits.close(peerUserId, targetMsgId);
     let body = text;
     try {
       const current = await db.getMessage(targetMsgId, direction);
@@ -4297,13 +4484,14 @@ class MessagingService {
    * self renders as 'you' (the chat list is this phone's own surface). Names
    * resolve via personName (localName ∥ displayName ∥ id-fragment — but an
    * id-fragment echo is treated as "cannot name" by the renderer). */
-  private async previewWithNames(body: string): Promise<string> {
+  private async previewWithNames(body: string, assertCurrent?: () => void): Promise<string> {
     const who = mentionWho(body);
     if (who.length === 0) return previewFor(body);
     const names = new Map<string, string>();
     for (const id of new Set(who)) {
       if (id === this.selfUserId) { names.set(id, 'you'); continue; }
       const chat = await db.getChat(id).catch(() => undefined);
+      assertCurrent?.();
       if (chat) names.set(id, personName(id, chat.displayName, chat.localName));
     }
     return previewFor(body, id => names.get(id) ?? null);
@@ -4501,8 +4689,10 @@ class MessagingService {
       onWire?: () => void;
       priority?: number;
       urgent?: boolean;
+      stillViewing?: () => boolean;
     },
     gen: number,
+    assertCurrent: () => void,
   ): Promise<string> {
     if (!this.selfUserId) throw new Error('messaging not started');
     const msgId = await nextMsgId();
@@ -4511,6 +4701,7 @@ class MessagingService {
     // carries the same deadline the row gets, so the copy on the other
     // device disappears when this one does.
     const timer = (await db.getChat(peerUserId))?.disappearSec ?? 0;
+    assertCurrent();
     const expiresAt = timer > 0 ? ts + timer * 1000 : null;
     const legs = await buildDeviceLegs(
       { selfUserId: this.selfUserId, anchorId: peerUserId, body: plaintext, msgId, ts, expiresAt },
@@ -4552,6 +4743,8 @@ class MessagingService {
         ledger: leg.kind === 'peer',
       });
     }
+    assertCurrent();
+    if (opts.stillViewing && !opts.stillViewing()) throw new Error('Thread is no longer visible');
     await db.enqueueOutgoingDeviceFanout(
       {
         msgId,
@@ -4572,24 +4765,34 @@ class MessagingService {
       extras,
       { priority: opts.priority },
     );
+    this.scheduleExpirySweep(expiresAt, gen);
     opts.onWire?.();
+    assertCurrent();
     if (opts.preview !== null) {
       const line = opts.preview;
       await this.touchChatOrdered(peerUserId, ts, async () => line);
     }
+    assertCurrent();
     await opts.onEnqueued?.(msgId, ts);
+    assertCurrent();
     this.notify();
     await this.flushPending();
     return msgId;
   }
 
-  /** Apply one sibling sync envelope with the real stores. */
+  /** Apply one sibling sync envelope with the real stores, in the session
+   * `gen` names. */
   private async applySiblingSyncEnvelope(
     senderId: string,
     envelope: Extract<Envelope, { tcm: 'x.acct.sync' }>,
+    gen: number,
   ): Promise<'applied' | 'dropped'> {
-    return applySiblingSync(senderId, envelope, {
+    const outcome = await applySiblingSync(senderId, envelope, {
       insertSentTranscript: async d => {
+        // A transcript of a control signal in the reserved `x.` namespace,
+        // however it is written, is never materialised as a sent row; nor is
+        // one that is a wrapper, which no sent message's body ever is.
+        if (isReservedCarrierBody(d.body, 1)) return false;
         await db.upsertChat(d.peerId);
         try {
           await db.insertMessage({
@@ -4624,9 +4827,29 @@ class MessagingService {
         await db.setLocalName(d.peerId, d.name === '' ? null : d.name);
       },
       peerDevices: this.peerDeviceDeps(),
-      replaceSiblingMachinePeers: (deviceUserId, agentIds, syncTs) =>
-        db.replaceSiblingMachinePeers(deviceUserId, agentIds, syncTs),
+      replaceSiblingMachinePeers: async (deviceUserId, agentIds, syncTs) => {
+        // Written only in the session the list arrived in; an older list
+        // than the one already accepted changes nothing (db.ts).
+        const written = await db.replaceSiblingMachinePeers(
+          deviceUserId,
+          agentIds,
+          syncTs,
+          () => !this.stale(gen),
+        );
+        // The accounts it names are agents from this moment, before the
+        // list is acknowledged and whatever the re-read below does.
+        if (written === 'applied' && !this.stale(gen)) {
+          this.mergeSiblingMachines(agentIds);
+        }
+      },
     });
+    // A linked device's machine list is one of the records that make an
+    // account a recognised AI agent here; the re-read also drops any the
+    // list no longer names.
+    if (outcome === 'applied' && envelope.k === 'machines' && !this.stale(gen)) {
+      await this.refreshRecognisedAgents();
+    }
+    return outcome;
   }
 
   /* ── sibling sync/notice PRODUCERS ──────────── */
@@ -4654,7 +4877,7 @@ class MessagingService {
   private async sendBareCarrier(
     to: string,
     plaintext: string,
-    opts: { sibling: boolean },
+    opts: { sibling: boolean; stillViewing?: () => boolean },
   ): Promise<void> {
     if (!this.selfUserId || !this.token) return;
     // The block choke point, FIRST — before any prekey fetch or ratchet
@@ -4669,9 +4892,11 @@ class MessagingService {
     }
     const { msgType, payload } = await encryptText(this.selfUserId, to, plaintext);
     if (payload.length > MAX_PAYLOAD_B64_LENGTH) return;
+    const msgId = await randomMsgId(randomBytes);
+    if (opts.stillViewing && !opts.stillViewing()) return;
     await db.enqueueEnvelopeOnly({
       to,
-      msgId: await randomMsgId(randomBytes),
+      msgId,
       msgType,
       payload,
     });
@@ -4683,14 +4908,16 @@ class MessagingService {
    * never fail the user action that produced it. */
   private async sendSyncToSiblings(
     envelope: Extract<Envelope, { tcm: 'x.acct.sync' }>,
+    stillViewing?: () => boolean,
   ): Promise<void> {
     if (session.mode === 'duress') return;
     const siblings = await this.ownSiblingIds();
     if (siblings.length === 0) return;
     const body = encodeEnvelope(envelope);
     for (const to of siblings) {
+      if (stillViewing && !stillViewing()) return;
       try {
-        await this.sendBareCarrier(to, body, { sibling: true });
+        await this.sendBareCarrier(to, body, { sibling: true, stillViewing });
       } catch {
         // Best-effort; the next state change re-syncs.
       }
@@ -4700,8 +4927,10 @@ class MessagingService {
   /** Sibling sync 'read': this device read `peerId`'s thread — siblings
    * clear their badge. Screens call it beside `markChatOpened`. */
   async syncThreadRead(peerId: string): Promise<void> {
+    const stillViewing = this.captureThreadView(peerId);
+    if (!stillViewing()) return;
     try {
-      await this.sendSyncToSiblings(buildReadSync({ peerId, msgIds: [], ts: Date.now() }));
+      await this.sendSyncToSiblings(buildReadSync({ peerId, msgIds: [], ts: Date.now() }), stillViewing);
     } catch {
       // Best-effort by contract.
     }
@@ -4835,6 +5064,7 @@ class MessagingService {
       priority?: number;
       /** May wake a sleeping peer. Persisted now; rides the wire in V2. */
       urgent?: boolean;
+      stillViewing?: () => boolean;
     },
   ): Promise<string> {
     // THE CHOKE POINT. First statement, before any await and before the
@@ -4849,7 +5079,13 @@ class MessagingService {
     }
     if (!this.selfUserId || !this.token)
       throw new Error('messaging not started');
+    // Nothing new is composed to an account this user's own devices recorded
+    // as an AI agent: refused here, before any prekey fetch, encryption or
+    // row, for every one-to-one kind at once. Legs queued before this point
+    // still flush as they were composed (flushPending does not come here).
+    if (this.recognisedAgentIds.has(peerUserId)) throw new MachinePeerError();
     const gen = this.generation;
+    const assertCurrent = this.captureSendFence();
     if (this.identityChanged.has(peerUserId)) {
       throw new Error(
         'safety number changed — verify and accept it before sending',
@@ -4860,13 +5096,16 @@ class MessagingService {
     let payload: string;
     try {
       if (!(await hasSession(peerUserId))) {
+        assertCurrent();
         const bundle = await apiGetPrekeyBundle(this.token, peerUserId);
         // The bundle fetch that establishes the session is also
         // the roster signal — the peer's device set is recorded and
         // TOFU-judged before any leg shape is chosen. An unverifiable
         // sibling flags the thread exactly like a key change, refused just
         // below.
+        assertCurrent();
         await this.notePeerBundle(peerUserId, bundle);
+        assertCurrent();
         await processPreKeyBundle(bundle, this.selfUserId);
         if (this.identityChanged.has(peerUserId)) {
           throw new Error(
@@ -4880,13 +5119,15 @@ class MessagingService {
       // sibling transcript legs, one shared message id. An ungrouped peer
       // with no siblings never reaches the fork's compose — its wire stays
       // byte-identical to the pre-accounts path.
+      assertCurrent();
       const fanTargets = await deviceFanoutTargets(
         this.selfUserId,
         peerUserId,
         this.deviceFanDeps(),
       );
+      assertCurrent();
       if (fanTargets.peerDevices.length > 1 || fanTargets.siblings.length > 0) {
-        return await this.enqueueDeviceFanout(peerUserId, plaintext, opts, gen);
+        return await this.enqueueDeviceFanout(peerUserId, plaintext, opts, gen, assertCurrent);
       }
       // Encrypt at compose time; the ratchet advances in send order, and the
       // outbox flushes in the same (ULID) order.
@@ -4896,6 +5137,7 @@ class MessagingService {
         plaintext,
       ));
     } catch (err) {
+      assertCurrent();
       // Structural, not instanceof: test doubles mock the api module whole,
       // and the code is the wire contract either way.
       const revoked = err as { code?: string; hint?: { siblings: GroupSibling[] } | null } | null;
@@ -4907,13 +5149,15 @@ class MessagingService {
         // the send. No survivors verifiable = the honest dead end.
         if (revoked.hint) {
           await this.noteRevokedHint(peerUserId, revoked.hint).catch(() => undefined);
+          assertCurrent();
           const retryTargets = await deviceFanoutTargets(
             this.selfUserId,
             peerUserId,
             this.deviceFanDeps(),
           );
+          assertCurrent();
           if (retryTargets.peerDevices.length > 0) {
-            return await this.enqueueDeviceFanout(peerUserId, plaintext, opts, gen);
+            return await this.enqueueDeviceFanout(peerUserId, plaintext, opts, gen, assertCurrent);
           }
         }
         throw new Error('no account for this id');
@@ -4978,6 +5222,8 @@ class MessagingService {
 
     // Message row + wire envelope committed together, so a crash can never
     // leave a 'pending' message with no envelope to flush.
+    assertCurrent();
+    if (opts.stillViewing && !opts.stillViewing()) throw new Error('Thread is no longer visible');
     await db.enqueueOutgoing(
       {
         msgId,
@@ -5003,16 +5249,20 @@ class MessagingService {
         notify: !isCarrierEnvelope(plaintext),
       },
     );
+    if (timer > 0) this.scheduleExpirySweep(ts + timer * 1000, gen);
     // First thing after the commit and before anything that can throw: from
     // here on the frame WILL be sent, so no caller may undo what it allocated
     // for it. See the `onWire` doc above.
     opts.onWire?.();
+    assertCurrent();
     if (opts.preview !== null) {
       const line = opts.preview;
       await this.touchChatOrdered(peerUserId, ts, async () => line);
     }
+    assertCurrent();
     await opts.onEnqueued?.(msgId, ts);
 
+    assertCurrent();
     this.notify();
     await this.flushPending();
     return msgId;
@@ -5029,11 +5279,18 @@ class MessagingService {
       return;
     }
     this.flushing = true;
+    const gen = this.generation;
     try {
       do {
         this.flushQueued = false;
-        const gen = this.generation;
-        const pending = await db.listOutbox();
+        let pending: db.OutboxRow[];
+        try {
+          pending = await db.listOutbox();
+        } catch {
+          this.scheduleRetry(gen, true);
+          return; // No reliable outbox snapshot, so send nothing.
+        }
+        if (this.stale(gen)) return;
         let errored = false;
         for (const item of pending) {
           if (this.stale(gen)) return;
@@ -5086,6 +5343,13 @@ class MessagingService {
             }
             this.inflight.delete(item.msgId);
             errored = true;
+            continue;
+          }
+          // The outbound deadline never changes. Check it against the clock
+          // just before transport admission, not when the pass began.
+          if (item.parentExpiresAt != null && item.parentExpiresAt <= Date.now()) {
+            this.inflight.delete(item.msgId);
+            this.scheduleExpirySweep(item.parentExpiresAt, gen);
             continue;
           }
           if (isLeg) {
@@ -5152,18 +5416,20 @@ class MessagingService {
     } finally {
       this.flushing = false;
     }
-    this.scheduleRetry();
+    this.scheduleRetry(gen);
   }
 
   /** While the socket stays open, keep re-checking the outbox so a message
    * whose send frame or receipt was dropped is retried after the timeout —
    * `flushPending` alone only fires on a new send or reconnect. Self-clears
-   * once the outbox drains (nothing left in flight). */
-  private scheduleRetry(): void {
-    if (this.retryTimer || this.inflight.size === 0 || !this.ws.isOpen) return;
+   * once the outbox drains. A failed read also needs a wake, even if no
+   * send has made it into the in-flight map yet. */
+  private scheduleRetry(gen: number, readFailed = false): void {
+    if (this.stale(gen) || session.mode !== 'real' || !this.ws.isOpen
+      || this.retryTimer || (!readFailed && this.inflight.size === 0)) return;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
-      void this.flushPending();
+      if (!this.stale(gen) && session.mode === 'real') void this.flushPending();
     }, RECEIPT_TIMEOUT_MS);
   }
 
@@ -5214,13 +5480,14 @@ class MessagingService {
    * Never throws. This runs on the launch path, and a spool the app cannot
    * read must not stop it opening.
    */
-  private async drainInbox(): Promise<void> {
+  private async drainInbox(gen: number): Promise<void> {
     let entries: InboxEntry[] = [];
     try {
       entries = await readInbox();
     } catch {
       return;
     }
+    if (this.stale(gen)) return;
     // The witness is armed for the whole drain and disarmed after it (see
     // the field): a handler that finishes writes the id here through
     // `noteSeen`, and that write — not a read of `seen` — is the proof.
@@ -5228,6 +5495,7 @@ class MessagingService {
     this.drainWitness = witness;
     try {
     for (const entry of entries) {
+      if (this.stale(gen)) return;
       try {
         // Straight through the ordinary inbound path, with the plaintext
         // supplied. `payload` is empty because nothing will look at it: the
@@ -5310,17 +5578,10 @@ class MessagingService {
       this.emitTyping(frame.from, envelope, frame.ts);
       return;
     }
-    // x.edit — a stream-edit intermediate, the second
-    // occupant of the relay-only typing lane. Same silences on every other
-    // path: a malformed or future-shaped payload parsed to null above and
-    // was dropped without a trace, and blocked/duress died before the parse
-    // (after the decrypt — the ratchet had to advance either way).
-    if (envelope.tcm === 'x.edit') {
-      await this.applyStreamEdit(frame.from, envelope, gen);
-      return;
-    }
-    // Any other kind inside a typing frame is noise: dropped, like the
-    // x.typing-only version of this function always did.
+    // Any other kind inside a typing frame is noise: dropped without a trace.
+    // That includes the streamed-edit snapshots (`x.edit`) builds up to 34
+    // and their agent clients still send on this lane: this build does not
+    // parse the kind, so the parse above returned null for it.
   }
 
   /**
@@ -5353,50 +5614,6 @@ class MessagingService {
     // ack either.
     if ((session as { mode: 'real' | 'duress' }).mode === 'duress') return;
     this.ws.send({ type: 'ack', msgId: frame.msgId });
-  }
-
-  /**
-   * Apply one sealed `x.edit` intermediate to the memory overlay.
-   *
-   * THE APPLY PREDICATE: a messages row with (msgId = ref, direction 'in',
-   * peerId = THE FRAME'S SENDER) must already exist. The ratchet session IS
-   * the sender authorization — the same argument the shipped durable edit
-   * makes: db.applyEdit scopes its UPDATE by peerId so a quoted msgId can
-   * never reach into another conversation, and `direction 'in'` pins the
-   * target to a message the sender authored. The overlay store never sees
-   * the database, so that WHERE clause is applied HERE, before memory
-   * changes: a stranger's x.edit ref'ing another peer's bubble reads a row
-   * whose peerId is not theirs and dies. A room row fails the same check by
-   * construction (its peerId is the room id, never a sender), which is what
-   * keeps v1 1:1-only without a second flag.
-   *
-   * MEMORY ONLY. No row, no preview, no unread, no badge, no ack, no
-   * notify() — the durable inbound funnel is untouched, and tests pin the
-   * absence. The store's own guards (seq strictly increasing, closed keys
-   * terminal) arbitrate everything after this predicate.
-   */
-  private async applyStreamEdit(
-    from: string,
-    envelope: StreamEditEnvelope,
-    gen: number,
-  ): Promise<void> {
-    let row: Awaited<ReturnType<typeof db.getMessage>> = null;
-    try {
-      row = await db.getMessage(envelope.ref, 'in');
-    } catch {
-      return; // A store mid-relock reads as "no anchor": the overlay is optional.
-    }
-    // A relock crossed the read: the next workspace must not inherit a
-    // repaint aimed at this one (the quiesce rules applied to memory —
-    // stop() clears the store, and this guard covers the continuation that
-    // was already suspended when it did).
-    if (this.stale(gen)) return;
-    // No anchor, wrong conversation, or a retracted row — a tombstone is
-    // never repainted, the durable rule mirrored. All three are silent:
-    // the frame is ephemeral, and the durable final edit heals whatever
-    // the overlay missed.
-    if (!row || row.peerId !== from || row.deletedAt) return;
-    streamEdits.apply(from, envelope.ref, envelope.seq, envelope.text);
   }
 
   /**
@@ -5582,6 +5799,16 @@ class MessagingService {
       if (!this.stale(gen)) {
         this.emitFrameVerdict(frame.from, 'not_call');
         this.ws.send({ type: 'ack', msgId: frame.msgId });
+        if (Platform.OS === 'android') {
+          try {
+            // A seen wire id can still be parked. Leave that wake for replay
+            // or expiry. Only an unlinked wake can be removed here.
+            const parked = await db.pendingRoomTrafficDeadline(frame.msgId);
+            if (!this.stale(gen) && parked === null) void removeMessageWake(frame.from, frame.msgId);
+          } catch {
+            // An unreadable parking record does not prove a final drop.
+          }
+        }
       }
       return;
     }
@@ -5657,12 +5884,29 @@ class MessagingService {
         // socket liveness (packages/server/src/handlers/ws.ts), not from this
         // ack — so acking is byte-identical to the unblocked case, and NOT
         // acking would be the observable difference (plus a growing backlog).
-        if (mustAckInbound(block)) {
-          this.ws.send({ type: 'ack', msgId: frame.msgId });
+        if (!this.stale(gen)) {
+          if (mustAckInbound(block)) this.ws.send({ type: 'ack', msgId: frame.msgId });
+          void removeMessageWake(frame.from, frame.msgId);
         }
         return; // no notify() — a re-render is a behavioural difference too
       }
       const envelope = parseEnvelope(text);
+      // Calls from an account this app treats as an AI agent are declined
+      // without ringing, on the blocked sender's path: the app cannot answer
+      // them (nothing new is sent to that account), and a phone that rang and
+      // then hung up on answer would be worse than one that does not ring.
+      // Decided by the kind: the declared prefix catches a call frame this
+      // build cannot parse, and the parse catches one written with spaces
+      // that the prefix would miss. No row, no state.
+      if (
+        this.recognisedAgentIds.has(frame.from) &&
+        (text.startsWith('{"tcm":"call.') ||
+          (envelope !== null && isCallTcm(envelope.tcm)))
+      ) {
+        this.emitFrameVerdict(frame.from, 'not_call');
+        await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
+        return;
+      }
       // THE SHAPE IS THE VERDICT. The payload has decrypted, so whether
       // it can ring is decided here, once, before any branch below applies
       // it — a profile card, a receipt, a room frame, a plain message and
@@ -5680,29 +5924,13 @@ class MessagingService {
       ) {
         this.emitFrameVerdict(frame.from, 'not_call');
       }
-      // Call signalling is transport, not conversation: no row, no
-      // preview, no unread — hand it to whoever is listening and ack. A
-      // duress session never reaches here (start() refuses), but the mode is
-      // checked anyway: nothing about a real call may surface in the decoy.
-      //
-      // EVERY call envelope is acked here, the offer included. An earlier draft
-      // specified holding the offer's ack until the call
-      // reached a terminal state, and that is not implementable. The premise
-      // was that the server would redeliver the offer to a phone killed while
-      // ringing. It would, but `decryptEnvelope` above already consumed the
-      // ratchet's message key, so the redelivered bytes are undecryptable
-      // (packages/cli/test/redelivery.test.ts asserts libsignal's
-      // DuplicatedMessage). Worse, the failure is indistinguishable from
-      // tamper, so it would land in the catch below and write a VISIBLE error
-      // row into the conversation — one per reconnect during a 60-second ring.
-      //
-      // What the design was actually protecting is served instead by persisting the
-      // DECRYPTED offer (`db.saveCallOffer`, written by the call controller
-      // before anything rings), which is the same persist-before-ack ordering
-      // every other branch here uses.
+      // Call signalling has no conversation row. Acknowledge the offer
+      // first, then hand it to the call layer, which stores the decrypted
+      // offer before anything rings. A process ending between the ack and
+      // that write loses the ring.
       if (envelope && isCallTcm(envelope.tcm)) {
-        await this.noteSeen(frame.msgId);
-        this.ws.send({ type: 'ack', msgId: frame.msgId });
+        await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
+        if (this.stale(gen)) return;
         if (session.mode !== 'duress') {
           this.emitEnvelope(frame.from, envelope, {
             msgId: frame.msgId,
@@ -5725,8 +5953,8 @@ class MessagingService {
       // silent drop and never the message — the one-way ratchet makes a
       // parser-shaped refusal a permanent loss.
       if (envelope === null && text.startsWith('{"tcm":"call.g')) {
-        await this.noteSeen(frame.msgId);
-        this.ws.send({ type: 'ack', msgId: frame.msgId });
+        await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
+        if (this.stale(gen)) return;
         const group = parseGroupCallEnvelope(text);
         // Call-shaped, but nothing this build can ring — the malformed
         // group frame is dropped quietly below, and quiet must not
@@ -5752,87 +5980,7 @@ class MessagingService {
       // build predates rooms entirely — cannot arise here: this build knows
       // all five.)
       if (envelope === null && text.startsWith('{"tcm":"grp.')) {
-        await this.noteSeen(frame.msgId);
-        this.ws.send({ type: 'ack', msgId: frame.msgId });
-        return;
-      }
-      // The one x.* kind this build CAN use: a
-      // well-formed approval request becomes an `approvals` row the thread
-      // renders as the card — never a messages row (the row would hold a
-      // command line at rest — plus the phantom unread and the
-      // blanked preview the recorded defect map recorded), never a preview
-      // touch, never a reorder. ABOVE the generic drop by construction: a
-      // malformed or future-shaped x.approval parses to null, misses this
-      // branch, and takes the drop below — acked identically, no row, no
-      // crash — which is byte-for-byte what every pre-card build does with
-      // every x.approval, and why the kind was deployable at all.
-      if (envelope?.tcm === 'x.approval') {
-        // Nothing about a real machine's pending commands may surface in
-        // the decoy. A duress session never reaches here (start() refuses),
-        // but the mode is checked anyway, exactly as the call branch does —
-        // and the frame still acks byte-identically, because not acking
-        // would be the observable difference.
-        if (session.mode === 'duress') {
-          await this.noteSeen(frame.msgId);
-          this.ws.send({ type: 'ack', msgId: frame.msgId });
-          return;
-        }
-        // The chat must exist for the card to have a thread to live in;
-        // upsertChat writes no preview and no lastMessageAt, so the chat
-        // list's line and order stay untouched.
-        await db.upsertChat(frame.from);
-        if (this.stale(gen)) return;
-        // Persisted BEFORE markSeen/ack, the ordering every durable branch
-        // uses: the ack purges the server's copy and the ratchet key is
-        // already spent, so a crash between the two must find the row on
-        // disk. insertApproval is DO NOTHING under (peerId, q) — a replay
-        // or a re-bind of a known id changes nothing (single-use, the
-        // CLI's append-once journal holds the other half of that rule).
-        //
-        // `arrivedAt` is THIS phone's clock: the countdown base, display
-        // only. `frame.ts` keeps the row's place in the timeline. The
-        // deadline itself lives on the CLI's clock (deny via:'ttl'); the
-        // card's local grey-out claims only what this phone did — nothing.
-        const arrivedAt = Date.now();
-        // Context is supplementary and belongs only to the q carried by this
-        // immutable approval envelope. A mismatched requestId costs the work
-        // facts, never the exact q/p request itself.
-        const approvalWork =
-          envelope.work?.requestId === envelope.q ? envelope.work : undefined;
-        const stored = await db.insertApproval({
-          peerId: frame.from,
-          q: envelope.q,
-          wireMsgId: frame.msgId,
-          kind: envelope.k,
-          payload: envelope.p,
-          ttlSec: envelope.x,
-          sessionTag: envelope.s ?? null,
-          verbs: envelope.a,
-          ts: frame.ts,
-          arrivedAt,
-          ...(approvalWork === undefined ? {} : { work: approvalWork }),
-        });
-        if (this.stale(gen)) return;
-        // Replays and hostile q re-binds cannot smuggle a fresh event/state
-        // snapshot beside the append-once request. Only the frame that won
-        // the approval insert may contribute its structured facts.
-        if (stored && approvalWork !== undefined) {
-          await db.recordAiWork(
-            frame.from,
-            frame.msgId,
-            arrivedAt,
-            approvalWork,
-            'approval',
-          );
-        }
-        // A relock crossed the write: leave WITHOUT acking, exactly as the
-        // vault branch does — acking would purge the server's copy of a
-        // frame this phone never persisted, and redelivery is the only
-        // repair there is.
-        if (this.stale(gen)) return;
-        await this.noteSeen(frame.msgId);
-        this.ws.send({ type: 'ack', msgId: frame.msgId });
-        this.notify();
+        await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
         return;
       }
       // SIBLING SYNC: a typed sync
@@ -5847,14 +5995,16 @@ class MessagingService {
           const sibling = (await db.listLinkedDevices()).find(
             d => d.userId === frame.from && d.state === 'linked',
           );
+          // A relock during the lookup: the open workspace may be another
+          // one now, so nothing is applied there and nothing is acked.
+          if (this.stale(gen)) return;
           if (sibling) {
-            const outcome = await this.applySiblingSyncEnvelope(frame.from, envelope);
+            const outcome = await this.applySiblingSyncEnvelope(frame.from, envelope, gen);
             if (this.stale(gen)) return;
             if (outcome === 'applied') this.notify();
           }
         }
-        await this.noteSeen(frame.msgId);
-        this.ws.send({ type: 'ack', msgId: frame.msgId });
+        await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
         return;
       }
       // THE SIGNED PEER-FACING ROSTER NOTICE: a
@@ -5882,8 +6032,7 @@ class MessagingService {
           if (this.stale(gen)) return;
           if (outcome === 'applied') this.notify();
         }
-        await this.noteSeen(frame.msgId);
-        this.ws.send({ type: 'ack', msgId: frame.msgId });
+        await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
         return;
       }
       // The floor of the reserved x.* carrier namespace: ANY x.* kind
@@ -5901,12 +6050,19 @@ class MessagingService {
       // never clear, and a blanked preview line (previewFor yields '' for
       // carriers, so the touch wrote '' over the chat's last words). No
       // row, no preview, no notify, nothing logged. A kind a build CAN use
-      // (x.approval, when it ships) takes its branch ABOVE this one; this
-      // drop staying the floor is what makes a future x.* kind deployable
-      // against builds already in the field.
-      if (text.startsWith('{"tcm":"x.')) {
-        await this.noteSeen(frame.msgId);
-        this.ws.send({ type: 'ack', msgId: frame.msgId });
+      // takes its branch ABOVE this one; this drop staying the floor is what
+      // makes a future x.* kind deployable against builds already in the
+      // field. The control kinds builds up to 34 and their agent clients
+      // still send (approval requests and answers, streamed edits) land here
+      // too: acknowledged and dropped, with no row and no state. The kind is
+      // read as envelope.ts reads every declared kind — JSON whitespace after
+      // the colon, a kind cut short, an escape — because builds up to 34
+      // parsed a spaced control as a control, and it must not become a
+      // message here now that its schema is gone. Only this body's own kind
+      // decides here: a room message or device leg wrapping a control still
+      // reaches its own handler, which drops what it wraps.
+      if (declaresReservedCarrier(text)) {
+        await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
         return;
       }
       // Rooms, the receive path. After the block drop —
@@ -5929,8 +6085,7 @@ class MessagingService {
         // person's profile, so anything past a generous clock-skew window is
         // not applied. (Their next card, correctly dated, still lands.)
         if (envelope.v > Date.now() + PROFILE_FUTURE_TOLERANCE_MS) {
-          await this.noteSeen(frame.msgId);
-          this.ws.send({ type: 'ack', msgId: frame.msgId });
+          await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
           return;
         }
         // A profile card updates who this person is, it is not a message:
@@ -5948,28 +6103,7 @@ class MessagingService {
           version: envelope.v,
         });
         if (this.stale(gen)) return;
-        const receivedAt = Date.now();
-        if (envelope.work !== undefined) {
-          await db.recordAiWork(
-            frame.from,
-            frame.msgId,
-            receivedAt,
-            envelope.work,
-            'profile',
-          );
-          if (this.stale(gen)) return;
-        }
-        if (envelope.notifyPrefAck !== undefined) {
-          await db.applyAiNotifyPreferenceAck(
-            frame.from,
-            envelope.notifyPrefAck.q,
-            envelope.notifyPrefAck.routine,
-            receivedAt,
-          );
-          if (this.stale(gen)) return;
-        }
-        await this.noteSeen(frame.msgId);
-        this.ws.send({ type: 'ack', msgId: frame.msgId });
+        await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
         if (envelope.att && envelope.key) {
           this.queueAvatarDownload(
             frame.from,
@@ -5993,8 +6127,7 @@ class MessagingService {
         // guard the profile card uses — a frame dated far ahead would win
         // forever and freeze the timer.
         if (envelope.v > Date.now() + PROFILE_FUTURE_TOLERANCE_MS) {
-          await this.noteSeen(frame.msgId);
-          this.ws.send({ type: 'ack', msgId: frame.msgId });
+          await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
           return;
         }
         await db.upsertChat(frame.from);
@@ -6003,7 +6136,9 @@ class MessagingService {
         // Arm what is already here so turning the timer ON starts the clock
         // on the visible backlog rather than only on what arrives next.
         if (applied && envelope.s > 0 && !this.stale(gen)) {
-          await db.armExpiry(frame.from, envelope.s, Date.now());
+          const armedAt = Date.now();
+          await db.armExpiry(frame.from, envelope.s, armedAt);
+          this.scheduleExpirySweep(armedAt + envelope.s * 1000, gen);
         }
         // THE ANNOUNCEMENT ROW, and it must come AFTER armExpiry.
         //
@@ -6046,9 +6181,13 @@ class MessagingService {
             token,
           );
         }
-        await this.noteSeen(frame.msgId);
-        this.ws.send({ type: 'ack', msgId: frame.msgId });
-        if (applied) this.notify();
+        if (applied) {
+          await this.ackInbound(frame.msgId);
+          if (!this.stale(gen)) void linkMessageNotice(frame.from, frame.msgId, frame.from, frame.msgId);
+          this.notify();
+        } else {
+          await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
+        }
         return;
       }
       if (envelope?.tcm === 'vault') {
@@ -6125,9 +6264,13 @@ class MessagingService {
             token,
           );
         }
-        await this.noteSeen(frame.msgId);
-        this.ws.send({ type: 'ack', msgId: frame.msgId });
-        if (applied) this.notify();
+        if (applied) {
+          await this.ackInbound(frame.msgId);
+          if (!this.stale(gen)) void linkMessageNotice(frame.from, frame.msgId, frame.from, frame.msgId);
+          this.notify();
+        } else {
+          await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
+        }
         return;
       }
       if (envelope?.tcm === 'read') {
@@ -6140,22 +6283,16 @@ class MessagingService {
         if (this.stale(gen)) return;
         const changed = await db
           .markRead(frame.from, envelope.ids, frame.ts)
-          .catch(() => 0);
-        await this.noteSeen(frame.msgId);
-        this.ws.send({ type: 'ack', msgId: frame.msgId });
-        // Only when something moved: a replayed receipt must not re-render
-        // every open list for no visible change.
-        if (changed > 0) this.notify();
+          .catch(() => null);
+        // The receipt is acknowledged even if the status write failed.
+        // Either way it leaves no message for this wake.
+        await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
+        if (changed !== null && changed > 0 && !this.stale(gen)) this.notify();
         return;
       }
 
-      // Everything from here down is CONTENT, and it runs through THE ONE
-      // SWITCH: applyContent. A room message reaches the identical
-      // method through handleGroupMessage with the room's context — same
-      // arms, same guards, same ack ordering — which is what "photos, files,
-      // locations, replies, edits, retractions and reactions work in rooms
-      // with zero duplication" means in code. A second copy of these arms
-      // has shipped drift twice; do not add one.
+      // Direct and wrapped messages share applyContent. Each caller supplies
+      // the conversation, row key, and sender context.
       // DEVICE FAN-OUT, receive half: a
       // grouped peer's leg wears the dev.msg wrapper. The row is keyed by
       // the SHARED id `m` — redelivery and any cross-path duplicate of the
@@ -6171,6 +6308,7 @@ class MessagingService {
           convId: anchor,
           senderId: frame.from,
           wireMsgId: frame.msgId,
+          enclosingWrappers: 1,
           rowMsgId: envelope.m,
           authorId: null,
           ts: frame.ts,
@@ -6189,6 +6327,7 @@ class MessagingService {
         convId: frame.from,
         senderId: frame.from,
         wireMsgId: frame.msgId,
+        enclosingWrappers: 0,
         rowMsgId: frame.msgId,
         authorId: null,
         ts: frame.ts,
@@ -6220,8 +6359,9 @@ class MessagingService {
         // tamper/corruption frame would likewise insert a visible error row.
         // Same two statements as the drop above, for the same reasons.
         await this.noteSeen(frame.msgId);
-        if (mustAckInbound(failed)) {
-          this.ws.send({ type: 'ack', msgId: frame.msgId });
+        if (!this.stale(gen)) {
+          if (mustAckInbound(failed)) this.ws.send({ type: 'ack', msgId: frame.msgId });
+          void removeMessageWake(frame.from, frame.msgId);
         }
         return;
       }
@@ -6412,6 +6552,15 @@ class MessagingService {
     this.ws.send({ type: 'ack', msgId });
   }
 
+  /** Withdraw only the wake, and only after a durable no-message decision. */
+  private async ackWithoutMessageNotice(senderId: string, wireMessageId: string, gen: number): Promise<void> {
+    if (this.stale(gen)) return;
+    await this.noteSeen(wireMessageId);
+    if (this.stale(gen)) return;
+    this.ws.send({ type: 'ack', msgId: wireMessageId });
+    void removeMessageWake(senderId, wireMessageId);
+  }
+
   /**
    * One authenticated `grp.*` frame, routed by kind. Every completed branch
    * acks BYTE-IDENTICALLY to a 1:1 frame — same two statements, same order —
@@ -6439,7 +6588,9 @@ class MessagingService {
     if (!selfId) return;
     switch (envelope.tcm) {
       case 'grp.msg':
-        return this.handleGroupMessage(frame, envelope, gen, token, spooled);
+        // The payload has authenticated. A storage error must neither be
+        // marked seen nor pass through the undecryptable-frame fallback.
+        return this.handleGroupMessage(frame, envelope, gen, token, spooled).catch(() => undefined);
       case 'grp.new':
         return this.handleGroupNew(frame, envelope, text, gen, token);
       case 'grp.roster':
@@ -6451,7 +6602,7 @@ class MessagingService {
       case 'grp.hist':
         return this.handleGroupHistory(frame, envelope, text, gen, token);
       case 'grp.consent':
-        return this.handleGroupConsent(frame, envelope, text, gen, token);
+        return this.handleGroupConsent(frame, gen);
     }
   }
 
@@ -6486,27 +6637,38 @@ class MessagingService {
     });
     if (room === null || this.stale(gen)) return;
     if (!room.deliver) {
-      await this.ackInbound(frame.msgId);
+      await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
       return;
     }
 
     if (room.byOwner && envelope.e) {
       const entry = envelope.e;
+      // A relayed control signal in the reserved `x.` namespace, however it
+      // is written, is never a message, and neither is an entry that is a
+      // wrapper (an entry is a message's own body): acknowledged and
+      // dropped, no row.
+      if (isReservedCarrierBody(entry.b, 1)) {
+        await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
+        return;
+      }
       // The timer binds, checked against MY clock and not the relayer's. The relayer filtered too, but its clock is not evidence:
       // without this a skewed or dishonest sender could hand back a message
       // the timer already took, and the timer would become a suggestion.
       const expiresAt = entry.x ?? null;
       if (expiresAt !== null && expiresAt <= Date.now()) {
-        await this.ackInbound(frame.msgId);
+        await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
         return;
       }
+      const rowId = entry.a + '.' + entry.m;
+      const held = await db.takeHeldRevision(envelope.g, rowId, 'in', entry.a);
+      if (this.stale(gen)) return;
       await db.insertMessage({
         // The author's own room key, NOT the relayer's — so the author's
         // first-hand copy is literally the same row if it ever arrives.
-        msgId: `${entry.a}.${entry.m}`,
+        msgId: rowId,
         peerId: envelope.g,
         direction: 'in',
-        body: entry.b,
+        ...this.receivedRevision(entry.b, held),
         ts: entry.t,
         status: 'received',
         // The CLAIMED author. Paired with sharedBy below, which is what stops
@@ -6527,11 +6689,15 @@ class MessagingService {
         // which the unread queries exclude, never a missing clock.
         arrivedAt: Date.now(),
       });
+      if (this.stale(gen)) return;
+      if (held) await this.finishHeldRevision(envelope.g, rowId, entry.a, held, gen);
+      if (this.stale(gen)) return;
+      this.scheduleExpirySweep(expiresAt, gen);
       // NO touchChat and NO notify. A newcomer handed 200 messages must not
       // get 200 notifications, and history must not reorder their chat list
       // to today or put a past message's words on a lock screen dated now.
       // The announcement leg below is the one thing that surfaces, once.
-      await this.ackInbound(frame.msgId);
+      await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
       return;
     }
 
@@ -6561,6 +6727,7 @@ class MessagingService {
       if (this.stale(gen)) return;
     }
     await this.ackInbound(frame.msgId);
+    if (!this.stale(gen)) void linkMessageNotice(frame.from, frame.msgId, envelope.g, frame.msgId);
     this.notify();
   }
 
@@ -6585,6 +6752,9 @@ class MessagingService {
     const result = await this.runGroupApply(async () => {
       if (this.stale(gen)) return null;
       const store = await db.loadGroupStore(envelope.g);
+      if (this.stale(gen)) return null;
+      if (await db.hasEndedRoom(envelope.g)) return { outcome: 'ignored' as const };
+      if (this.stale(gen)) return null;
       // The accept path names the room from the envelope; a later duplicate
       // keeps the stored anchor's name (written once).
       store.anchorName = store.anchorName ?? envelope.nm;
@@ -6597,9 +6767,9 @@ class MessagingService {
           seq: envelope.n,
           // The writer's class claims: stamped onto the
           // seed slots so THIS phone's fold knows which members the owner's
-          // records call machines — the consent surface can then be offered
-          // before any of them has spoken. Judged by the fold (authority
-          // lane only), never here.
+          // records call machines — so new composition skips them before
+          // any of them has spoken. Judged by the fold (authority lane
+          // only), never here.
           ...(envelope.ic !== undefined ? { integrations: envelope.ic } : {}),
         },
         ownerOnlyPolicy,
@@ -6632,7 +6802,14 @@ class MessagingService {
       );
       if (this.stale(gen)) return;
     }
-    await this.ackInbound(frame.msgId);
+    if (result.outcome !== 'ignored') {
+      await this.replayPendingRoomTraffic(gen, envelope.g, token);
+      if (this.stale(gen)) return;
+    }
+    if (result.outcome === 'accepted') {
+      await this.ackInbound(frame.msgId);
+      if (!this.stale(gen)) void linkMessageNotice(frame.from, frame.msgId, envelope.g, frame.msgId);
+    } else await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
     // 'merged' moved slots (or recreated a hidden room) with no new surface
     // row; 'ignored' — an exact replay, or a forged re-anchor from a second
     // writer — changed nothing and re-renders nothing.
@@ -6710,235 +6887,170 @@ class MessagingService {
         if (this.stale(gen)) return;
       }
     }
-    await this.ackInbound(frame.msgId);
-    if (visible) this.notify();
-  }
-
-  /**
-   * `grp.consent` — the member-consent announcement. A
-   * SOVEREIGN self-statement, closest in shape to grp.roster's self lane: the
-   * AUTHENTICATED sender (`frame.from`) tells the room their OWN
-   * sharing stance toward one agent — "Bob isn't sharing with Claude" and its
-   * consented counterpart. There is no authority decision and no roster
-   * mutation; a member may always narrate their own consent. TWO gates:
-   * (1) MEMBERSHIP — a non-member (or a removed member) cannot narrate a room
-   * they are not in, so a stance from anyone the fold does not currently place
-   * `in` stores no row; (2) the SUBJECT is an agent-class member of THIS room —
-   * a stance is only meaningful about an agent, so `a` must be in the same
-   * marker-OR-record set the consent surface reads (machine_peers ∪ ai-marked
-   * authors here), exactly as grp.roster validates its `m` against the fold.
-   * Without it a modified client could emit `grp.consent` naming an arbitrary
-   * account and render a misleading system line ("Mallory isn't sharing with
-   * Bob"). Because the announcer is `frame.from` and never a payload field, a
-   * peer can only ever announce THEIR OWN stance.
-   *
-   * Stored exactly as a roster announcement: the envelope JSON is the row
-   * body, `authorId` is the authenticated sender, and there is NO `arrivedAt`
-   * — a sharing change is an event, not a message, so it never raises an
-   * unread count (handleGroupRoster's rule). The relay saw only ciphertext
-   * (relay-blind): it routed one opaque leg per member, learning nothing of who
-   * shares with whom.
-   */
-  private async handleGroupConsent(
-    frame: MsgFrame,
-    envelope: Extract<GroupEnvelope, { tcm: 'grp.consent' }>,
-    text: string,
-    gen: number,
-    token: number,
-  ): Promise<void> {
-    const group = await db.getGroup(envelope.g);
-    // Pre-anchor / unknown room: no surface to announce into (grp.roster's
-    // floor). Ack so the frame drains rather than redelivering forever.
-    if (!group || this.stale(gen)) {
-      await this.ackInbound(frame.msgId);
-      return;
-    }
-    const slots = await db.listGroupMemberSlots(envelope.g);
-    const fold = foldRoster(group.ownerId, slots, ownerOnlyPolicy);
-    // Gate 1 — MEMBERSHIP. `frame.from` is authenticated, so this reads the
-    // sender's OWN membership, never a claim: a removed member or a stranger
-    // who learned the gid stores no row.
-    // Gate 2 — the SUBJECT is an agent-class member of THIS room: the
-    // marker-OR-record set the consent surface reads, plus
-    // the fold's roster class — the owner's authoritative write — so a
-    // stance about a never-spoken agent stores its row on the stranger's
-    // phone too. A stance about a non-agent account stays meaningless and a
-    // spoof vector: no row, no system line. (The CLI's room-render.ts holds
-    // the same three-signal gate.)
-    const agentIds = new Set<string>([
-      ...(await db.listMachinePeers()),
-      ...(await db.listRoomAgentAuthorIds(envelope.g)),
-      ...fold.members.filter(id => fold.classes[id] === 'integration'),
-    ]);
-    const visible =
-      verdictFor(fold, frame.from) === 'in' && agentIds.has(envelope.a);
     if (visible) {
-      await db.insertMessage({
-        msgId: frame.msgId,
-        peerId: envelope.g,
-        direction: 'in',
-        body: text,
-        ts: frame.ts,
-        status: 'received',
-        authorId: frame.from,
-      });
-      if (this.stale(gen)) return;
-      await this.touchChatOrdered(
-        envelope.g,
-        frame.ts,
-        async () => previewFor(text),
-        token,
-      );
-      if (this.stale(gen)) return;
-    }
-    await this.ackInbound(frame.msgId);
+      await this.ackInbound(frame.msgId);
+      if (!this.stale(gen)) void linkMessageNotice(frame.from, frame.msgId, envelope.g, frame.msgId);
+    } else await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
     if (visible) this.notify();
   }
 
   /**
-   * The member-consent DECISION, driven from
-   * the room's roster surface. The human chooses whether the room's agent may
-   * hear them, and this does the three things that decision means, in the
-   * order the rule fixes:
-   *
-   *  1. THE EDGE, blocking. `share` writes the global pairwise edge
-   *     (POST /v1/consent); `hold` deletes it (DELETE). This is the ONLY act
-   *     that gates delivery — "consenting writes the pairwise edge, refusing writes
-   *     nothing" — so nothing local may claim a stance the server never took.
-   *     A refused call throws: the decision did not take.
-   *  2. THE LOCAL RECORD, after the edge call settles. The route's 204 is
-   *     UNIFORM: stored, already-stored, nonexistent, non-integration
-   *     and over-cap are indistinguishable, so this client's own row is the
-   *     ONLY place it knows it tried. Best-effort (the CLI's
-   *     recordConsentGrant precedent): a full disk cannot un-take a decision
-   *     the server already accepted.
-   *  3. THE ANNOUNCEMENT, best-effort. A grp.consent event sealed
-   *     into the room so every HUMAN author learns who the agent can and
-   *     cannot hear before typing. `share` reaches the full roster, including
-   *     the agent whose newly written edge admits that leg. `hold` reaches
-   *     humans only: every recognized agent is intentionally outside the
-   *     audience after the subject's edge is deleted. The subject learns on
-   *     its next server-refused frame.
-   *     A read-only room or an unsendable human leg must not un-take the
-   *     decision — the caller is told "sharing changed, room not told".
-   *
-   * REVOKE FIRST, TELL HUMANS ONLY. Privacy does
-   * not wait for courtesy delivery. Both directions therefore run edge →
-   * local record → announcement. For share, that is POST then full-roster
-   * fan-out. For hold, it is DELETE immediately, then `refused`, then a
-   * human-only fan-out. There is no receipt gate and no ordering exception:
-   * no agent leg can race the DELETE because none exists.
-   *
-   * The hold failure matrix is now clean:
-   *  (a) DELETE fails → throw; no local record and no announcement. Nothing
-   *      changed and the caller can retry without a contradictory room row.
-   *  (b) DELETE succeeds, announcement fails → the refusal stands and the
-   *      result carries `announced:false`; the screen says sharing stopped
-   *      but the room was not told.
-   *  (c) both succeed → the edge is gone and the human room was told.
-   *
-   * `atCap` is computed from LOCAL COUNT ALONE. The server stores while
-   * edges < CONSENT_MAX_EDGES, so the CONSENT_MAX_EDGES-th share still takes and
-   * only the next one is dropped: a local count of exactly CONSENT_MAX_EDGES
-   * implies nothing was lost, and only a count STRICTLY ABOVE it (recorded after
-   * the opaque 204) is the first that implies a prior full slate and a
-   * possibly-dropped write — hence `> CONSENT_MAX_EDGES`, not `>=`. When it
-   * trips, the app may say so gently. It is a lower bound on the server's real
-   * count
-   * (edges from another client are not here), which is why the surface is
-   * hedged and advisory, and it NEVER probes the route to check: there is no
-   * read route, deliberately.
+   * `grp.consent` — a member's announcement that they share, or stopped
+   * sharing, their messages with an AI agent in the room. Builds up to 34
+   * still send it. This build shows no such line any more: the frame is
+   * acknowledged and dropped, with no row, no preview and no notification.
+   * Rows an earlier build stored stay in the thread as history.
    */
-  async setRoomConsent(
-    groupId: string,
-    agentId: string,
-    share: boolean,
-  ): Promise<{ atCap: boolean; announced: boolean }> {
-    // Duress, ABOVE the token check — exactly as sendText and
-    // fanOutMembership branch before any token or wire touch. A decoy decision
-    // must visibly SUCCEED while touching nothing real: no server edge, no
-    // announcement, no wire. The local echo lands in the decoy workspace
-    // (conn() already points there), so the surface reflects the choice like
-    // every other decoy action, and nothing distinguishes it from a real one.
-    // We do NOT lean on `this.token` being null here (start() throws in
-    // duress): that invariant is the defense-in-depth the codebase refuses to
-    // rely on, so the seam is explicit.
+  private async handleGroupConsent(frame: MsgFrame, gen: number): Promise<void> {
+    await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
+  }
+
+  /**
+   * Stop sharing with one agent, from Settings or from its conversation:
+   * withdraw the grant that let it receive this user's messages, record that
+   * here, and tell the people in every room this user shares with it.
+   *
+   *  1. DELETE /v1/consent/{agent}, first. A refusal or a network failure
+   *     throws, and nothing local changes. The route answers the same for a
+   *     grant that is already gone, so trying again is always safe.
+   *  2. The local record (`refused`). Whether this account is recognised as
+   *     an agent here depends on it, so a failed write is NOT success: the
+   *     refresh is skipped, nothing is announced, and
+   *     `SharingNotRecordedError` tells the caller that the server took it
+   *     and this device did not; a second try completes.
+   *  3. The recognised agents are re-read (with the one change applied by
+   *     hand if the re-read fails), so the conversation is an ordinary one
+   *     again unless another record still names it.
+   *  4. Best-effort, in every room this user and the agent are both in: a
+   *     `grp.consent` hold for the people there (fanOutMembership narrows a
+   *     hold to them). Members on this build ignore it; members on earlier
+   *     builds see the line.
+   *
+   * In a duress session the decoy records the withdrawal and nothing else
+   * happens: no request, no announcement.
+   */
+  async stopSharingWithAgent(agentId: string): Promise<void> {
     if (session.mode === 'duress') {
-      await db
-        .setAgentConsent(agentId, share ? 'consented' : 'refused', Date.now())
-        .catch(() => {});
-      return { atCap: false, announced: true };
+      await db.setAgentConsent(agentId, 'refused', Date.now()).catch(() => {});
+      return;
     }
     const gen = this.generation;
     const token = this.token;
     if (!token) throw new Error('messaging not started');
-    // The group-visible announcement, best-effort in BOTH directions (see
-    // the doc comment's matrix). For a hold, fanOutMembership itself narrows
-    // the delivery audience to humans after keeping the normal room gates.
-    let announced = false;
-    const announce = async (): Promise<void> => {
+    await apiConsentDelete(token, agentId);
+    if (this.stale(gen)) return;
+    try {
+      await db.setAgentConsent(agentId, 'refused', Date.now());
+    } catch {
+      throw new SharingNotRecordedError();
+    }
+    if (this.stale(gen)) return;
+    await this.refreshAfterGrantWithdrawn(agentId, true, gen);
+    let rooms: db.GroupRow[] = [];
+    try {
+      rooms = await db.listGroups();
+    } catch {
+      rooms = [];
+    }
+    for (const room of rooms) {
       if (this.stale(gen)) return;
       try {
-        const seq = await db.reserveGroupSeq(groupId, 'writer');
-        if (this.stale(gen)) return;
-        await this.fanOutMembership(groupId, {
-          tcm: 'grp.consent',
-          g: groupId,
-          a: agentId,
-          s: share ? 'share' : 'hold',
-          n: seq,
-        });
-        if (this.stale(gen)) return;
-        announced = true;
+        const fold = foldRoster(
+          room.ownerId,
+          await db.listGroupMemberSlots(room.groupId),
+          ownerOnlyPolicy,
+        );
+        if (
+          !this.selfUserId ||
+          !fold.members.includes(this.selfUserId) ||
+          !fold.members.includes(agentId)
+        ) {
+          continue;
+        }
       } catch {
-        announced = false;
+        continue;
       }
-    };
-    if (share) {
-      // 1. The edge — the delivery-gating act, first. A throw propagates:
-      //    the decision did not take, and nothing after may claim it did.
-      await apiConsentWrite(token, agentId);
-      if (this.stale(gen)) return { atCap: false, announced: false };
-      // 2. This client's memory of its own act, after the uniform 204.
-      try {
-        await db.setAgentConsent(agentId, 'consented', Date.now());
-      } catch {
-        /* the edge stands; only this client's local record is poorer */
-      }
-      if (this.stale(gen)) return { atCap: false, announced: false };
-      // 3. Announce — the leg to the agent rides the edge just written.
-      await announce();
-    } else {
-      // 1. Revoke FIRST. Privacy does not wait for a courtesy frame; a throw
-      //    leaves both local state and the room untouched.
-      await apiConsentDelete(token, agentId);
-      // The old-token DELETE may finish after a relock, but its continuation
-      // must never write stance/sequence/outbox state into the newly active
-      // workspace. It cannot be cancelled here; generation ownership makes
-      // its successful partial outcome explicit instead.
-      if (this.stale(gen)) return { atCap: false, announced: false };
-      // 2. This client's memory of its own act, after the delete stood.
-      try {
-        await db.setAgentConsent(agentId, 'refused', Date.now());
-      } catch {
-        /* the edge fell; only this client's local record is poorer */
-      }
-      if (this.stale(gen)) return { atCap: false, announced: false };
-      // 3. Tell the humans. No recognized agent gets a leg; the subject's next
-      //    refused server frame is how it learns the edge is gone.
-      await announce();
+      await this.announceHold(room.groupId, agentId, gen);
     }
-    if (this.stale(gen)) return { atCap: false, announced: false };
-    // 4. The cap surface, from local state ONLY — never the wire.
-    let atCap = false;
-    if (share) {
-      try {
-        atCap = (await db.countConsentedAgents()) > CONSENT_MAX_EDGES;
-      } catch {
-        atCap = false;
-      }
+  }
+
+  /**
+   * Tell the people in one room that this user stopped sharing with
+   * `agentId`: a `grp.consent` hold, best-effort. True when it was sent.
+   */
+  private async announceHold(
+    groupId: string,
+    agentId: string,
+    gen: number,
+  ): Promise<boolean> {
+    if (this.stale(gen)) return false;
+    try {
+      const seq = await db.reserveGroupSeq(groupId, 'writer');
+      if (this.stale(gen)) return false;
+      await this.fanOutMembership(groupId, {
+        tcm: 'grp.consent',
+        g: groupId,
+        a: agentId,
+        s: 'hold',
+        n: seq,
+      });
+      return !this.stale(gen);
+    } catch {
+      return false;
     }
-    return { atCap, announced };
+  }
+
+  /**
+   * After a grant was withdrawn, re-read the recognised agents. If the
+   * re-read fails, the one change is applied by hand — and only when the
+   * `refused` record was written: an unwritten record still says
+   * 'consented', and the set keeps saying what the store says.
+   */
+  private async refreshAfterGrantWithdrawn(
+    agentId: string,
+    recorded: boolean,
+    gen: number,
+  ): Promise<void> {
+    if (
+      !(await this.refreshRecognisedAgents()) &&
+      recorded &&
+      !this.stale(gen) &&
+      this.recognisedAgentIds.get(agentId) === 'grant'
+    ) {
+      this.recognisedAgentIds.delete(agentId);
+      this.noteRecognisedChange();
+    }
+  }
+
+  /**
+   * Record here that the server retired `peerId`'s key (a Disconnect it
+   * confirmed), tell this account's linked devices, and re-read the
+   * recognised agents — applying the one change by hand if the re-read
+   * fails: a machine record outranks every other source. `gen` is from
+   * before the request; a relock since then writes nothing and answers
+   * false.
+   */
+  async recordMachineDisconnected(peerId: string, gen: number): Promise<boolean> {
+    if (this.stale(gen)) return false;
+    // Asked again inside the write's own transaction: the write can wait
+    // behind others, and a relock in that wait writes nothing.
+    if (!(await db.recordMachineRevoked(peerId, Date.now(), () => !this.stale(gen)))) {
+      return false;
+    }
+    if (this.stale(gen)) return false;
+    // Linked devices hear the machine list moved, as after any revoke.
+    void this.syncMachinePeers();
+    if (!(await this.refreshRecognisedAgents()) && !this.stale(gen)) {
+      this.recognisedAgentIds.set(peerId, 'machine');
+      this.noteRecognisedChange();
+    }
+    return true;
+  }
+
+  /** The current session, for a caller that must know no relock crossed its
+   * request before it records the answer (recordMachineDisconnected). */
+  sessionGeneration(): number {
+    return this.generation;
   }
 
   /**
@@ -6987,7 +7099,10 @@ class MessagingService {
       );
       if (this.stale(gen)) return;
     }
-    await this.ackInbound(frame.msgId);
+    if (visible) {
+      await this.ackInbound(frame.msgId);
+      if (!this.stale(gen)) void linkMessageNotice(frame.from, frame.msgId, envelope.g, frame.msgId);
+    } else await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
     if (visible) this.notify();
   }
 
@@ -7036,7 +7151,10 @@ class MessagingService {
       });
       if (this.stale(gen)) return;
     }
-    await this.ackInbound(frame.msgId);
+    if (declinedVisibly) {
+      await this.ackInbound(frame.msgId);
+      if (!this.stale(gen)) void linkMessageNotice(frame.from, frame.msgId, envelope.g, frame.msgId);
+    } else await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
     if (result.applied === 'purged' || declinedVisibly) this.notify();
   }
 
@@ -7056,51 +7174,25 @@ class MessagingService {
     gen: number,
     token: number,
     spooled: boolean,
+    replayed = false,
   ): Promise<void> {
     const selfId = this.selfUserId!;
-    const room = await this.runGroupApply(async () => {
-      if (this.stale(gen)) return null;
-      const store = await db.loadGroupStore(envelope.g);
-      if (store.getOwner() === undefined) {
-        // A room this phone does not hold — never anchored, or ended by a
-        // counted grp.del: decrypted and acked byte-identically (ratchet
-        // health, the gate table), then discarded quietly.
-        return { deliver: false as const };
-      }
-      noteRoomTraffic(store, selfId, ownerOnlyPolicy);
-      await store.persist();
-      if (!store.isPresent()) {
-        // Locally deleted AND my own fold says I am out (left, then
-        // deleted): straggler traffic recreates nothing.
-        return { deliver: false as const };
-      }
-      const fold = foldRoster(store.getOwner()!, store.listSlots(), ownerOnlyPolicy);
-      return {
-        deliver: true as const,
-        // A sender my fold says is OUT still renders — as a
-        // visibly tagged, attributed row, never a member's bubble, never a
-        // silent drop. Removal is not simultaneous: some of these are
-        // honest words from someone who does not yet know, and silent
-        // omission is itself the tell the design exists to prevent. A sender you
-        // never want to hear again is what BLOCK is for, and blocked senders
-        // were already dropped whole at the top of handleIncomingInner.
-        outsider: verdictFor(fold, frame.from) !== 'in',
-      };
-    });
-    if (room === null || this.stale(gen)) return;
-    if (!room.deliver) {
-      await this.ackInbound(frame.msgId);
-      return;
-    }
+    if (this.stale(gen) || session.mode !== 'real') return;
     const inner = parseEnvelope(envelope.b);
     if (
-      inner &&
-      (isCallTcm(inner.tcm) ||
-        inner.tcm === 'timer' ||
-        inner.tcm === 'vault' ||
-        inner.tcm === 'profile' ||
-        inner.tcm === 'read' ||
-        isGroupTcm(inner.tcm))
+      (inner &&
+        (isCallTcm(inner.tcm) ||
+          inner.tcm === 'timer' ||
+          inner.tcm === 'vault' ||
+          inner.tcm === 'profile' ||
+          inner.tcm === 'read' ||
+          isGroupTcm(inner.tcm))) ||
+      // A control signal in the reserved `x.` namespace, parsed or not and
+      // however it is spaced, or a wrapper inside this one (no build nests
+      // them). Read from the declared kind so a shape this build cannot
+      // parse is dropped too, and dropped BEFORE supersedeRelayed below can
+      // let it overwrite a relayed row.
+      isReservedCarrierBody(envelope.b, 1)
     ) {
       // Not conversation. The pairwise settings kinds have room-native
       // counterparts (`grp.set`; the design turns receipts off) and applying one
@@ -7109,7 +7201,41 @@ class MessagingService {
       // is the laundering refusal (the schema already refuses to parse
       // one, so that limb is belt-and-braces). Receiver-permissive: acked,
       // dropped quietly, no row.
-      await this.ackInbound(frame.msgId);
+      await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
+      return;
+    }
+    const classify = async () => {
+      if (this.stale(gen)) return null;
+      const store = await db.loadGroupStore(envelope.g);
+      if (this.stale(gen)) return null;
+      const owner = store.getOwner();
+      if (owner === undefined) {
+        // Serialize the write with invitation and deletion so an invitation
+        // cannot finish its replay just before an early message is parked.
+        if (replayed || session.mode !== 'real') return null;
+        const parkedAt = Date.now();
+        const parked = await db.parkRoomTraffic({
+          wireId: frame.msgId, groupId: envelope.g, senderId: frame.from,
+          ts: frame.ts, body: JSON.stringify(envelope),
+        }, parkedAt);
+        if (parked === 'parked') {
+          this.scheduleExpirySweep(parkedAt + db.PENDING_ROOM_TRAFFIC_TTL_MS, gen);
+        }
+        return { deliver: false as const, parked: parked === 'parked' };
+      }
+      noteRoomTraffic(store, selfId, ownerOnlyPolicy);
+      await store.persist();
+      // A Room I left and deleted stays gone. An outsider's content in a
+      // Room I can see still renders, visibly attributed to its author.
+      if (!store.isPresent()) return { deliver: false as const, parked: false };
+      const fold = foldRoster(owner, store.listSlots(), ownerOnlyPolicy);
+      return { deliver: true as const, outsider: verdictFor(fold, frame.from) !== 'in' };
+    };
+    const room = await (replayed ? classify() : this.runGroupApply(classify));
+    if (room === null || this.stale(gen)) return;
+    if (!room.deliver) {
+      if (room.parked) await this.ackInbound(frame.msgId);
+      else await this.ackWithoutMessageNotice(frame.from, frame.msgId, gen);
       return;
     }
     // The room lane's Art. 50 claim, resolved ONCE for both writes below:
@@ -7118,27 +7244,13 @@ class MessagingService {
     // The marker's other door: the compose funnel now marks an envelope-shaped `b`
     // inside as well, so the claim survives paths that relay only `b`).
     const aiClaim = envelope.ai === true || aiOriginOf(inner);
-    // If someone relayed me this message as history and the author's own copy
-    // has now arrived, the author wins: applyContent's INSERT OR IGNORE would
-    // otherwise leave the relayer's unauthenticated account standing forever
-    // in front of the real words. Upgrades provenance only, never the reverse
-    // — and the first-hand copy's ai claim lands with it, raise-only,
-    // or the author's own marked message would stay unbadged forever behind
-    // the relayer's unmarked account.
-    await db.supersedeRelayed(
-      envelope.g,
-      `${frame.from}.${envelope.m}`,
-      envelope.b,
-      frame.ts,
-      aiClaim,
-    );
-    if (this.stale(gen)) return;
     await this.applyContent({
       gen,
       token,
       convId: envelope.g,
       senderId: frame.from,
       wireMsgId: frame.msgId,
+      enclosingWrappers: 1,
       rowMsgId: `${frame.from}.${envelope.m}`,
       authorId: frame.from,
       ts: frame.ts,
@@ -7148,37 +7260,102 @@ class MessagingService {
       text: envelope.b,
       envelope: inner,
       spooled,
+      parkedReplay: replayed,
     });
   }
 
+  private roomReplayRetry: { gen: number; dueAt: number } | null = null;
+
+  private scheduleRoomReplayRetry(gen: number): void {
+    if (this.stale(gen) || this.roomReplayRetry?.gen === gen) return;
+    // Share the expiry wake so stopping messaging cancels both jobs.
+    const dueAt = Date.now() + 30_000;
+    this.roomReplayRetry = { gen, dueAt };
+    this.scheduleExpirySweep(dueAt, gen);
+  }
+
+  private async replayPendingRoomTraffic(gen: number, groupId?: string, token?: number): Promise<void> {
+    await this.runGroupApply(async () => {
+      if (this.stale(gen) || session.mode !== 'real') return;
+      for (const row of await db.listPendingRoomTraffic(Date.now(), groupId)) {
+        if (this.stale(gen)) return;
+        try {
+          // Held devices replay when accepted. A block is a terminal drop.
+          const gate = await inboundGateFor(row.senderId);
+          if (this.stale(gen)) return;
+          const deadline = await db.pendingRoomTrafficDeadline(row.wireId);
+          if (this.stale(gen)) return;
+          if (deadline === null) continue;
+          const now = Date.now();
+          if (deadline <= now) {
+            await db.dropPendingRoomTraffic(row.wireId, now);
+            continue;
+          }
+          if (gate === 'hold') continue;
+          const blocked = !mayPersistInbound(this.blockStateFor(row.senderId));
+          if (!blocked) {
+            const envelope = parseEnvelope(row.body);
+            if (envelope?.tcm !== 'grp.msg' || envelope.g !== row.groupId) {
+              this.scheduleRoomReplayRetry(gen);
+              continue;
+            }
+            await this.handleGroupMessage({
+              type: 'msg', from: row.senderId, msgId: row.wireId,
+              ts: row.ts, msgType: 'ciphertext', payload: '',
+            }, envelope, gen, token ?? this.claimDispatchToken(), true, true);
+          }
+          if (this.stale(gen)) return;
+          await db.dropPendingRoomTraffic(row.wireId);
+          if (blocked && !this.stale(gen)) void removeMessageWake(row.senderId, row.wireId);
+        } catch {
+          this.scheduleRoomReplayRetry(gen);
+        }
+      }
+    }).catch(() => this.scheduleRoomReplayRetry(gen));
+  }
+
+  private receivedRevision(body: string, held: Awaited<ReturnType<typeof db.takeHeldRevision>>) {
+    if (held?.kind === 'del') return { body: '', deletedAt: held.ts };
+    if (held?.kind === 'edit') return { body: rewriteBody(body, held.text), editedAt: held.ts };
+    return { body };
+  }
+
+  /** The insert may have met an existing row. Revise that row's own body. */
+  private async finishHeldRevision(
+    peerId: string, rowId: string, authorId: string,
+    held: NonNullable<Awaited<ReturnType<typeof db.takeHeldRevision>>>, gen: number,
+  ): Promise<void> {
+    if (held.kind === 'edit') {
+      const row = await db.getMessage(rowId, 'in');
+      if (this.stale(gen)) return;
+      if (row?.peerId === peerId) {
+        await db.applyEdit(peerId, rowId, 'in', rewriteBody(row.body, held.text), held.ts);
+      }
+    } else {
+      await db.tombstoneMessage(peerId, rowId, 'in', held.ts);
+    }
+    if (!this.stale(gen)) await db.dropHeldRevision(rowId, 'in', authorId);
+  }
+
   /**
-   * THE ONE CONTENT SWITCH. Both inbound content paths end here: a
-   * 1:1 frame with its own context, a room message with the room's. The
-   * arms are the moved-not-copied bodies of the earlier inline branches;
-   * every difference between the two callers is DATA in the context, plus
-   * the two resolvers below — never a second copy of an arm. That absence
-   * of duplication is load-bearing and tested by source scan: two copies of
-   * a switch arm pass every test and then drift, and that exact failure has
-   * shipped twice.
+   * Direct, device, and Room messages share one switch so all three use the
+   * same persistence and acknowledgement rules. The structure tests in
+   * messaging.groups.receive.test.ts verify that each content arm exists
+   * only here and each receive path reaches it.
    */
   private async applyContent(ctx: ContentContext): Promise<void> {
     const { gen, envelope, text } = ctx;
     const arrivedAt = Date.now();
-    if (envelope?.tcm === 'x.edit') {
-      // A relay-only intermediate arriving as a DURABLE send. The
-      // 1:1 stored case never reaches here — the x.* namespace floor in
-      // the inbound handler drops it first — so this arm is the ROOM-
-      // WRAPPED case (`grp.msg` wrapping an x.edit body slips past that
-      // floor and past the not-conversation drop, both of which predate
-      // the kind). Acked and ignored whole: no messages row (a raw
-      // carrier at rest — the same rule-4 defect the floor's comment
-      // records), no overlay (the relay lane is the ONLY door — honoring
-      // a durable copy would freeze a half-sentence on any phone that
-      // fetches it hours later, the exact failure the 15s fade exists to
-      // prevent), no preview, no unread, no notify. Seen-then-acked so
-      // redelivery cannot retry what was refused on purpose.
-            await this.noteSeen(ctx.wireMsgId);
-      this.ws.send({ type: 'ack', msgId: ctx.wireMsgId });
+    if (isReservedCarrierBody(text, ctx.enclosingWrappers)) {
+      // A control signal in the reserved `x.` namespace arriving inside a
+      // wrapper (a device leg here; the room and history paths drop it before
+      // reaching this switch), or a wrapper inside a device leg. Routed on
+      // the declared kind, parsed or not and however it is spaced:
+      // acknowledged and dropped whole, with no messages row (a carrier at
+      // rest would be an invisible row, a phantom unread and a blanked chat
+      // line), no state, no preview and no notification. Builds up to 34 and
+      // their agent clients still send such frames.
+      await this.ackWithoutMessageNotice(ctx.senderId, ctx.wireMsgId, gen);
       return;
     }
     if (envelope?.tcm === 'edit' || envelope?.tcm === 'del') {
@@ -7200,8 +7377,7 @@ class MessagingService {
         // applied, and NOT HELD — parking it under any key is exactly how a
         // forgery got to suppress the genuine retraction. Acked, so the
         // forgery cannot redeliver either.
-        await this.noteSeen(ctx.wireMsgId);
-        this.ws.send({ type: 'ack', msgId: ctx.wireMsgId });
+        await this.ackWithoutMessageNotice(ctx.senderId, ctx.wireMsgId, gen);
         return;
       }
       const applied =
@@ -7224,32 +7400,6 @@ class MessagingService {
               stamp,
             );
       if (this.stale(gen)) return;
-      if (
-        envelope.tcm === 'edit' &&
-        envelope.work !== undefined &&
-        ctx.authorId === null &&
-        ctx.convId === ctx.senderId
-      ) {
-        // A duplicate terminal edit may already have applied before a crash.
-        // The anchor's presence is enough to record its idempotent event. An
-        // edit that raced ahead of the anchor stays parked and contributes no
-        // workspace-wide fact until redelivery can see that source row.
-        const sourceExists =
-          applied ||
-          (await db.getMessage(target.msgId, target.direction)) !== null;
-        if (this.stale(gen)) return;
-        if (sourceExists) {
-          await db.recordAiWork(
-            ctx.convId,
-            ctx.wireMsgId,
-            arrivedAt,
-            envelope.work,
-            'message',
-            target.msgId,
-          );
-          if (this.stale(gen)) return;
-        }
-      }
       if (!applied) {
         // The message being revised is not here yet — frames are handled
         // concurrently, so a carrier can overtake the prekey message it
@@ -7270,8 +7420,7 @@ class MessagingService {
         if (this.stale(gen)) return;
       }
       await this.refreshPreview(ctx.convId);
-      await this.noteSeen(ctx.wireMsgId);
-      this.ws.send({ type: 'ack', msgId: ctx.wireMsgId });
+      await this.ackWithoutMessageNotice(ctx.senderId, ctx.wireMsgId, gen);
       this.notify();
       return;
     }
@@ -7292,10 +7441,42 @@ class MessagingService {
           target.reactorId,
         );
       }
-      await this.noteSeen(ctx.wireMsgId);
-      this.ws.send({ type: 'ack', msgId: ctx.wireMsgId });
+      await this.ackWithoutMessageNotice(ctx.senderId, ctx.wireMsgId, gen);
       this.notify();
       return;
+    }
+    // Resolve the author's waiting revision before writing or publishing the
+    // body. Even a thread refreshing while the write is in progress must see
+    // only the effective words, or the tombstone.
+    const held = await db.takeHeldRevision(ctx.convId, ctx.rowMsgId, 'in', ctx.senderId);
+    if (this.stale(gen)) return;
+    if (ctx.authorId !== null && (!held || ctx.parkedReplay)) {
+      const existing = await db.getMessage(ctx.rowMsgId, 'in');
+      if (this.stale(gen)) return;
+      if (existing?.peerId === ctx.convId && !existing.sharedBy) {
+        if (ctx.parkedReplay) {
+          if (held) await this.finishHeldRevision(ctx.convId, ctx.rowMsgId, ctx.senderId, held, gen);
+          await this.runChatLine(ctx.convId, async () => {
+            if (!this.stale(gen)) await db.repairReplayedRoomPreview(ctx.convId, existing.ts);
+          });
+          if (this.stale(gen)) return;
+          await linkMessageNotice(ctx.senderId, ctx.wireMsgId, ctx.convId, ctx.rowMsgId);
+          if (this.stale(gen)) return;
+          if (existing.deletedAt != null || held?.kind === 'del') {
+            void removeMessageNotice(ctx.convId, ctx.rowMsgId);
+            void removeMessageWake(ctx.senderId, ctx.wireMsgId);
+          }
+          this.notify();
+        }
+        await this.ackInbound(ctx.wireMsgId);
+        return;
+      }
+    }
+    const effective = this.receivedRevision(text, held);
+    let upgraded = false;
+    if (ctx.authorId !== null) {
+      upgraded = await db.supersedeRelayed(ctx.convId, ctx.rowMsgId, text, ctx.ts, ctx.ai);
+      if (this.stale(gen)) return;
     }
     // Persist BEFORE acking / marking seen: the ack purges the server queue
     // and markSeen suppresses redelivery, so a crash after either but before
@@ -7307,12 +7488,13 @@ class MessagingService {
       msgId: ctx.rowMsgId,
       peerId: ctx.convId,
       direction: 'in',
-      body: text,
+      ...effective,
       ts: ctx.ts,
       status: 'received',
       authorId: ctx.authorId,
       sq: ctx.sq,
       outsider: ctx.outsider ? 1 : null,
+      ...(ctx.authorId !== null ? { roomTimerEligible: 1 } : {}),
       // The Art. 50 arrival record: the claim the sealed
       // envelope carried, resolved by the caller. The badge reads THIS,
       // never the body, so a body that merely looks marked cannot badge.
@@ -7326,41 +7508,35 @@ class MessagingService {
       arrivedAt,
     });
     if (this.stale(gen)) return;
-    // A revision may have arrived before the message it revises; applying it
-    // here is what makes the two orders equivalent. Only the SENDER's own
-    // slot is consulted — the row's author is the only writer whose parked
-    // revision may touch it, which is the authorship check applied a
-    // second time, at held-apply.
-    const held = await db.takeHeldRevision(ctx.convId, ctx.rowMsgId, 'in', ctx.senderId);
-    if (held) {
-      if (held.kind === 'edit') {
-        await this.editRow(ctx.convId, ctx.rowMsgId, 'in', held.text, held.ts);
-      } else {
-        await db.tombstoneMessage(ctx.convId, ctx.rowMsgId, 'in', held.ts);
-      }
-      await db.dropHeldRevision(ctx.rowMsgId, 'in', ctx.senderId);
+    if (held) await this.finishHeldRevision(ctx.convId, ctx.rowMsgId, ctx.senderId, held, gen);
+    if (this.stale(gen)) return;
+    const revised = upgraded || held !== null;
+    const committed = revised ? await db.getMessage(ctx.rowMsgId, 'in') : null;
+    if (this.stale(gen)) return;
+    if (revised && (!committed || committed.peerId !== ctx.convId)) {
+      await this.ackWithoutMessageNotice(ctx.senderId, ctx.wireMsgId, gen);
+      return;
+    }
+    const body = committed?.body ?? effective.body;
+    const attachment = !held && !committed?.editedAt && !committed?.deletedAt && (
+      envelope?.tcm === 'image' || envelope?.tcm === 'file' || envelope?.tcm === 'voice'
+    ) ? envelope : null;
+    if (held?.kind === 'del' || committed?.deletedAt != null) {
+      // A generic iOS push may not have had a conversation key until now.
+      await linkMessageNotice(ctx.senderId, ctx.wireMsgId, ctx.convId, ctx.rowMsgId);
+      if (this.stale(gen)) return;
+      void removeMessageNotice(ctx.convId, ctx.rowMsgId);
+      await this.ackWithoutMessageNotice(ctx.senderId, ctx.wireMsgId, gen);
+      this.notify();
+      return;
+    }
+    const showingRoom = () => AppState.currentState === 'active' && focusedConversation() === ctx.convId;
+    if (ctx.authorId !== null && showingRoom()) {
+      await this.armViewedExpiry(ctx.convId, gen, showingRoom).catch(() => undefined);
       if (this.stale(gen)) return;
     }
     await db.upsertChat(ctx.convId);
     if (this.stale(gen)) return;
-    // Work metadata is a source-backed fact from an authenticated 1:1 agent.
-    // Rooms have their own consent boundary and device wrappers have a
-    // separate anchor identity, so neither is silently widened here.
-    const work =
-      ctx.authorId === null &&
-      ctx.convId === ctx.senderId &&
-      (envelope?.tcm === 'msg' || envelope?.tcm === 'reply')
-        ? envelope.work
-        : undefined;
-    if (work !== undefined) {
-      await db.recordAiWork(
-        ctx.convId,
-        ctx.wireMsgId,
-        arrivedAt,
-        work,
-        'message',
-      );
-    }
     // WITH the resolver: this is the single seam all INBOUND conversation
     // content crosses. Its outbound twin is fanOut's preview default,
     // which resolves the same way for the one caller that hands it a bare
@@ -7371,66 +7547,66 @@ class MessagingService {
     // INSIDE the chain entry: however long they suspend, no other frame's
     // line write interleaves, and the dispatch token settles who owns the
     // line if this frame was overtaken before it could queue.
-    await this.touchChatOrdered(
+    const lined = await this.touchChatOrdered(
       ctx.convId,
       ctx.ts,
-      () => this.previewWithNames(text),
+      () => this.previewWithNames(body),
       ctx.token,
+      mentionWho(body).length > 0 ? ctx.rowMsgId : undefined,
     );
-    if (
-      envelope?.tcm === 'image' ||
-      envelope?.tcm === 'file' ||
-      envelope?.tcm === 'voice'
-    ) {
+    if (this.stale(gen)) return;
+    if (!lined) {
+      await this.ackWithoutMessageNotice(ctx.senderId, ctx.wireMsgId, gen);
+      this.notify();
+      return;
+    }
+    const parent: AttachmentParent = {
+      msgId: ctx.rowMsgId, direction: 'in', peerId: ctx.convId, body, ts: ctx.ts,
+    };
+    if (attachment) {
       // Durable 'pending' BEFORE markSeen/ack: once acked the server purges
       // the message, so the download intent must already be on disk —
       // reconcileLocalState resumes any 'pending' row after a crash. The
       // dimensions ride along so the placeholder reserves the photo's real
       // shape while it downloads (putAttachment COALESCEs, so a later write
       // can never be clobbered with nulls).
-      await db.putAttachment(
+      const stored = await db.putAttachment(
         ctx.rowMsgId,
         'in',
         'pending',
         null,
-        envelope.tcm === 'image' ? envelope.w : null,
-        envelope.tcm === 'image' ? envelope.h : null,
+        attachment.tcm === 'image' ? attachment.w : null,
+        attachment.tcm === 'image' ? attachment.h : null,
+        { ...parent, expected: 'start' },
       );
+      if (this.stale(gen)) return;
+      if (!stored) {
+        await this.ackInbound(ctx.wireMsgId);
+        return;
+      }
     }
     await this.noteSeen(ctx.wireMsgId);
     this.ws.send({ type: 'ack', msgId: ctx.wireMsgId });
-    if (
-      envelope?.tcm === 'image' ||
-      envelope?.tcm === 'file' ||
-      envelope?.tcm === 'voice'
-    ) {
+    if (this.stale(gen)) return;
+    if (attachment) {
       // Gated on the SENDER, not the conversation: in a room the block that
       // must stop this fetch is the author's (a blob fetch is a read
       // receipt through a side channel), and a room id itself is never
       // blockable.
-      this.queueAttachmentDownload(ctx.senderId, ctx.rowMsgId, 'in', envelope);
+      this.queueAttachmentDownload(ctx.senderId, parent, attachment);
     }
-    // THE BANNER. On a platform with no push, nothing
-    // else announces a message that arrived while the app was away: the
-    // socket delivered it into a process the person is not looking at, and
-    // without this the phone stays silent until it is next opened.
-    //
-    // HERE, and not earlier: after the row is durably stored, after the ack —
-    // a banner for a message the thread cannot show is a promise nobody can
-    // keep. Fire-and-forget, because a notification must never fail a
-    // delivery. And this is the ONE content switch, so a room message
-    // and a 1:1 announce through the same line, with the room carried as
-    // context exactly as every other difference between them is.
-    //
-    // What may be SAID is not decided here. The in-process handler applies the
-    // shared-state gates — the previews-armed lease, the preview level, the
-    // block mirror — exactly as the notification-service extension
-    // applies them to a push on iOS, where this call is a no-op.
+    // On Android this can post a banner while the app is away or update a
+    // wake already posted while it is active. Notification preview rules
+    // govern what it can show. On iOS this links the delivered push to the
+    // stored row so retraction, expiry, or deletion can remove it later.
+    // A notice never holds up delivery.
     void announceIncoming({
       from: ctx.senderId,
       msgId: ctx.wireMsgId,
+      messageId: ctx.rowMsgId,
+      conversationId: ctx.convId,
       roomId: ctx.authorId === null ? null : ctx.convId,
-      body: text,
+      body,
     });
     // THE CHIME, the banner's exact complement: it
     // sounds only while the app is ACTIVE, where the banner and the push
@@ -7581,12 +7757,13 @@ class MessagingService {
    * thread renders as "tap to retry". Same generation discipline as every
    * other fire-and-forget write: a relock mid-write must not touch the next
    * workspace. */
-  private markAttachmentUnfetched(msgId: string, direction: 'in' | 'out'): void {
+  private markAttachmentUnfetched(parent: AttachmentParent): void {
     const gen = this.generation;
     void (async () => {
       if (this.stale(gen)) return;
-      await db.putAttachment(msgId, direction, 'failed');
-      if (!this.stale(gen)) this.notify();
+      const stored = await db.putAttachment(parent.msgId, parent.direction, 'failed',
+        null, null, null, { ...parent, expected: 'start' });
+      if (stored && !this.stale(gen)) this.notify();
     })().catch(() => undefined);
   }
 
@@ -7599,8 +7776,7 @@ class MessagingService {
    */
   private queueAttachmentDownload(
     peerId: string,
-    msgId: string,
-    direction: 'in' | 'out',
+    parent: AttachmentParent,
     envelope: ImageEnvelope | FileEnvelope | VoiceEnvelope,
     manual = false,
   ): void {
@@ -7610,11 +7786,11 @@ class MessagingService {
     // visibly 'failed' — because it is this phone's own bound, not a secret.
     if (!mayFetchFor('attachment', this.blockStateFor(peerId))) return;
     const verdict = this.queueDownload(
-      `msg:${msgId}:${direction}`,
-      () => this.fetchAttachment(peerId, msgId, direction, envelope, manual),
+      `msg:${parent.msgId}:${parent.direction}`,
+      () => this.fetchAttachment(peerId, parent, envelope, manual),
       manual,
     );
-    if (verdict === 'refused') this.markAttachmentUnfetched(msgId, direction);
+    if (verdict === 'refused') this.markAttachmentUnfetched(parent);
   }
 
   /** Requirement 4 again: an avatar blob fetch is the same read receipt. */
@@ -7655,7 +7831,12 @@ class MessagingService {
     key: string,
     version: number,
   ): Promise<void> {
-    if (!this.token) return;
+    const token = this.token;
+    if (!token || session.mode !== 'real') return;
+    const sameSession = session.captureIdentity();
+    const account = this.selfUserId;
+    const gen = this.generation;
+    const isCurrent = () => sameSession() && this.selfUserId === account && !this.stale(gen);
     // Re-checked HERE, not only at queue time: pumpDownloads drains this queue
     // long after the frame was handled, so a block taken while the job waited
     // must still stop the first network call. Same async-continuation problem
@@ -7673,17 +7854,20 @@ class MessagingService {
     // same ceiling as attachments — by the REPLACEMENT delta below, so an
     // overwrite of the same face never double-charges.
     if (!this.autoFetchBudgetOk() || !this.autoStorageOk()) return;
-    const gen = this.generation;
     try {
-      const { downloadUrl } = await apiGetAttachmentUrl(this.token, att);
+      if (!isCurrent()) return;
+      const { downloadUrl } = await apiGetAttachmentUrl(token, att);
+      if (!isCurrent()) return;
       const blobB64 = await downloadBlob(downloadUrl);
+      if (!isCurrent()) return;
       this.noteAutoFetched(blobB64.length);
       const avatarB64 = await blobDecrypt(key, blobB64);
-      if (this.stale(gen)) return;
+      if (!isCurrent()) return;
       // setPeerAvatar returns the net bytes the write added (new − old, or 0
       // when the version gate refused it); the ledger advances by exactly
       // that, after the write lands, matching the attachment path.
       const delta = await db.setPeerAvatar(peerId, avatarB64, version);
+      if (!isCurrent()) return;
       this.noteStored(delta);
       this.notify();
     } catch {
@@ -7694,20 +7878,17 @@ class MessagingService {
   /** Download + decrypt an image blob into the attachments table. */
   private async fetchAttachment(
     peerId: string,
-    msgId: string,
-    direction: 'in' | 'out',
+    parent: AttachmentParent,
     envelope: ImageEnvelope | FileEnvelope | VoiceEnvelope,
     manual = false,
   ): Promise<void> {
-    if (!this.token) return;
-    // The second requirement-4 gate, before the first network call and before
-    // any row is written.
-    //
-    // ACCEPTED RESIDUAL: a photo from BEFORE the block that never finished
-    // downloading stays undownloaded while the block stands, and its row is
-    // deliberately left 'pending' rather than moved to 'failed' — a state
-    // change is a visible difference. unblockPeer re-runs
-    // reconcileLocalState, which resumes it.
+    const token = this.token;
+    if (!token || session.mode !== 'real') return;
+    const sameSession = session.captureIdentity();
+    const account = this.selfUserId;
+    const gen = this.generation;
+    const isCurrent = () => sameSession() && this.selfUserId === account && !this.stale(gen);
+    // A blocked sender leaves the existing download state unchanged.
     if (!mayFetchFor('attachment', this.blockStateFor(peerId))) return;
     // The second budget gate: the queue drains long after the frame that
     // filled it, and the window can exhaust between queue time and run time —
@@ -7717,27 +7898,32 @@ class MessagingService {
     // is also where it FIRST binds for the fetches racing the session's one
     // ledger measurement (the field's null window).
     if (!manual && (!this.autoFetchBudgetOk() || !this.autoStorageOk())) {
-      this.markAttachmentUnfetched(msgId, direction);
+      this.markAttachmentUnfetched(parent);
       return;
     }
-    const gen = this.generation;
     // Dimensions from the pointer, so a placeholder is the photo's shape rather
     // than a guess (COALESCEd, so a retry can't null out what already landed).
-    await db.putAttachment(
-      msgId,
-      direction,
+    const admitted = await db.putAttachment(
+      parent.msgId,
+      parent.direction,
       'pending',
       null,
       envelope.tcm === 'image' ? envelope.w : null,
       envelope.tcm === 'image' ? envelope.h : null,
+      { ...parent, expected: manual ? 'retry' : 'start' },
     );
+    if (!admitted || !isCurrent() || !mayFetchFor('attachment', this.blockStateFor(peerId))) return;
     this.notify();
+    let stored: boolean;
     try {
+      if (!isCurrent()) return;
       const { downloadUrl } = await apiGetAttachmentUrl(
-        this.token,
+        token,
         envelope.att,
       );
+      if (!isCurrent()) return;
       const blobB64 = await downloadBlob(downloadUrl);
+      if (!isCurrent()) return;
       // Charged as soon as the bytes exist — before the decrypt, because
       // a blob that fails authentication below still crossed the network.
       if (!manual) this.noteAutoFetched(blobB64.length);
@@ -7746,22 +7932,24 @@ class MessagingService {
       const imageB64 = await blobDecrypt(envelope.key, blobB64);
       // A relock crossed this download: drop the plaintext on the floor —
       // the pending row re-queues it on the next real session's reconcile.
-      if (this.stale(gen)) return;
-      await db.putAttachment(
-        msgId,
-        direction,
+      if (!isCurrent()) return;
+      stored = await db.putAttachment(
+        parent.msgId,
+        parent.direction,
         'ready',
         imageB64,
         envelope.tcm === 'image' ? envelope.w : null,
         envelope.tcm === 'image' ? envelope.h : null,
+        { ...parent, expected: 'pending' },
       );
       // The ledger advances by what landed on disk, after it landed.
-      this.noteStored(imageB64.length);
+      if (stored && isCurrent()) this.noteStored(imageB64.length);
     } catch {
-      if (this.stale(gen)) return;
-      await db.putAttachment(msgId, direction, 'failed');
+      if (!isCurrent()) return;
+      stored = await db.putAttachment(parent.msgId, parent.direction, 'failed',
+        null, null, null, { ...parent, expected: 'pending' });
     }
-    this.notify();
+    if (stored && isCurrent()) this.notify();
   }
 
   /**
@@ -7786,8 +7974,12 @@ class MessagingService {
     ) {
       return;
     }
+    if (session.mode !== 'real') return;
+    const sameSession = session.captureIdentity();
+    const gen = this.generation;
     const row = await db.getMessage(msgId, direction);
-    if (!row) return;
+    if (!row || !sameSession() || this.stale(gen) || row.deletedAt != null || row.body !== body ||
+        (row.expiresAt != null && row.expiresAt <= Date.now())) return;
     // The author where there is one — same argument as the boot-time fetch:
     // a room row's peerId is the room, and the gate must see the SENDER.
     // MANUAL: a tap on "try again" is the person's own consent, so it is
@@ -7795,8 +7987,7 @@ class MessagingService {
     // above is the one refusal that still applies.
     this.queueAttachmentDownload(
       row.authorId ?? row.peerId,
-      msgId,
-      direction,
+      row,
       envelope,
       true,
     );
@@ -7853,8 +8044,7 @@ class MessagingService {
               // channel).
               this.queueAttachmentDownload(
                 row.authorId ?? chat.peerId,
-                row.msgId,
-                row.direction,
+                row,
                 envelope,
               );
             }

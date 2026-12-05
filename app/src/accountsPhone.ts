@@ -4,9 +4,9 @@ import * as dbModule from './db';
 import { currentToken } from './reauth';
 import { DEVICE_SLOT_CLASS, type DeviceSlotClass } from './deviceNoun';
 import {
-  // The shared identifier-route pacing (U3; the gate pass 2026-10-08): the
-  // server charges every phone leg to the same per-device window the other
-  // identifier classes' legs draw, so each is counted before it is sent.
+  // The code request, verify, discoverability and unlink requests share the
+  // device's identifier-request allowance, so each of them is counted before
+  // it is sent; the lookup by number is not counted here.
   noteIdentifierRouteCall,
   normalizedPhoneOrNull,
   pickDiscoveryAnchor,

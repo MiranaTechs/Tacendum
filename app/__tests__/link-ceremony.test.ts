@@ -1710,7 +1710,7 @@ describe('S2: the join branch — an attach-created founder links, and the offer
         },
       },
     ]);
-    // RE-CUT 2026-10-08 (the gate pass): NO group row before the acceptance
+    // NO group row before the acceptance
     // — the server-named id becomes local truth only when the acceptance is
     // verified (completeOffererLink). The earlier pin recorded it at init;
     // that row outlived an abandoned ceremony, and once the solo group
@@ -1865,8 +1865,8 @@ describe('S2: the join branch — an attach-created founder links, and the offer
       const ceremony = await OffererCeremony.begin(OTHER, made.deps);
       await ceremony.confirm('tablet');
       serveCommittedJoin(made.state, joinerEntryCerts);
-      // Nothing is recorded before completion (the gate pass re-cut the
-      // init-time row): no local group row at all.
+      // Nothing is recorded before completion (no init-time row): no local
+      // group row at all.
       const groupBefore = made.state.group;
       return { ...made, ceremony, groupBefore };
     }
@@ -2000,12 +2000,12 @@ describe('S2: the join branch — an attach-created founder links, and the offer
 });
 
 // ---------------------------------------------------------------------------
-// The gate pass (2026-10-08): an abandoned init leaves NO group row, so the
+// An abandoned init leaves NO group row, so the
 // solo group's later dissolve cannot strand this device; and every roster
 // change drops the cached account-state read.
 // ---------------------------------------------------------------------------
 
-describe('the gate pass: an abandoned init, then the solo group dissolves — nothing stale is left behind', () => {
+describe('an abandoned init, then the solo group dissolves — nothing stale is left behind', () => {
   /** The server as devices.ts rules it after the dissolve: a solo offerer
    * must declare its class (a classless init is the collapsed refusal), and
    * the own bundle serves no rosterVersion. */
@@ -2097,7 +2097,7 @@ describe('the gate pass: an abandoned init, then the solo group dissolves — no
   });
 });
 
-describe('the gate pass: every roster change drops the cached account-state read', () => {
+describe('every roster change drops the cached account-state read', () => {
   it('the offerer’s completion, the acceptor’s acceptance, a member* notice and a revocation each invalidate it', async () => {
     const invalidate = jest.spyOn(accountsUsername, 'invalidateIdentifierState');
     // The offerer completes a join.

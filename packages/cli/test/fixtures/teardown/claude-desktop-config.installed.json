@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "fixture-tools": {
+      "command": "/usr/local/bin/fixture-tools",
+      "args": [
+        "serve"
+      ]
+    },
+    "tacendum": {
+      "command": "@@NODE@@",
+      "args": [
+        "@@ENTRY@@",
+        "mcp",
+        "--account",
+        "fixture-one"
+      ]
+    }
+  },
+  "globalShortcut": ""
+}

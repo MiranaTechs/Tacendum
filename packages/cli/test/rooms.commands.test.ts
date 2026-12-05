@@ -521,3 +521,28 @@ describe('room list and show read the fold, not a second bookkeeping', () => {
     expect(after.out.some(r => r.groupId === gid)).toBe(false);
   });
 });
+
+describe('room --help', () => {
+  it('says a room message reaches the eligible members, leaving out the agents this machine’s or the room’s records name and the accounts granted AI-agent consent', async () => {
+    const out: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      out.push(args.map(String).join(' '));
+    });
+    try {
+      expect(await cmdRoom(['--help'], new Reporter({ json: false, plain: true }))).toBe(EXIT.OK);
+    } finally {
+      spy.mockRestore();
+    }
+    const help = out.join('\n');
+    expect(help).toContain(
+      'tacendum room send <account> <groupId> "<text>"           one encrypted copy per ' +
+        "eligible member (leaving out the AI agents this machine's or this room's records name, " +
+        'and the accounts this account granted AI-agent consent to; a retraction keeps its own ' +
+        'audience), over the pairwise ratchet',
+    );
+    expect(help).toContain(
+      "tacendum room send <account> <groupId> --attach <file>    one blob uploaded once; every " +
+        "eligible member's leg carries its key",
+    );
+  });
+});

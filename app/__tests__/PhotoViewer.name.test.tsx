@@ -19,6 +19,8 @@ jest.mock('../src/messaging', () => ({
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
+import { invalidatePhotoViewerReads } from '../src/photoParentDeletion';
+import { messaging } from '../src/messaging';
 import { PhotoViewerScreen } from '../src/screens/PhotoViewerScreen';
 
 const getAttachment = db.getAttachment as jest.MockedFunction<typeof db.getAttachment>;
@@ -31,7 +33,7 @@ const PEER = '01PEERPEERPEERPEERPEERPEER';
 const MSG = '01MSGMSGMSGMSGMSGMSGMSGMSG';
 const T0 = new Date('2026-07-25T12:00:00').getTime();
 
-function messageRow(over: Partial<{ peerId: string; authorId: string | null }>) {
+function messageRow(over: Partial<{ peerId: string; authorId: string | null }>): db.MessageRow {
   return {
     msgId: MSG,
     peerId: over.peerId ?? PEER,
@@ -40,7 +42,7 @@ function messageRow(over: Partial<{ peerId: string; authorId: string | null }>) 
     ts: T0,
     status: 'read',
     authorId: over.authorId ?? null,
-  } as never;
+  };
 }
 
 beforeEach(() => {
@@ -144,6 +146,117 @@ it('a 1:1 photo still names the peer, my label outranking their card', async () 
   expect(getChat).toHaveBeenCalledWith(PEER);
   expect(rendered).toContain('Mum');
   expect(rendered).not.toContain('Helen R.');
+});
+
+it('a mounted viewer cannot show a photo that finishes loading after retraction', async () => {
+  const photo = { msgId: MSG, direction: 'in' as const, state: 'ready' as const,
+    dataB64: 'QUJD', w: 4, h: 3 };
+  getMessage.mockResolvedValue(messageRow({ peerId: ROOM, authorId: AUTHOR }));
+  getAttachment.mockResolvedValue({ ...photo, state: 'pending', dataB64: null });
+  let refresh!: () => void;
+  jest.mocked(messaging.subscribe).mockImplementation(listener => {
+    refresh = listener;
+    return () => undefined;
+  });
+  let tree!: ReactTestRenderer.ReactTestRenderer;
+  await ReactTestRenderer.act(async () => {
+    tree = ReactTestRenderer.create(
+      <PhotoViewerScreen msgId={MSG} direction="in" peerId={ROOM} onClose={jest.fn()} />,
+    );
+  });
+
+  getMessage.mockResolvedValue({ ...messageRow({ peerId: ROOM, authorId: AUTHOR }), deletedAt: Date.now() });
+  getAttachment.mockResolvedValue(photo);
+  await ReactTestRenderer.act(async () => refresh());
+
+  expect(JSON.stringify(tree.toJSON())).not.toContain('data:image/jpeg;base64,QUJD');
+  await ReactTestRenderer.act(() => tree.unmount());
+});
+
+it.each(['retraction', 'expiry', 'unreadable parent'] as const)(
+  'does not publish a photo when the sender lookup finishes after %s',
+  async change => {
+    const row = messageRow({ peerId: ROOM, authorId: AUTHOR });
+    getMessage.mockResolvedValue(row);
+    let finish!: (chat: db.ChatRow) => void;
+    getChat.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    let tree!: ReactTestRenderer.ReactTestRenderer;
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(
+        <PhotoViewerScreen msgId={MSG} direction="in" peerId={ROOM} onClose={jest.fn()} />,
+      );
+    });
+    try {
+      expect(getChat).toHaveBeenCalledWith(AUTHOR);
+      expect(JSON.stringify(tree.toJSON())).not.toContain('data:image/jpeg;base64,QUJD');
+      if (change === 'retraction') getMessage.mockResolvedValue({ ...row, deletedAt: Date.now() });
+      if (change === 'expiry') getMessage.mockResolvedValue(null);
+      if (change === 'unreadable parent') getMessage.mockRejectedValue(new Error('unreadable'));
+
+      await ReactTestRenderer.act(async () => {
+        finish({ peerId: AUTHOR, displayName: 'Cara' } as db.ChatRow);
+      });
+
+      expect(JSON.stringify(tree.toJSON())).not.toContain('data:image/jpeg;base64,QUJD');
+      expect(JSON.stringify(tree.toJSON())).not.toContain('Cara');
+    } finally {
+      await ReactTestRenderer.act(() => tree.unmount());
+    }
+  },
+);
+
+it('hides the displayed photo at deletion and discards an outstanding viewer read', async () => {
+  const row = messageRow({ peerId: ROOM, authorId: AUTHOR });
+  getMessage.mockResolvedValue(row);
+  let refresh!: () => void;
+  jest.mocked(messaging.subscribe).mockImplementation(listener => {
+    refresh = listener;
+    return () => undefined;
+  });
+  let tree!: ReactTestRenderer.ReactTestRenderer;
+  await ReactTestRenderer.act(async () => {
+    tree = ReactTestRenderer.create(
+      <PhotoViewerScreen msgId={MSG} direction="in" peerId={ROOM} onClose={jest.fn()} />,
+    );
+  });
+  const image = () => tree.root.findAllByProps({ accessibilityRole: 'image' });
+  try {
+    expect(image().length).toBeGreaterThan(0);
+    let finish!: (row: db.MessageRow) => void;
+    getMessage.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await ReactTestRenderer.act(async () => refresh());
+    ReactTestRenderer.act(() => invalidatePhotoViewerReads(MSG, 'out'));
+    expect(image().length).toBeGreaterThan(0);
+
+    ReactTestRenderer.act(() => invalidatePhotoViewerReads(MSG, 'in'));
+    expect(image()).toHaveLength(0);
+    await ReactTestRenderer.act(async () => finish(row));
+    expect(image()).toHaveLength(0);
+  } finally {
+    await ReactTestRenderer.act(() => tree.unmount());
+  }
+});
+
+it('a mounted photo viewer hides its image at the deadline without waiting for refresh', async () => {
+  jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+  let tree: ReactTestRenderer.ReactTestRenderer | undefined;
+  try {
+    getMessage.mockResolvedValue({ ...messageRow({ peerId: ROOM, authorId: AUTHOR }),
+      expiresAt: Date.now() + 1000 });
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(
+        <PhotoViewerScreen msgId={MSG} direction="in" peerId={ROOM} onClose={jest.fn()} />,
+      );
+    });
+    expect(tree!.root.findAllByProps({ accessibilityRole: 'image' }).length).toBeGreaterThan(0);
+
+    ReactTestRenderer.act(() => jest.advanceTimersByTime(1000));
+
+    expect(tree!.root.findAllByProps({ accessibilityRole: 'image' })).toEqual([]);
+  } finally {
+    ReactTestRenderer.act(() => tree?.unmount());
+    jest.useRealTimers();
+  }
 });
 
 it('keeps the status bar on the viewer’s black: light glyphs, and a black bar where Android paints one', async () => {

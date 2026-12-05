@@ -6,6 +6,11 @@ import com.facebook.react.ReactApplication
 import com.facebook.react.ReactHost
 import com.facebook.react.ReactNativeApplicationEntryPoint.loadReactNative
 import com.facebook.react.defaults.DefaultReactHost.getDefaultReactHost
+import com.miranatechnologies.tacendum.attach.AttachModule
+import com.miranatechnologies.tacendum.audio.CallBeacon
+import com.miranatechnologies.tacendum.call.CallConnectionPresence
+import com.miranatechnologies.tacendum.call.MissedCallNotification
+import com.miranatechnologies.tacendum.messaging.PreviewPolicy
 import com.miranatechnologies.tacendum.messaging.TacendumMessagingPackage
 
 class MainApplication : Application(), ReactApplication {
@@ -28,6 +33,14 @@ class MainApplication : Application(), ReactApplication {
 
   override fun onCreate() {
     super.onCreate()
+    // Before anything of this process can open a preview or a picker.
+    AttachModule.sweepLeftovers(this)
+    CallConnectionPresence.install(CallBeacon::enter, CallBeacon::exit)
+    MissedCallNotification.initialize(this) { context ->
+      PreviewPolicy.capture(context)?.let { permission ->
+        { PreviewPolicy.isCurrent(context, permission) }
+      }
+    }
     loadReactNative(this)
   }
 }

@@ -23,6 +23,19 @@ import * as media from '../src/media';
 import * as qr from '../src/qr';
 import { LinkDeviceScreen } from '../src/screens/LinkDeviceScreen';
 
+jest.mock('react-native-image-picker', () => ({
+  launchImageLibrary: jest.fn(),
+  launchCamera: jest.fn(),
+}));
+jest.mock('tacendum-attach', () => ({
+  releasePickedPhoto: jest.fn(async () => undefined),
+}));
+const { launchImageLibrary } = jest.requireMock('react-native-image-picker') as {
+  launchImageLibrary: jest.Mock;
+};
+const { decodeFile } = jest.requireMock('tacendum-qr') as { decodeFile: jest.Mock };
+const { releasePickedPhoto } = jest.requireMock('tacendum-attach') as { releasePickedPhoto: jest.Mock };
+
 const SELF = '01HQAAAA00000000000000000A';
 const OTHER = '01HQBBBB00000000000000000B';
 const NOW_MS = 1_756_000_000_000;
@@ -89,6 +102,49 @@ afterEach(() => {
 });
 
 describe('the scan side says what actually failed', () => {
+  it.each(['decoded', 'unreadable'] as const)('releases a %s linking photo only after the decoder finishes', async outcome => {
+    const uri = 'file:///tmp/28A291E9-D910-4E51-A400-138E9D51A22C.jpg';
+    launchImageLibrary.mockResolvedValueOnce({ assets: [{ uri, width: 100, height: 100 }] });
+    releasePickedPhoto.mockClear();
+    let finish!: () => void;
+    decodeFile.mockReturnValueOnce(new Promise((resolve, reject) => {
+      finish = () => outcome === 'decoded' ? resolve([OTHER]) : reject(new Error('unreadable'));
+    }));
+    const begin = jest.spyOn(OffererCeremony, 'begin').mockResolvedValue(fakeCeremony());
+    const tree = await render();
+    try {
+      await press(tree, 'link-scan-photo');
+      expect(decodeFile).toHaveBeenCalledWith(uri);
+      expect(releasePickedPhoto).not.toHaveBeenCalled();
+      expect(begin).not.toHaveBeenCalled();
+
+      await expect(media.pickImage('library', media.MESSAGE_PHOTO)).rejects.toBeInstanceOf(media.PickCancelled);
+      await ReactTestRenderer.act(async () => finish());
+      expect(releasePickedPhoto).toHaveBeenCalledWith(uri);
+      if (outcome === 'decoded') expect(begin).toHaveBeenCalledWith(OTHER);
+      else expect(begin).not.toHaveBeenCalled();
+    } finally {
+      await ReactTestRenderer.act(async () => { finish(); tree.unmount(); });
+    }
+  });
+
+  it('a release refusal does not discard a decoded linking ID', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    releasePickedPhoto.mockRejectedValueOnce(Object.assign(new Error(), { code: 'release_failed' }));
+    launchImageLibrary.mockResolvedValueOnce({ assets: [{ uri: 'file:///tmp/code.jpg', width: 100, height: 100 }] });
+    decodeFile.mockResolvedValueOnce([OTHER]);
+    const begin = jest.spyOn(OffererCeremony, 'begin').mockResolvedValue(fakeCeremony());
+    const tree = await render();
+    try {
+      await press(tree, 'link-scan-photo');
+      expect(begin).toHaveBeenCalledWith(OTHER);
+      expect(warn).toHaveBeenCalledWith('[attachments] picker copy release was not confirmed');
+    } finally {
+      warn.mockRestore();
+      await ReactTestRenderer.act(() => tree.unmount());
+    }
+  });
+
   it('a camera that would not open', async () => {
     jest.spyOn(qr, 'readIdFromCamera').mockRejectedValue(new qr.QrImageUnreadable('camera'));
     const tree = await render();

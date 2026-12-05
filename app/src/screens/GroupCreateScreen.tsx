@@ -11,7 +11,7 @@ import { GROUP_MAX_MEMBERS } from '@tacendum/shared/group-envelope';
 import { applyGroupNew, ownerOnlyPolicy } from '@tacendum/shared/group-fold';
 import * as db from '../db';
 import { encodeEnvelope } from '../envelope';
-import { messaging } from '../messaging';
+import { messaging, type RoomMemberRefusedError } from '../messaging';
 import { nextMsgId } from '../msgid';
 import { personName, sanitizeDisplayName } from '../person';
 import { useTheme } from '../theme';
@@ -82,6 +82,17 @@ const COPY = {
   inviteFailed: (names: string) =>
     `The group was made, but the invitation to ${names} couldn’t be sent.`,
   openAnyway: 'Open the group',
+  /** Someone picked is recorded as an AI agent by the time Create is pressed
+   * (createRoom's check). They are unpicked, and nothing was made. */
+  agentRefused: (names: string) =>
+    `Tacendum no longer works with AI agents, so ${names} can’t join. The group wasn’t created.`,
+  /** The records that decide who may join could not be read when Create was
+   * pressed. Nothing was made. */
+  membersUnchecked:
+    'Tacendum couldn’t check who can join, so the group wasn’t created. Try again.',
+  /** The same records could not be read when the list was drawn, so nobody
+   * is offered on a guess. */
+  listUnchecked: 'Tacendum couldn’t check who can join a group. Try again later.',
 } as const;
 
 /** One picked-or-pickable person, resolved once at load. */
@@ -128,7 +139,10 @@ export interface RoomCreateResult {
  * allocation — nothing minted, nothing written, for a room that would
  * contain someone this device blocks. Read from `blocked_peers`, not from
  * messaging's enforcement Set, so a duress session answers from the decoy
- * workspace's own truth.
+ * workspace's own truth. Then who may join is checked
+ * (messaging.checkNewRoomMembers), also before any allocation: someone this
+ * app treats as an AI agent at this moment, or a record that cannot be
+ * read, refuses the room, whatever the picker showed when it drew its list.
  */
 export async function createRoom(
   selfId: string,
@@ -152,22 +166,20 @@ export async function createRoom(
       throw new Error(COPY.createFailed);
     }
   }
+  // Decided from the records as they are now, not from the picker's list:
+  // a linked device's machine list, a Disconnect or a room message can make
+  // someone an AI agent in between. Throws RoomMemberRefusedError with
+  // nothing minted, reserved, written or sent.
+  await messaging.checkNewRoomMembers(null, members);
 
   const groupId = await nextMsgId();
   const roster = [selfId, ...members];
-  // The class claims (the consent-bootstrap
-  // fix): which of the seats this phone's OWN machine record names. Riding
-  // the grp.new, every invitee's device can offer the consent choice
-  // before the agent ever speaks. From `machine_peers` alone — the server's
-  // own adopt answers — never a guess (machine.ts's rule); a member the
-  // record cannot name simply gets no entry, absent being the safe default.
-  const machines = new Set(await db.listMachinePeers().catch(() => []));
-  const integrations = roster.filter(id => machines.has(id)).sort();
-  const ic = integrations.length > 0 ? { ic: integrations } : {};
+  // A new room classes nobody as an AI agent (no `ic`): the check above lets
+  // none join, and the picker below never offers one.
   // Compose-time validation BEFORE any write (envelope.ts's invariant: an
   // envelope this build cannot parse must never be encodable). A refused
   // name or roster throws here, with the database untouched.
-  encodeEnvelope({ tcm: 'grp.new', g: groupId, nm, ms: roster, n: 1, ...ic });
+  encodeEnvelope({ tcm: 'grp.new', g: groupId, nm, ms: roster, n: 1 });
 
   const seq = await db.reserveGroupSeq(groupId, 'writer');
 
@@ -182,7 +194,7 @@ export async function createRoom(
   // The exact omission.
   const result = await messaging.fanOutMembership(
     groupId,
-    { tcm: 'grp.new', g: groupId, nm, ms: roster, n: seq, ...ic },
+    { tcm: 'grp.new', g: groupId, nm, ms: roster, n: seq },
     {
       apply: async () => {
         const store = await db.loadGroupStore(groupId);
@@ -194,7 +206,6 @@ export async function createRoom(
             writerId: selfId,
             members: roster,
             seq,
-            ...(integrations.length > 0 ? { integrations } : {}),
           },
           ownerOnlyPolicy,
         );
@@ -258,14 +269,27 @@ export function GroupCreateScreen({ profile, onBack, onOpenRoom }: Props) {
    * the rows actually skipped, not from `blocked_peers` — a blocked id with
    * no conversation was never a candidate. */
   const [omittedBlocked, setOmittedBlocked] = useState(0);
+  /** The records that say who is an AI agent could not be read at the last
+   * look. No list is drawn from that read: an earlier list stays (Create
+   * checks again anyway), and with none the list says why it is empty. */
+  const [listUnchecked, setListUnchecked] = useState(false);
 
   const refresh = useCallback(() => {
     void (async () => {
-      const [chats, blocked] = await Promise.all([
+      const [chats, blocked, agents] = await Promise.all([
         db.listChats(),
         db.listBlockedPeers().catch(() => [] as string[]),
+        // A failed read is not "no agents here".
+        db.listRecognisedAgents().catch(() => null),
       ]);
+      if (agents === null) {
+        setListUnchecked(true);
+        return;
+      }
+      setListUnchecked(false);
       const blockedSet = new Set(blocked);
+      // Accounts this user's devices recorded as AI agents are never offered.
+      const agentSet = new Set(agents.map(a => a.peerId));
       const rows: Candidate[] = [];
       let omitted = 0;
       for (const chat of chats) {
@@ -273,6 +297,7 @@ export function GroupCreateScreen({ profile, onBack, onOpenRoom }: Props) {
           omitted += 1;
           continue;
         }
+        if (agentSet.has(chat.peerId)) continue;
         // A room is not a person: rows with an anchor never appear here.
         if ((await db.getGroup(chat.peerId).catch(() => null)) !== null) {
           continue;
@@ -350,7 +375,26 @@ export function GroupCreateScreen({ profile, onBack, onOpenRoom }: Props) {
         result = await createRoom(profile.userId, name, [...picked]);
       } catch (err) {
         setBusy(false);
-        setError(err instanceof Error ? err.message : COPY.createFailed);
+        const refusal =
+          (err as { name?: string } | null)?.name === 'RoomMemberRefusedError'
+            ? (err as RoomMemberRefusedError)
+            : null;
+        if (refusal?.reason === 'ai_agent') {
+          // Off the picks, and off the list once it is drawn again from the
+          // records that refused them.
+          const refused = new Set(refusal.agentIds);
+          setPicked(current => new Set([...current].filter(id => !refused.has(id))));
+          setError(COPY.agentRefused(refusal.agentIds.map(nameFor).join(', ')));
+          refresh();
+          return;
+        }
+        setError(
+          refusal
+            ? COPY.membersUnchecked
+            : err instanceof Error
+              ? err.message
+              : COPY.createFailed,
+        );
         return;
       }
       if (result.failed.length > 0) {
@@ -366,7 +410,7 @@ export function GroupCreateScreen({ profile, onBack, onOpenRoom }: Props) {
       }
       onOpenRoom(result.groupId);
     })();
-  }, [busy, name, nameFor, onOpenRoom, picked, profile.userId]);
+  }, [busy, name, nameFor, onOpenRoom, picked, profile.userId, refresh]);
 
   const header = useMemo(
     () => (
@@ -596,15 +640,19 @@ export function GroupCreateScreen({ profile, onBack, onOpenRoom }: Props) {
         ListHeaderComponent={header}
         ItemSeparatorComponent={CandidateSeparator}
         ListEmptyComponent={
-          <Text
-            style={[
-              t.type.compactBody,
-              styles.noContacts,
-              { color: t.color.inkMuted },
-            ]}
-          >
-            {COPY.noContacts}
-          </Text>
+          listUnchecked ? (
+            <InlineError message={COPY.listUnchecked} testID="room-list-unchecked" />
+          ) : (
+            <Text
+              style={[
+                t.type.compactBody,
+                styles.noContacts,
+                { color: t.color.inkMuted },
+              ]}
+            >
+              {COPY.noContacts}
+            </Text>
+          )
         }
         renderItem={({ item, index }) => {
           const selected = picked.has(item.chat.peerId);

@@ -556,7 +556,7 @@ describe('a changed safety number skips that member loudly', () => {
 });
 
 describe('duress: one decoy row, ZERO frames', () => {
-  it('writes exactly one local row and consults neither the roster nor the wire — asserted against the transport mock', async () => {
+  it('writes exactly one local row and reads local settings without composing any recipient legs', async () => {
     session.setMode('duress');
     const { skipped } = await messaging.fanOut(ROOM, 'decoy words');
     expect(skipped).toEqual([]);
@@ -568,15 +568,13 @@ describe('duress: one decoy row, ZERO frames', () => {
     expect(echoed.peerId).toBe(ROOM);
     expect(echoed.body).toBe('decoy words');
     expect(echoed.status).toBe('sent');
-    // Nothing real was touched: no crypto, no allocation, no fan-out write —
-    // and the roster was never even READ, because a duress session must not
-    // fold slot tables to decide whether to fake a send.
     expect(crypto.encryptText).not.toHaveBeenCalled();
     expect(api.apiGetPrekeyBundle).not.toHaveBeenCalled();
     expect(db.reserveGroupSeq).not.toHaveBeenCalled();
     expect(db.enqueueOutgoingFanout).not.toHaveBeenCalled();
-    expect(db.getGroup).not.toHaveBeenCalled();
-    expect(db.listGroupMemberSlots).not.toHaveBeenCalled();
+    expect(db.getGroup).toHaveBeenCalledWith(ROOM);
+    expect(db.listGroupMemberSlots).toHaveBeenCalledWith(ROOM);
+    expect(db.listGroupSettingsSlots).toHaveBeenCalledWith(ROOM);
   });
 });
 

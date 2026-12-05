@@ -22,7 +22,6 @@ import {
   composeRosterDigest,
 } from '@tacendum/shared/group-envelope';
 import { randomMsgId } from '@tacendum/shared/msgid';
-import { markAgentBody } from './ai-origin.js';
 import { flagBool, flagString, parseArgs, type ParsedArgs } from './args.js';
 import { writeFileAtomic } from './atomic-write.js';
 import { stateDir } from './config.js';
@@ -30,8 +29,14 @@ import { CliError, EXIT, type ExitCode } from './exit.js';
 import { maybeMigrateCredential } from './keychain.js';
 import { MessageLog, roomAiAuthorIds } from './msglog.js';
 import type { Reporter } from './output.js';
-import { isUserId, loadProfile, resolveRecipient, tryLoadProfile } from './profile.js';
+import { loadProfile, refuseRetiredIntegrationNamed, resolveRecipient } from './profile.js';
 import { sanitizeForTerminal, sanitizeServerField } from './render.js';
+import {
+  grantedMemberRefusal,
+  outboundRestrictions,
+  refuseUnreadableRestrictions,
+  roomAgentIds,
+} from './retired-agents.js';
 import { FileGroupStore, listRooms } from './rooms.js';
 import {
   composeAttachment,
@@ -104,8 +109,7 @@ export type RoomDelivery = typeof sendEncryptedFanout;
  * defines lower case as equivalent on decode), and normalised to the one
  * spelling the store uses. THE VALUE IS NEVER ECHOED on the refusal path —
  * a misconfigured variable puts a secret in any argv slot, and this error
- * reaches stderr and --json, i.e. hook and CI logs (the same lesson
- * as `pair`'s owner-id refusal).
+ * reaches stderr and --json, i.e. hook and CI logs.
  */
 const ROOM_ID_RE = /^[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}$/;
 
@@ -134,10 +138,12 @@ function requirePositional(args: ParsedArgs, index: number, usage: string): stri
  * command that names its local account gets the once-per-command keychain
  * migration by resolving the name through here — a rule duplicated per call
  * site is this repo's most-repeated defect class, so the room surface takes
- * it whole rather than partially.
+ * it whole rather than partially — the integration refusal included, before
+ * the credential hook can write anything for such an account.
  */
 function requireAccount(args: ParsedArgs, index: number, usage: string, report: Reporter): string {
   const name = requirePositional(args, index, usage);
+  refuseRetiredIntegrationNamed(name);
   const outcome = maybeMigrateCredential(name);
   if (outcome !== null) report.note(`credential: ${outcome.detail} (${outcome.backend})`);
   return name;
@@ -339,13 +345,25 @@ async function cmdRoomCreate(
     );
   }
 
+  // A new room holds no AI agent: one this machine records as an agent is
+  // refused before anything is anchored or sent, and so is an account this
+  // account granted AI-agent consent to. So a new room's grp.new carries no
+  // class claims.
+  const restrictions = outboundRestrictions(account);
+  refuseUnreadableRestrictions(restrictions);
+  if (members.some(id => restrictions.agents.has(id))) {
+    throw new CliError(
+      EXIT.REFUSED,
+      'that member is an AI agent; agents can no longer be added to rooms — nothing was ' +
+        'created and nothing was sent',
+    );
+  }
+  if (members.some(id => restrictions.granted.has(id))) {
+    throw new CliError(EXIT.REFUSED, grantedMemberRefusal('nothing was created'));
+  }
+
   const groupId = innerUlid();
   const roster = [selfId, ...members];
-  // The class claims: what THIS creator's own records
-  // name as integrations, riding the grp.new so every invitee's device can
-  // offer the consent choice before the agent ever speaks. Owner-only by
-  // construction — the creator IS the room's owner.
-  const integrations = [...localIntegrationIds(account, roster, memberArgs)].sort();
   const seq = 1; // a fresh store; nextWriterSeq of nothing is 1 by definition
   // Compose FIRST, through the shared schema — a name the wire refuses must
   // fail here, with nothing anchored and nothing sent.
@@ -357,7 +375,6 @@ async function cmdRoomCreate(
       nm: name.trim(),
       ms: roster,
       n: seq,
-      ...(integrations.length > 0 ? { ic: integrations } : {}),
     });
   } catch {
     // The zod message is not surfaced: it can echo the rejected value, and a
@@ -379,7 +396,6 @@ async function cmdRoomCreate(
       writerId: selfId,
       members: roster,
       seq,
-      ...(integrations.length > 0 ? { integrations } : {}),
     },
     ownerOnlyPolicy,
   );
@@ -522,11 +538,11 @@ function cmdRoomShow(account: string, groupId: string, report: Reporter): void {
       `  ${memberId}${nameTag(memberId)}` +
         (memberId === ownerId ? '  (owner)' : '') +
         (memberId === selfId ? '  (you)' : '') +
-        // The class, said on the roster line (the
-        // anonymous-row defect): the owner's authoritative write named this
-        // member a machine. Attribution, never verification — it says WHAT
-        // this member is, not whether any key matched.
-        (fold.classes[memberId] === 'integration' ? '  (AI agent — added by the owner)' : ''),
+        // The class, said on the roster line: the owner's authoritative
+        // write named this member an AI agent. Attribution, never
+        // verification — it says WHAT this member is, not whether any key
+        // matched.
+        (fold.classes[memberId] === 'integration' ? '  (agent)' : ''),
     );
   }
   if (!store.isPresent()) {
@@ -547,37 +563,45 @@ async function roomRosterTransition(
   groupId: string,
   memberId: string,
   state: 'in' | 'out',
-  opts: { action: string; hideAfter?: boolean; rawMember?: string },
+  opts: { action: string; hideAfter?: boolean },
   report: Reporter,
   deliver: RoomDelivery,
 ): Promise<ExitCode> {
   const selfId = loadProfile(account).userId;
   const store = loadRoom(account, groupId);
   const ownerId = store.getOwner() as string;
-  // THE CLASS CLAIM, owner-only: an OWNER's add of a
-  // member their own records name an integration carries `c: 'integration'`,
-  // so the invitee-side devices can offer the consent choice before the
-  // agent ever speaks. A non-owner write NEVER carries it — their lane never
-  // counts anyway, and the class is the owner's statement or nobody's.
-  // A member the records cannot name simply gets no field: absent is safe.
-  const memberClassed =
-    state === 'in' &&
-    selfId === ownerId &&
-    localIntegrationIds(
-      account,
-      [memberId],
-      opts.rawMember !== undefined ? [opts.rawMember] : [],
-    ).has(memberId);
 
   // Snapshots BEFORE the apply: recipients are the folded members as they
   // stood, UNITED with the written-about member (a Remove fans to
   // the removed member too, so it is never a silent omission; the same union
-  // is what lets a re-added leaver see the invitation back).
+  // is what lets a re-added leaver see the invitation back). Membership keeps
+  // that audience whoever the members are: a removed agent still learns it
+  // was removed.
   const slotsBefore = [...store.listSlots()];
   const foldBefore = foldRoster(ownerId, slotsBefore, ownerOnlyPolicy);
   const recipients = new Set(foldBefore.members);
   recipients.add(memberId);
   recipients.delete(selfId);
+
+  // An AI agent is never added to a room: the room's own record of agents
+  // (the owner's classes, the members heard posting AI-marked messages) and
+  // this machine's are consulted before anything is composed or applied —
+  // and an account this account granted AI-agent consent to is not added
+  // either.
+  if (state === 'in' && memberId !== selfId) {
+    const restrictions = outboundRestrictions(account);
+    refuseUnreadableRestrictions(restrictions);
+    if (roomAgentIds(account, groupId, foldBefore, restrictions).has(memberId)) {
+      throw new CliError(
+        EXIT.REFUSED,
+        'that member is an AI agent; agents can no longer be added to rooms — nothing changed ' +
+          'and nothing was sent',
+      );
+    }
+    if (restrictions.granted.has(memberId)) {
+      throw new CliError(EXIT.REFUSED, grantedMemberRefusal('nothing changed'));
+    }
+  }
 
   // The composer-side member cap: bounds what this client will MINT —
   // an add that would take the folded roster past the ceiling is refused
@@ -594,13 +618,27 @@ async function roomRosterTransition(
     );
   }
 
+  // A REMOVAL SAYS AGAIN WHAT THE OWNER'S ROSTER ALREADY SAYS THE MEMBER IS.
+  // The fold reads a member's class from the owner's winning roster slot
+  // alone, and this write becomes that slot: written without the class, it
+  // would leave an agent the room knew only by that class looking like a
+  // person — on this client and on every member's — and a later add would
+  // let it back in. So the owner's removal of a member the room classes as
+  // an agent carries that class, on the slot and on the wire (`c`). Nothing
+  // is classed anew: only a class the owner's roster already holds is
+  // repeated, and a person's removal carries none.
+  const keepClass =
+    state === 'out' &&
+    selfId === ownerId &&
+    memberId !== selfId &&
+    foldBefore.classes[memberId] === 'integration';
   const seq = nextWriterSeq(store, selfId);
   const write: RosterSlot = {
     memberId,
     writerId: selfId,
     seq,
     state,
-    ...(memberClassed ? { class: 'integration' as const } : {}),
+    ...(keepClass ? { class: 'integration' as const } : {}),
   };
 
   // THE BRAND-NEW-MEMBER SEAM: an added member whom
@@ -634,25 +672,19 @@ async function roomRosterTransition(
     m: memberId,
     s: state,
     n: seq,
-    ...(memberClassed ? { c: 'integration' as const } : {}),
+    ...(keepClass ? { c: 'integration' as const } : {}),
   });
-  // The invite snapshot's class claims: the fold's EXISTING classes (an
-  // earlier classed add must reach the newcomer too) plus the member being
-  // added, when known. Owner-only like `c` — a non-owner cannot compose an
-  // invite whose write would count, and `memberClassed` is already gated.
+  // The invite snapshot's class claims: the fold's EXISTING classes, so a
+  // newcomer — on this build or an earlier one — learns which members are
+  // agents. Owner-only: a non-owner cannot compose an invite whose write
+  // would count. No member is classed anew: an agent is never added.
   const inviteMs =
     inviteTarget !== null
       ? [...new Set([ownerId, ...foldBefore.members, inviteTarget])]
       : [];
   const inviteIc =
     inviteTarget !== null && selfId === ownerId
-      ? inviteMs
-          .filter(
-            id =>
-              foldBefore.classes[id] === 'integration' ||
-              (memberClassed && id === inviteTarget),
-          )
-          .sort()
+      ? inviteMs.filter(id => foldBefore.classes[id] === 'integration').sort()
       : [];
   const inviteBody =
     inviteTarget !== null
@@ -819,12 +851,11 @@ async function cmdRoomDelete(
 
 /**
  * What one room message fan-out did, in the sender's own vocabulary — the
- * shape `cmdRoomSend` reports and attend's room reply consumes.
+ * shape `cmdRoomSend` reports.
  */
 export interface RoomSendOutcome {
   /** The inner group-message id, minted ONCE for all legs — the `m`
-   * half of the `${authorId}.${m}` row key every member's phone will hold,
-   * and therefore the ref a reply-to-continue comes back carrying. */
+   * half of the `${authorId}.${m}` row key every member's phone will hold. */
   m: string;
   /** Per-leg wire outcomes, exactly as the transport reported them. */
   outcomes: FanoutLegOutcome[];
@@ -841,172 +872,38 @@ export interface RoomSendOutcome {
   members: number;
 }
 
-/**
- * ONE room message, composed and fanned through the SAME machinery
- * `room send` uses — exported for attend's room reply, which is
- * ruled to reach a room through this path ONLY: the fold verdict gate (the
- * integration must have accepted the room — the fold's word, never an `===`
- * minted elsewhere), the per-author `sq`, one `m` for all legs, the `rd`
- * digest over this client's own folded roster, `mintLegs`'s rule-19 wire
- * ids, and `sendEncryptedFanout`. A second compose path in attend.ts would
- * be the forbidden two-implementations divergence.
- *
- * Refusals keep `cmdRoomSend`'s exact codes: no such room / empty / over
- * `MAX_GROUP_BODY` are USAGE, the fold's "not in" is REFUSED — the caller
- * decides what sentence its surface owes.
- */
+/** How a structured body announces itself. */
 const ENVELOPE_SENTINEL = '{"tcm":';
 
 /**
- * The ids a `grp.msg` body @mentions, or none.
- * `body` is the UNWRAPPED inner (`b`) — bare text names nobody; a structured
- * `{tcm:'mention', text, who}` (possibly carrying the `ai` marker, which
- * is irrelevant to who) names its `who[]`. The CLI mirror of the app's
- * `mentionWho`, without importing the app. Total: a malformed body names
- * nobody, so every agent is treated as unmentioned (fail-closed on exclusion).
- */
-export function mentionWhoOf(body: string): string[] {
-  if (!body.startsWith(ENVELOPE_SENTINEL)) return [];
-  try {
-    const env = JSON.parse(body) as { tcm?: unknown; who?: unknown };
-    if (env.tcm === 'mention' && Array.isArray(env.who)) {
-      return env.who.filter((id): id is string => typeof id === 'string');
-    }
-  } catch {
-    /* sentinel-shaped but not JSON — bare words name nobody */
-  }
-  return [];
-}
-
-/**
- * the agent set, upgraded by the fold's roster classes:
- * marker-record ∨ fold-class. The marker half is the members THIS client has
- * heard author an AI-marked `grp.msg` in `gid` (msglog `ai`, written by
- * inbound.ts from the wrapper marker — `roomAiAuthorIds`, the one reader).
- * The class half is the room store's OWN fold: members the room owner's
- * authoritative roster write classed `'integration'` — so exclusion no
- * longer waits for the agent to have spoken. Humans are never here: class
- * comes only from the owner's authority slot (a human cannot be class-marked
- * by any third party). A malicious OWNER falsely marking a human costs that
- * human — in that owner's room alone — the non-mention content plus the
- * unmentioned-target lifecycle carriers, and a spoofable consent stance
- * line: sender defaults and render facts, never a refusal, and the mislabel
- * shows on every roster surface. Fail-OPEN to the empty set on any read
- * error (no spool, no room file ⇒ no known agents ⇒ nothing pruned): a
- * failure must never widen exclusion into dropping a leg the message was
- * owed.
+ * The agents of a room as builds up to 34 counted them: the members the
+ * room owner's roster classes as integrations, united with the members this
+ * client has heard post an AI-marked `grp.msg` in `gid` (msglog `ai`, written
+ * by inbound.ts from the wrapper marker — `roomAiAuthorIds`, the one reader).
+ * Humans are never classed by anyone but the room's owner. Fail-OPEN to the
+ * marker half when the room's own record cannot be read, and to the empty
+ * set when neither can: this set decides a retraction's audience
+ * (`retractionKeepsAgents`), where an unreadable record must not drop a leg
+ * the tombstone was owed.
  */
 export function roomAgentAuthorIds(account: string, gid: string): Set<string> {
-  // ONE implementation, two dispositions of the SAME read: the strict reader
-  // below reports a class read it could not complete, and this fail-OPEN
-  // pruning caller answers it with the marker half — byte-identical to the
-  // behaviour this function had before the strict variant existed.
-  return roomAgentAuthorIdsStrict(account, gid) ?? roomAiAuthorIds(account, gid);
-}
-
-/**
- * The SAME union as `roomAgentAuthorIds`, with the one difference that makes
- * a fail-CLOSED caller possible: a class read this client could not complete
- * answers `null` instead of being swallowed into `∅`.
- *
- * The distinction is not cosmetic. `roomAgentAuthorIds` fails OPEN because
- * its caller is the send path's PRUNING, where a read failure must never
- * widen exclusion into dropping a leg a message was owed. `attend.ts`'s
- * class clause is the opposite trade: a read it cannot
- * complete must not admit a turn it cannot prove was authored by a human, so
- * it fails CLOSED to "agent" — and it can only do that if the failure is
- * VISIBLE. Folding both into `try { … } catch { … }` here is what made that
- * documented direction unreachable in the first place.
- *
- * `null` means exactly "the room's own record could not be read": the store
- * would not load, has no owner, or the roster would not fold. The marker
- * half (`roomAiAuthorIds`) keeps its own documented fail-open to ∅ — it is a
- * spool scan, not the authority — so a marker-only answer is a successful
- * read, not a blind one.
- */
-export function roomAgentAuthorIdsStrict(account: string, gid: string): Set<string> | null {
+  const ids = roomAiAuthorIds(account, gid);
   try {
     const store = FileGroupStore.load(account, gid);
     const owner = store.getOwner();
-    if (owner === undefined) return null;
+    if (owner === undefined) return ids;
     const fold = foldRoster(owner, store.listSlots(), ownerOnlyPolicy);
-    const ids = roomAiAuthorIds(account, gid);
     for (const [memberId, cls] of Object.entries(fold.classes)) {
       if (cls === 'integration') ids.add(memberId);
     }
-    return ids;
   } catch {
-    return null;
+    /* the room's own record could not be read: the marker half stands */
   }
-}
-
-/**
- * What THIS account's own records say about which of `ids` are integrations
- * — the CLI mirror of the app's `machine_peers` read at
- * its composers. Two honest sources and NOTHING else — the CLI never guesses
- * a class and never asks the server (machine.ts's rule binds here too):
- *
- *  1. the ADOPT record (`FileStores.loadMachinePeers`) — the server's own
- *     204s on `crew adopt`, remembered by the owner who called it;
- *  2. a SAME-HOME profile named on the command line whose `accountClass` is
- *     'integration' — `pair` runs on the integration account, so its profile
- *     carries the class the server fixed at registration; naming it by local
- *     name already reads that whole profile (resolveRecipient's documented
- *     name path), so the class ride costs nothing new.
- *
- * A member neither source names simply gets no field — absent is safe, the
- * class being raise-only informational.
- */
-function localIntegrationIds(
-  account: string,
-  ids: readonly string[],
-  rawArgs: readonly string[] = [],
-): Set<string> {
-  const wanted = new Set(ids);
-  const known = new Set<string>();
-  try {
-    for (const peerId of Object.keys(new FileStores(account).loadMachinePeers())) {
-      if (wanted.has(peerId)) known.add(peerId);
-    }
-  } catch {
-    /* no record ⇒ source 1 teaches nothing */
-  }
-  for (const raw of rawArgs) {
-    if (isUserId(raw)) continue; // a bare id reads nothing off this disk
-    try {
-      const profile = tryLoadProfile(raw);
-      if (
-        profile !== null &&
-        profile.accountClass === 'integration' &&
-        wanted.has(profile.userId)
-      ) {
-        known.add(profile.userId);
-      }
-    } catch {
-      /* an unreadable profile teaches nothing */
-    }
-  }
-  return known;
-}
-
-/**
- * A room content ref `${authorId}.${m}` — exactly two Crockford ULIDs on
- * a dot. The ONE room-ref shape the trigger (attend.triggers owner branch) and
- * this sender audience BOTH read; `roomRefAuthor` is the only reader, so
- * "reply targets a row the agent authored" cannot drift between the two.
- */
-export const ROOM_REF_RE = /^([0-9A-HJKMNP-TV-Z]{26})\.[0-9A-HJKMNP-TV-Z]{26}$/;
-
-/** The AUTHOR component of a room content ref, or null if `ref` is not that
- * exact shape. Shared by attend's trigger and roomContentRecipients so the
- * reply-to-continue predicate is identical on both ends (no second parser). */
-export function roomRefAuthor(ref: string): string | null {
-  const m = ROOM_REF_RE.exec(ref);
-  return m === null ? null : m[1]!;
+  return ids;
 }
 
 /** The `{tcm, ref}` routing head of a room inner body, or null for bare text /
- * a non-envelope. Sentinel-gated like mentionWhoOf, and total. */
+ * a non-envelope. Sentinel-gated and total. */
 function roomInnerRoute(body: string): { tcm: string; ref?: string } | null {
   if (!body.startsWith(ENVELOPE_SENTINEL)) return null;
   try {
@@ -1018,8 +915,37 @@ function roomInnerRoute(body: string): { tcm: string; ref?: string } | null {
   }
 }
 
+/**
+ * A room message's id as every member's phone keys it: the author's user id
+ * and the inner message id `m`, both 26 characters of Crockford base32, on a
+ * dot. The same grammar `ROUND_KEY_RE` in packages/shared mirrors.
+ */
+const ROOM_REF_RE = /^([0-9A-HJKMNP-TV-Z]{26})\.[0-9A-HJKMNP-TV-Z]{26}$/;
+
+/**
+ * The message id a body retracts, when the body is a RETRACTION OF THE
+ * SENDER'S OWN MESSAGE and nothing else; otherwise null.
+ *
+ * `room send` passes its body through verbatim, so the retraction audience
+ * (`retractionKeepsAgents`) must not be given to a body that merely starts
+ * like one: whatever else it carries would travel with it, to agents that
+ * ordinary content never reaches. So the body must be byte for byte the one
+ * form a retraction takes, `{"tcm":"del","ref":"<author>.<m>"}` — which rules
+ * out an extra field, other spacing, and a second `ref` hiding words before
+ * the one a parser keeps — and the author half of the id must be the sender:
+ * a member can only retract their own message. Anything else is ordinary
+ * room content and gets the ordinary audience; nothing is refused, since the
+ * people in the room receive it either way.
+ */
+function ownRetractionRef(body: string, selfId: string): string | null {
+  const route = roomInnerRoute(body);
+  if (route === null || route.tcm !== 'del' || route.ref === undefined) return null;
+  if (ROOM_REF_RE.exec(route.ref)?.[1] !== selfId) return null;
+  return body === JSON.stringify({ tcm: 'del', ref: route.ref }) ? route.ref : null;
+}
+
 /** Whether a row with this compound id is still in `account`'s spool. Fail-CLOSED
- * to not-found on a read error, so the del safe-default (include a harmless
+ * to not-found on a read error, so a retraction's harmless default (send the
  * tombstone) applies rather than a silent drop. */
 function roomTargetFound(account: string, ref: string): boolean {
   try {
@@ -1031,190 +957,43 @@ function roomTargetFound(account: string, ref: string): boolean {
 }
 
 /**
- * Lifecycle carriers, the CLI mirror of the
- * app's `keepLifecycleAgents`. An agent keeps its leg iff it already RECEIVED
- * the target, read off what the CLI actually holds:
- *   - REACT owned-by: a content ref is `${authorId}.${m}`, so its author-component
- *     IS the target's author — a reaction to an agent's OWN row reaches it.
- * The other "received" path — the target MENTIONED the agent — is NOT
- * reconstructable CLI-side: the msglog keeps `men` (mentions-SELF) and the
- * RENDERED body, never a received message's foreign `who[]`. So we fail closed
- * on the mention question (the honest-ceiling residual) and consult the
- * spool only for the found/not-found asymmetry the rule draws:
- *   - del   : a tombstone carries NO body → INCLUDE when the target is NO
- *             longer held (harmless no-op); EXCLUDE while still held, since the
- *             CLI's own row — the only del it can send — named no agent.
- *   - edit  : carries a NEW body → EXCLUDE always (never leak to an unmentioned
- *             agent; the mention keep is unreconstructable).
- *   - react : keep only the OWNED-BY agent above; EXCLUDE the rest.
- * This never drops a leg the CLI owes: the CLI composes neither a mention nor a
- * lifecycle carrier into a room, so no co-member agent is ever owed one here.
+ * Whether a room RETRACTION (`{"tcm":"del","ref":…}`) also goes to the room's
+ * agents — exactly as builds up to 34 decided it. A tombstone carries an id
+ * and no words, so it goes to every agent when the target is no longer held
+ * here; while the target is still held, the agents are left out, because the
+ * only row this client can retract is one it composed, and it composed none
+ * to an agent.
  */
-function keepLifecycleAgents(
-  account: string,
-  kind: 'edit' | 'del' | 'react',
-  ref: string,
-  agents: ReadonlySet<string>,
-  keep: Set<string>,
-): void {
-  if (kind === 'react') {
-    const author = roomRefAuthor(ref);
-    if (author !== null && agents.has(author)) keep.add(author);
-  }
-  if (kind === 'del' && !roomTargetFound(account, ref)) {
-    for (const a of agents) keep.add(a); // harmless tombstone for an aged-out target
-  }
+function retractionKeepsAgents(account: string, ref: string): boolean {
+  return !roomTargetFound(account, ref);
 }
 
 /**
- * The agents a room CONTENT frame is ADDRESSED TO or OWNED BY, the CLI mirror of the app's `roomAddressedAgents`. An agent
- * keeps its leg iff the body @MENTIONS it, OR (reply) its content ref names a row
- * the agent AUTHORED — reply-to-continue, via the SHARED `roomRefAuthor` the
- * trigger uses — OR (edit/del/react) it already received the target.
- */
-function roomAddressedAgents(
-  account: string,
-  body: string,
-  agents: ReadonlySet<string>,
-): Set<string> {
-  const keep = new Set<string>();
-  for (const id of mentionWhoOf(body)) if (agents.has(id)) keep.add(id);
-  const route = roomInnerRoute(body);
-  if (route === null) return keep; // bare text @mentions nobody
-  if (route.tcm === 'reply') {
-    const author = route.ref === undefined ? null : roomRefAuthor(route.ref);
-    if (author !== null && agents.has(author)) keep.add(author);
-    return keep;
-  }
-  if (
-    (route.tcm === 'edit' || route.tcm === 'del' || route.tcm === 'react') &&
-    route.ref !== undefined
-  ) {
-    keepLifecycleAgents(account, route.tcm, route.ref, agents, keep);
-  }
-  return keep;
-}
-
-/**
- * The agent-leg rule, as broadened to "addressed-or-owned":
- * the recipients of a room CONTENT (`grp.msg`) message, with every AGENT member
- * this frame does not ADDRESS or OWN removed — it neither @mentions, nor
- * replies-to-continue, nor carries a lifecycle for a target the agent received.
- * A HUMAN leg (no id in `agents`) is never touched. A pruned agent is simply
- * absent — it never reaches `mintLegs` and renders no failed leg (the
- * refused-leg surface is a different thing: there a leg is ATTEMPTED and the
- * server refuses). `body` is the final wire inner (the grp.msg `b`).
- */
-export function roomContentRecipients(
-  account: string,
-  recipients: readonly string[],
-  body: string,
-  agents: ReadonlySet<string>,
-  /**
-   * ROUNDS R1's sibling widening (§3.6): agent ids whose leg is
-   * KEPT even though this frame neither addresses nor owns them. Empty by
-   * default, so every caller that does not ask for it gets today's pruning
-   * byte for byte.
-   *
-   * A UNION AT THE CALLER, never a clause inside `roomAddressedAgents`: the
-   * addressed-or-owned predicate is a product-wide rule and the
-   * app runs its mirror, so widening it here would put a second, CLI-only
-   * meaning into a shared rule. The set is computed by `crewMateAgentIds`,
-   * from the room OWNER's roster classes and nothing a sender claimed
-   * (R15), and it is empty for every room that is not this owner's crew
-   * (R26). Human legs are untouched in either direction — this filter only
-   * ever removes ids in `agents`, so `keep` can only ever fail to remove
-   * one.
-   */
-  keep: ReadonlySet<string> = new Set<string>(),
-): string[] {
-  if (agents.size === 0) return [...recipients];
-  const addressed = roomAddressedAgents(account, body, agents);
-  return recipients.filter(id => !(agents.has(id) && !addressed.has(id) && !keep.has(id)));
-}
-
-/**
- * ROUNDS' SIBLING AUDIENCE (§3.6): the crew-mate
- * agents whose legs a rounds answer keeps — the agent members the ROOM
- * OWNER's roster classes as integrations, in a room owned by THIS account's
- * own owner whose only human member is that owner.
+ * ONE room message, composed and fanned out: the fold verdict gate, the
+ * per-author `sq`, one `m` for all legs, the `rd` digest over this client's
+ * own folded roster, `mintLegs`'s random wire ids, and `sendEncryptedFanout`.
  *
- * Two fail-closed reads and no server call. Every failure answers ∅, which is
- * today's behaviour and the safe one.
+ * WHO GETS A LEG. Every member but the sender — and no AI agent: the room's
+ * agents as the owner classes them, the members heard posting AI-marked
+ * messages there, and the agents this machine records (`roomAgentIds`); nor
+ * an account this account granted AI-agent consent to. A
+ * mention, a reply, an edit or a reaction addressed to an agent does not
+ * bring it back. The one exception is a retraction of the sender's own
+ * message in its exact form (`ownRetractionRef`), whose audience is exactly
+ * the one builds up to 34 gave it (`retractionKeepsAgents`): the tombstone
+ * carries an id and no words. An agent left out is not a recipient at all —
+ * not delivered, not skipped, not failed.
  *
- *  - THE OWNER MUST BE OURS (R15). says agents ride only in
- *    rooms their own owner created, and says one crew per owner,
- *    so a room whose owner is this agent's `ownerUserId` is by the ruled
- *    admission model a room of that owner's crew. Any other room — a room
- *    someone else owns — keeps today's pruning entire.
- *  - THE CLASS COMES FROM THE FOLD, NEVER THE MARKER (R15). `roomAgentAuthorIds`
- *    is the union of the fold classes and the `ai` marker half; the marker
- *    half is a SENDER'S OWN CLAIM, fine for PRUNING (a false marker costs the
- *    liar their own legs) and wrong for WIDENING, where it would let any
- *    member manufacture a sibling and receive traffic the owner never
- *    authorized. So this reads `fold.classes` alone.
- *  - CREW-ONLY, AND THIS IS A CONSENT BOUNDARY, NOT A NICETY (R26). If the
- *    fold holds any human member other than the owner, the answer is ∅. A
- *    non-owner human co-member H is admitted to agent A by the D3 arm under
- *    H's own PER-AGENT consent edge (per agent); H's words
- *    then sit in A's turn prompt, and A's answer may restate them. Widening
- *    that answer to sibling agent B would deliver H's words to an agent H
- *    granted no edge to. Failing closed is one extra condition on a roster
- *    this function has already loaded, and it is what makes the amendment's
- *    "no human is affected" sentence true as written. The residual is
- *    stated rather than assumed away: rounds is UNAVAILABLE in a room with a
- *    second human — the switch stays on and the widening simply does not
- *    apply.
- *  - SELF IS NEVER A SIBLING: an agent does not need its own answer.
+ * Refusals keep `cmdRoomSend`'s exact codes: no such room / empty / over
+ * `MAX_GROUP_BODY` are USAGE, the fold's "not in" is REFUSED.
  */
-export function crewMateAgentIds(account: string, gid: string): Set<string> {
-  const empty = new Set<string>();
-  try {
-    const profile = loadProfile(account);
-    const store = FileGroupStore.load(account, gid);
-    const owner = store.getOwner();
-    if (owner === undefined) return empty;
-    if (owner !== profile.ownerUserId) return empty;
-    const fold = foldRoster(owner, store.listSlots(), ownerOnlyPolicy);
-    const mates = new Set<string>();
-    for (const memberId of fold.members) {
-      if (fold.classes[memberId] === 'integration') {
-        if (memberId !== profile.userId) mates.add(memberId);
-        continue;
-      }
-      // A member the owner's roster does not class as an integration is a
-      // human. The owner themself is the one such member rounds allows.
-      if (memberId !== owner) return empty;
-    }
-    return mates;
-  } catch {
-    /* no profile, no room file, a fold that throws — today's behaviour */
-  }
-  return empty;
-}
-
 export async function sendRoomMessage(
   account: string,
   groupId: string,
   text: string,
   deliver: RoomDelivery = sendEncryptedFanout,
   status: (word: string) => void = () => {},
-  /** `ai` — the Art. 50 origin marker (as amended). Set ONLY by the agent lane (attend's `realSendRoomReply`):
-   * agent-authored means composed by the agent, and an operator typing
-   * `room send` at an integration's keyboard is a person. The claim rides
-   * the grp.msg WRAPPER always — and, per the amendment, ALSO inside `b`
-   * whenever `b` is itself an envelope (strip-mode parsers, zero compat
-   * cost), so it survives a grp.hist relay of the bare `b` bytes. Bare
-   * text stays bare: it has no field to carry the claim, and wrapping it
-   * would freeze "Unsupported message" onto every pre-marker member's
-   * phone (group-envelope.ts holds the whole argument). */
-  /** `siblings` — ROUNDS R1's widening (§3.6), set ONLY by
-   * attend's `realSendRoomReply` and only for a room the owner turned rounds
-   * ON. True keeps the legs of the crew-mate agents `crewMateAgentIds`
-   * returns, in addition to the agents this frame already addresses or owns;
-   * every other caller, and every room that read answers ∅, fans out exactly
-   * as it did before. It never touches a human leg in either direction. */
-  opts: { attach?: string | undefined; ai?: boolean; siblings?: boolean } = {},
+  opts: { attach?: string | undefined } = {},
 ): Promise<RoomSendOutcome> {
   const selfId = loadProfile(account).userId;
   const store = loadRoom(account, groupId);
@@ -1231,6 +1010,10 @@ export async function sendRoomMessage(
       'you are not in this room — its members discard a non-member\'s messages',
     );
   }
+  // Whom this account does not send to, read before the upload: a record
+  // that cannot be read stops the message before a blob exists.
+  const restrictions = outboundRestrictions(account);
+  refuseUnreadableRestrictions(restrictions);
   const stores = new FileStores(account);
   let inner = text;
   if (opts.attach !== undefined) {
@@ -1248,12 +1031,6 @@ export async function sendRoomMessage(
     status('uploading…');
     inner = await composeAttachment(new AuthSession(account, stores), opts.attach);
   }
-  // THE INNER HALF OF THE MARKER: on the agent
-  // lane, an envelope-shaped body gains `ai: true` INSIDE as well — the
-  // funnel's envelope arm, which leaves bare text untouched (`wrapText`
-  // false: wrapping is the owner-attested 1:1 posture, never a room's).
-  // BEFORE the caps below, so the guards judge the final wire bytes.
-  if (opts.ai === true) inner = markAgentBody(inner, false);
   if (inner.length === 0) {
     throw new CliError(EXIT.USAGE, 'nothing to send: the message is empty');
   }
@@ -1279,27 +1056,22 @@ export async function sendRoomMessage(
     rd,
     sq,
     b: inner,
-    ...(opts.ai === true ? { ai: true as const } : {}),
   });
 
-  // Broadened to addressed-or-owned:
-  // the CONTENT audience. An AGENT member this frame does not ADDRESS or OWN
-  // (no @mention, no reply-to-continue, no lifecycle for a target it received)
-  // is dropped BEFORE the leg mint, so it is never a recipient of this sealed
-  // copy — a clean non-send, not a failed leg. An agent's own reply
-  // (realSendRoomReply, bare `inner`) therefore reaches the humans and any
-  // addressed agent, never OTHER unaddressed agents. `inner` is the final wire
-  // body (marked or bare). Human legs are untouched.
-  const audience = roomContentRecipients(
-    account,
-    fold.members.filter(id => id !== selfId),
-    inner,
-    roomAgentAuthorIds(account, groupId),
-    // ROUNDS R1: the sibling widening, read from the OWNER's roster classes
-    // (never the `ai` marker) and empty unless this is the owner's own
-    // crew room with no second human in it (R15/R26 — `crewMateAgentIds`).
-    opts.siblings === true ? crewMateAgentIds(account, groupId) : undefined,
-  );
+  // The CONTENT audience, decided before the leg mint so a left-out agent is
+  // never a recipient of this sealed copy.
+  const others = fold.members.filter(id => id !== selfId);
+  const retracted = ownRetractionRef(inner, selfId);
+  let audience: string[];
+  if (retracted !== null) {
+    const agents = roomAgentAuthorIds(account, groupId);
+    audience = retractionKeepsAgents(account, retracted)
+      ? others
+      : others.filter(id => !agents.has(id));
+  } else {
+    const agents = roomAgentIds(account, groupId, fold, restrictions);
+    audience = others.filter(id => !agents.has(id) && !restrictions.granted.has(id));
+  }
   const { sendable, skipped } = splitSendable(stores, audience);
   const legs = await mintLegs(sendable, () => body);
   let outcomes: FanoutLegOutcome[] = [];
@@ -1322,8 +1094,8 @@ export async function sendRoomMessage(
     preSkipped: skipped,
     failed: summary.failed,
     // The denominator is the CONTENT audience — who this copy was actually
-    // addressed to — so "delivered to N of M" is honest after the rule drops an
-    // unmentioned agent (which was never a recipient, not a failed leg).
+    // addressed to — so "delivered to N of M" is honest when an agent was
+    // left out (it was never a recipient, not a failed leg).
     recipients: audience.length,
     members: fold.members.length,
   };
@@ -1387,8 +1159,8 @@ const ROOM_USAGE = `usage:
   tacendum room accept <account> <groupId>                  answer an invitation: join
   tacendum room decline <account> <groupId>                 answer an invitation: your out, final
   tacendum room delete <account> <groupId> [--everyone]     local by default; --everyone is owner-only, best-effort
-  tacendum room send <account> <groupId> "<text>"           one encrypted copy per member, over the pairwise ratchet
-  tacendum room send <account> <groupId> --attach <file>    one blob uploaded once; every member's leg carries its key
+  tacendum room send <account> <groupId> "<text>"           one encrypted copy per eligible member (leaving out the AI agents this machine's or this room's records name, and the accounts this account granted AI-agent consent to; a retraction keeps its own audience), over the pairwise ratchet
+  tacendum room send <account> <groupId> --attach <file>    one blob uploaded once; every eligible member's leg carries its key
 
 <account> is this machine's local account name, exactly as in \`tacendum send <from> …\`.
 <memberId> is a local client name or a bare 26-character user id.`;
@@ -1445,17 +1217,12 @@ export async function cmdRoom(
       if (flagBool(args, '--help')) return console.log(ROOM_USAGE), EXIT.OK;
       const usage = `tacendum room ${sub} <account> <groupId> <memberId>`;
       const account = requireAccount(args, 0, usage, report);
-      // The raw argument rides along: a member named by
-      // LOCAL NAME already has its whole profile read by resolveRecipient,
-      // and the class on that profile is one of the two honest sources
-      // localIntegrationIds consults.
-      const rawMember = requirePositional(args, 2, usage);
       return roomRosterTransition(
         account,
         requireRoomId(requirePositional(args, 1, usage)),
-        resolveRecipient(rawMember),
+        resolveRecipient(requirePositional(args, 2, usage)),
         sub === 'add' ? 'in' : 'out',
-        { action: sub, rawMember },
+        { action: sub },
         report,
         deliver,
       );

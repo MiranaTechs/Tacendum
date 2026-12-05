@@ -282,3 +282,62 @@ test('the time sits on one line and never gives up width to the name', async () 
     expect(StyleSheet.flatten(time.props.style).flexShrink).toBe(0);
   }
 });
+
+describe('a call with an account recorded as an AI agent', () => {
+  // Nothing new is sent to such an account, so a call to it is refused at
+  // the send; its row offers no call back, as its call record in the
+  // conversation already does not.
+  beforeEach(() => {
+    const { messaging } = jest.requireActual('../src/messaging') as typeof import('../src/messaging');
+    jest
+      .spyOn(messaging, 'recognisedAgentSource')
+      .mockImplementation(peerId => (peerId === 'peer-2' ? 'machine' : undefined));
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const buttons = (tree: ReactTestRenderer.ReactTestRenderer) =>
+    tree.root.findAllByProps({ accessibilityRole: 'button' });
+
+  test('its row has no call-back button and no Call back action; it still opens the conversation', async () => {
+    const onOpenChat = jest.fn();
+    const onCall = jest.fn();
+    const tree = await renderCalls({ onOpenChat, onCall });
+
+    expect(
+      buttons(tree).find(n => n.props.accessibilityLabel === 'Video call Dawit'),
+    ).toBeUndefined();
+    const row = buttons(tree).find(n =>
+      String(n.props.accessibilityLabel ?? '').startsWith('Dawit,'),
+    )!;
+    expect(row).toBeDefined();
+    expect(String(row.props.accessibilityLabel)).not.toContain('Call back');
+    expect(row.props.accessibilityActions ?? []).toEqual([]);
+    await ReactTestRenderer.act(async () => {
+      row.props.onAccessibilityAction?.({ nativeEvent: { actionName: 'call-back' } });
+    });
+    expect(onCall).not.toHaveBeenCalled();
+    await ReactTestRenderer.act(async () => {
+      row.props.onPress();
+    });
+    expect(onOpenChat).toHaveBeenCalledWith('peer-2');
+  });
+
+  test('everyone else’s row keeps its call back', async () => {
+    const onCall = jest.fn();
+    const tree = await renderCalls({ onCall });
+    const redial = buttons(tree).find(
+      n => n.props.accessibilityLabel === 'Audio call Ayana',
+    );
+    expect(redial).toBeDefined();
+    const row = buttons(tree).find(n =>
+      String(n.props.accessibilityLabel ?? '').startsWith('Ayana,'),
+    )!;
+    expect(row.props.accessibilityActions).toEqual([{ name: 'call-back', label: 'Call back' }]);
+    await ReactTestRenderer.act(async () => {
+      redial!.props.onPress();
+    });
+    expect(onCall).toHaveBeenCalledWith('peer-1', 'audio');
+  });
+});

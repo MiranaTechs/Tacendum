@@ -14,6 +14,7 @@ import React from 'react';
 import { AccessibilityInfo } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
+import * as media from '../src/media';
 import { extractId } from '../src/peerId';
 import { StartChatScreen } from '../src/screens/StartChatScreen';
 
@@ -25,6 +26,10 @@ const picker = jest.requireMock('react-native-image-picker') as {
   launchImageLibrary: jest.Mock;
   launchCamera: jest.Mock;
 };
+jest.mock('tacendum-attach', () => ({
+  releasePickedPhoto: jest.fn(async () => undefined),
+}));
+const attach = jest.requireMock('tacendum-attach') as { releasePickedPhoto: jest.Mock };
 
 const nativeQr = jest.requireMock('tacendum-qr') as {
   encodePng: jest.Mock;
@@ -106,6 +111,7 @@ beforeEach(async () => {
   nativeQr.decodeFile.mockClear();
   picker.launchImageLibrary.mockReset();
   picker.launchCamera.mockReset();
+  attach.releasePickedPhoto.mockClear();
 });
 
 afterEach(async () => {
@@ -243,6 +249,41 @@ describe('showing your own code', () => {
 });
 
 describe('reading their code out of a photo', () => {
+  test.each(['decoded', 'unreadable'] as const)('releases a %s QR file only after the decoder finishes', async outcome => {
+    pickedOk();
+    let finish!: () => void;
+    nativeQr.decodeFile.mockReturnValueOnce(new Promise((resolve, reject) => {
+      finish = () => outcome === 'decoded' ? resolve([PEER_ID]) : reject(new Error('unreadable'));
+    }));
+    const tree = await render(screen());
+    try {
+      await press(tree, 'scan-qr-photo');
+      expect(nativeQr.decodeFile).toHaveBeenCalledWith(PHOTO);
+      expect(attach.releasePickedPhoto).not.toHaveBeenCalled();
+      await expect(media.pickImage('library', media.MESSAGE_PHOTO)).rejects.toBeInstanceOf(media.PickCancelled);
+      await ReactTestRenderer.act(async () => finish());
+      expect(attach.releasePickedPhoto).toHaveBeenCalledWith(PHOTO);
+    } finally {
+      await ReactTestRenderer.act(async () => { finish(); tree.unmount(); });
+    }
+  });
+
+  test('a release refusal keeps the scanned ID and permits a later photo', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    attach.releasePickedPhoto.mockRejectedValueOnce(Object.assign(new Error(), { code: 'release_failed' }));
+    const tree = await render(screen());
+    try {
+      await readPhoto(tree, [PEER_ID]);
+      expect(byId(tree, 'new-peer-input')[0].props.value).toBe(PEER_GROUPED);
+      expect(warn).toHaveBeenCalledWith('[attachments] picker copy release was not confirmed');
+      await readPhoto(tree, [OTHER_ID]);
+      expect(extractId(byId(tree, 'new-peer-input')[0].props.value)).toBe(OTHER_ID);
+    } finally {
+      warn.mockRestore();
+      await ReactTestRenderer.act(() => tree.unmount());
+    }
+  });
+
   test('a good photo fills the field and stops there', async () => {
     const tree = await render(screen());
     await readPhoto(tree, [PEER_ID]);

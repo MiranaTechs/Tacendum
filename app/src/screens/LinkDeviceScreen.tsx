@@ -3,7 +3,7 @@ import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import { ApiRequestError } from '../api';
 import * as qr from '../qr';
 import { DEVICE_SLOT_CLASSES, type DeviceSlotClass } from '../deviceNoun';
-import { PickCancelled, PickDenied, PickTooLarge, pickImageFile } from '../media';
+import { PickCancelled, PickDenied, PickTooLarge, pickImageFile, releasePickedImageFile, withPhotoPick } from '../media';
 import { safetyGroups } from '../safety';
 import { useTheme } from '../theme';
 import {
@@ -245,10 +245,14 @@ export function LinkDeviceScreen({
               label="Choose a photo of the code"
               testID="link-scan-photo"
               onPress={() =>
-                void beginFrom(async () => {
+                void beginFrom(() => withPhotoPick(async () => {
                   const file = await pickImageFile('library');
-                  return qr.readIdFromImage(file.uri, profile.userId);
-                }, 'photo')
+                  try {
+                    return await qr.readIdFromImage(file.uri, profile.userId);
+                  } finally {
+                    await releasePickedImageFile(file.uri);
+                  }
+                }), 'photo')
               }
             />
           </>

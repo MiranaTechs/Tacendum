@@ -18,40 +18,20 @@ import {
 // CREDENTIAL CHOKEPOINT; profile.ts states the rule).
 import { sanitizeServerField } from './render.js';
 import { WsClient } from './wsclient.js';
-// The ONE reader of attend's state. Imported rather than re-derived — see
-// the attend check below for why this file, of all files, does not get to
-// have its own opinion about what attend.json says.
-import { attendCodexBin, attendState } from './attend.js';
-import {
-  aiAttendCapabilityFact,
-  readAiCapabilities,
-  observeCodexVersion,
-  type AiProvider,
-} from './ai-capabilities.js';
-import {
-  inspectHostConfig,
-  SETUP_SURFACES,
-  type HostConfigInspection,
-  type SetupSurface,
-} from './hostconfig.js';
-import {
-  readCodexNotifyDiagnostic,
-  type CodexNotifyDiagnosticRead,
-} from './codex-notify-dispatch.js';
-import { statusOf, type ServiceIo } from './service.js';
-import { CLAUDE_SDK_INSTALL_STEP } from './claude-sdk.js';
 
 /**
  * `tacendum doctor`.
  *
- * Every integration failure so far has been one of five things: a store that
- * is not there (or readable by the world), a missing identity key, a dead
- * session token, an unreachable endpoint, or a machine clock far enough off to
- * make signatures and TLS misbehave. The keychain migration added a sixth: a
- * credential whose recorded backend cannot answer (credentialCheck,
- * keychain.ts). Each gets its own PASS/FAIL line with a
- * SPECIFIC remedy, because "something is wrong" from a box in a rack at 3am is
- * the failure mode this command exists to replace.
+ * Seven checks, each on its own PASS/FAIL line, and every FAIL names a
+ * SPECIFIC remedy: the account's store is there and not readable by the
+ * world (`home`), its identity key is present (`identity`), the credential's
+ * recorded backend can answer (`credential`; credentialCheck, keychain.ts),
+ * the API answers (`api`), this machine's clock is close enough to the
+ * server's for signatures and TLS (`clock`), the session token is accepted
+ * (`session`), and the socket host answers (`ws`). An integration account
+ * gets one FAIL line instead (`account`), naming `tacendum teardown`. A
+ * specific remedy, because "something is wrong" from a box in a rack at 3am
+ * is the failure mode this command exists to replace.
  *
  * Two rules shape everything here:
  *
@@ -68,7 +48,7 @@ import { CLAUDE_SDK_INSTALL_STEP } from './claude-sdk.js';
 
 export interface CheckResult {
   /** Stable slug:
-   * home | identity | credential | attend | ai | api | clock | session | ws. */
+   * home | identity | credential | api | clock | session | ws. */
   check: string;
   ok: boolean;
   detail: string;
@@ -129,32 +109,20 @@ export interface DoctorIo {
    * CliError otherwise. The token is presented, never renewed. */
   dialWs(token: string): Promise<void>;
   now(): number;
-  /** Threaded to the attend check's unit probe (`statusOf`, service.ts) so a
-   * test never queries the real launchctl/systemd. Absent means the real
-   * manager — which is the observation the check exists to make. */
-  attendUnit?: ServiceIo;
-  /** One grouped seam for host files, process version output and the listen
-   * unit. A custom DoctorIo that omits it makes no machine-global AI probes;
-   * production's default supplies the real read-only observers. */
-  ai?: DoctorAiIo;
-}
-
-export interface DoctorAiIo {
-  inspectHost(surface: SetupSurface, account: string): HostConfigInspection;
-  listenerStatus(account: string): { installed: boolean; running: boolean };
-  codexVersion(bin: string): string | null;
-  codexDiagnostic(account: string): CodexNotifyDiagnosticRead;
-  /** Optional test seams for attendState's read-only SDK prerequisites.
-   * Production omits them and uses the reader's local package/environment
-   * probes. No credential value crosses this interface. */
-  claudeSdkInstalled?: () => boolean;
-  claudeSdkApiKeyPresent?: () => boolean;
 }
 
 function defaultIo(): DoctorIo {
   return {
+    // `redirect: 'manual'`, the rule api.ts states at NO_REDIRECTS: the
+    // probes ask the configured API and nothing else, so a redirect is
+    // reported as the answer it is and the bearer `/v1/me` carries never
+    // travels to the address a redirect names.
     fetchImpl: (input, init) =>
-      fetch(input, { ...init, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) }),
+      fetch(input, {
+        ...init,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      }),
     async dialWs(token: string): Promise<void> {
       const ws = new WsClient();
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -188,15 +156,6 @@ function defaultIo(): DoctorIo {
       }
     },
     now: () => Date.now(),
-    ai: {
-      inspectHost: (surface, account) => inspectHostConfig(surface, account),
-      listenerStatus: account => {
-        const status = statusOf(account, {}, 'listen');
-        return { installed: status.installed, running: status.running };
-      },
-      codexVersion: bin => observeCodexVersion(bin),
-      codexDiagnostic: account => readCodexNotifyDiagnostic(account),
-    },
   };
 }
 
@@ -216,8 +175,7 @@ const WORLD_BITS = 0o077;
  * PATH exists; registration asks whether the file LOADS. The two diverge on
  * exactly the state that matters — a file that is there and will not read —
  * and in that state doctor reported "no profile" and handed over the
- * register-now advice, which rewrote the profile without its `ownerUserId`
- *.
+ * register-now advice, which would rewrite the profile it could not read.
  *
  * `readProfile` (profile.ts) is the loader's own read with the three answers
  * kept apart — absent, unreadable, ok — and it never throws, so the reason the
@@ -272,7 +230,7 @@ function octal(mode: number): string {
  *     somewhere I cannot look, therefore present". `recordedMarker` rejects
  *     the name and answers null, so on a file-preferred installation
  *     registration found NO credential and minted a replacement account —
- *     under a message promising a sign-in that keeps the owner binding.
+ *     under a message promising a sign-in to the same account.
  *   - a LOST marker beside a perfectly good keychain item read as "absent",
  *     and the message said "Do NOT register" about the one action that finds
  *     the item and signs in safely.
@@ -287,12 +245,11 @@ function octal(mode: number): string {
  *
  * PRESENCE IS NOT CONTINUITY, and that is the second half. A credential that
  * resolves is only THIS account's credential if it is the same key:
- * `cmdRegister` authenticates whatever key it holds and declines to inherit
- * the class and the binding when the server answers with a different userId
- * (`previous?.userId === minted.userId`). A profile hand-copied beside
- * somebody else's valid identity.json therefore gets a valid key, a
- * successful registration, and a silent overwrite as an ordinary unbound
- * account. That comparison happens at the SERVER, so no local check can settle
+ * `cmdRegister` authenticates whatever key it holds and records whatever
+ * account the server answers for. A profile hand-copied beside somebody
+ * else's valid identity.json therefore gets a valid key, a successful
+ * registration, and a silent overwrite as that other account. Which account
+ * a key belongs to is settled at the SERVER, so no local check can settle
  * it in advance — and the message therefore names the comparison and BOTH of
  * its outcomes rather than asserting one. Saying "it depends" would be a
  * hedge; saying "here is what is checked and here is what each answer costs
@@ -449,26 +406,21 @@ function forecastFrom(
   // to run at all in this state (main.ts), so what the identity credential
   // would have made of it never arises.
   //
-  // This branch is a fix. Before it, the same state produced the
-  // 'sign-in' advice — "run: tacendum register <name>" — and following that
-  // advice is what DESTROYED the profile's `ownerUserId`: `tryLoadProfile`
-  // answered null for a file it merely could not read, so registration
-  // inherited nothing and rewrote an unbound account over a bound one. The
-  // cost had been judged "one confusing sentence, not a
-  // lost key". It was a lost binding, and the sentence caused it.
+  // Without this branch the same state would produce the 'sign-in' advice
+  // — "run: tacendum register <name>" — and following it would replace a
+  // record that is merely unreadable with one built from nothing.
   if (profile.kind === 'unreadable') {
     return {
       outcome: 'profile-unreadable',
       advice:
         'do NOT register yet, and register will not let you: a profile for this account IS on ' +
         `disk and could not be read (${sanitizeServerField(profile.error.message, SERVER_DETAIL_MAX)}). ` +
-        'That file is the only local record of what this account IS — its class, and the owner ' +
-        'an integration is paired with — and a registration run over it would replace it with a ' +
-        'record that has neither, on a machine where the server still holds the pairing. ' +
+        'That file is the only local record of what this account IS, and a registration run over ' +
+        'it would replace it with a record built from nothing. ' +
         'A FAILED READ IS NEVER EVIDENCE THAT THE PROFILE IS GONE. Make the file readable (a ' +
         'mode or an owner, usually) or restore it from backup, then re-run. If it is genuinely ' +
-        'unrecoverable, MOVE IT ASIDE rather than deleting it — the account and its binding ' +
-        'survive on the server, and the file is what a future you will want to read.',
+        'unrecoverable, MOVE IT ASIDE rather than deleting it — the account survives on ' +
+        'the server, and the file is what a future you will want to read.',
     };
   }
   if (refusal !== null) {
@@ -523,7 +475,7 @@ function forecastFrom(
           'reports. Register refuses those bytes for the same reason rather than minting over ' +
           `them, so this is not a state a re-registration gets you out of. ${unusableCredentialRecovery(backend)} ` +
           'If the key is genuinely gone the account cannot be recovered, and a replacement has ' +
-          'to be registered and paired again.',
+          'to be registered again.',
       };
     }
     return registered
@@ -534,10 +486,10 @@ function forecastFrom(
             'on this machine (the same read registration makes), so register presents that key ' +
             'instead of generating one. WHICH ACCOUNT THAT IS, IS SETTLED AT THE SERVER: ' +
             'register compares the user id the key authenticates as against the one this ' +
-            'profile records. If they MATCH, this is a sign-in — the account keeps its class ' +
-            'and its owner binding, and only the token is replaced. If they DIFFER, the key ' +
+            'profile records. If they MATCH, this is a sign-in — the account stays what it ' +
+            'was, and only the token is replaced. If they DIFFER, the key ' +
             'here belongs to a different account: this profile is overwritten as that one, and ' +
-            'the account it named stays bound on the server and unreachable from this machine. ' +
+            'the account it named stays on the server, unreachable from this machine. ' +
             'Confirm which happened with: tacendum whoami <name>.',
         }
       : {
@@ -557,11 +509,11 @@ function forecastFrom(
           'machine — registration reads it exactly the way every command does (identity.json, ' +
           'or the OS keychain when a backend is recorded for this account), and that read came ' +
           'back empty, while a profile says this machine did once hold the account. The key IS ' +
-          'the account, so registering would MINT A NEW ACCOUNT: a new user id, an ordinary ' +
-          'account class, no owner binding — and the existing account stays bound on the ' +
-          'server, unreachable from here. Restore identity.json from backup first, then run: ' +
+          'the account, so registering would MINT A NEW ACCOUNT: a new user id — and the ' +
+          'existing account stays on the server, unreachable from here. Restore identity.json ' +
+          'from backup first, then run: ' +
           'tacendum register <name>. If the key is genuinely gone the account cannot be ' +
-          'recovered, and a replacement has to be registered and paired again.',
+          'recovered, and a replacement has to be registered again.',
       }
     : {
         outcome: 'first',
@@ -698,81 +650,6 @@ function identityLoads(blob: string): boolean {
   return true;
 }
 
-const AI_SURFACE_PROVIDER: Readonly<Record<SetupSurface, AiProvider>> = {
-  'claude-code': 'claude',
-  codex: 'codex',
-  gemini: 'gemini',
-  cursor: 'cursor',
-};
-
-const absentHostInspection = (): HostConfigInspection => ({
-  state: 'absent',
-  notificationConfigured: false,
-  approvalsConfigured: false,
-});
-
-function capabilityClass(capabilities: {
-  notifications: boolean;
-  approvals: boolean;
-  tasks: boolean;
-}): string {
-  if (capabilities.tasks) return 'task-capable';
-  if (capabilities.approvals) return 'native-approval-only';
-  if (capabilities.notifications) return 'notification-only';
-  return 'configured without an available capability';
-}
-
-const CODEX_NOTIFICATION_TEST =
-  'run: tacendum setup codex --name "<display name>" --test-notification; ' +
-  'a relay receipt does not prove phone display';
-
-function codexDispatchDetail(read: CodexNotifyDiagnosticRead): {
-  detail: string;
-  failed: boolean;
-} {
-  if (read.kind === 'missing') {
-    return { detail: 'no Codex dispatch recorded yet', failed: false };
-  }
-  if (read.kind === 'unreadable') {
-    return { detail: 'the payload-free Codex dispatch status is unreadable', failed: true };
-  }
-  const tacendum: Record<typeof read.diagnostic.tacendum, { text: string; failed: boolean }> = {
-    'not-run': { text: 'Tacendum child did not run', failed: true },
-    notified: {
-      text: 'relay accepted the Tacendum notification; this receipt does not prove phone display',
-      failed: false,
-    },
-    queued: { text: 'Tacendum notification is durably queued for retry', failed: false },
-    dropped: { text: 'Tacendum notification delivery was dropped', failed: true },
-    'never-started': { text: 'Tacendum child never started', failed: true },
-    'failed-after-start': {
-      text: 'Tacendum child started but delivery failed',
-      failed: true,
-    },
-  };
-  const parts = [`last Codex dispatch: ${tacendum[read.diagnostic.tacendum].text}`];
-  let failed = tacendum[read.diagnostic.tacendum].failed;
-  for (const previous of read.diagnostic.previous) {
-    switch (previous.state) {
-      case 'completed':
-        parts.push('foreign notifier completed');
-        break;
-      case 'started':
-        parts.push('foreign notifier started (completion was not observed)');
-        break;
-      case 'never-started':
-        parts.push('foreign notifier never started');
-        failed = true;
-        break;
-      case 'failed-after-start':
-        parts.push('foreign notifier started but delivery failed');
-        failed = true;
-        break;
-    }
-  }
-  return { detail: parts.join(', '), failed };
-}
-
 export async function runDoctor(name: string, io: DoctorIo = defaultIo()): Promise<CheckResult[]> {
   const results: CheckResult[] = [];
   const home = tacendumHome();
@@ -825,6 +702,21 @@ export async function runDoctor(name: string, io: DoctorIo = defaultIo()): Promi
   // credential with the chokepoint at the moment the bytes become a value —
   // which is why nothing in this file hand-parses profile.json any more.
   const profileRead = readProfile(name);
+
+  // --- account: an integration account is retired, not diagnosed ------------
+  // Every other command refuses it before any request, so no check below has
+  // anything to tell its operator — and the network checks would sign in as
+  // an account that is meant to be deleted. One FAIL, naming the way out.
+  if (profileRead.kind === 'ok' && profileRead.profile.accountClass === 'integration') {
+    return [
+      {
+        check: 'account',
+        ok: false,
+        detail: 'retired AI integration: run tacendum teardown',
+        remedy: 'run: tacendum teardown',
+      },
+    ];
+  }
 
   // --- home: the store exists and only its owner can read it -----------------
   if (!existsSync(home)) {
@@ -1006,391 +898,6 @@ export async function runDoctor(name: string, io: DoctorIo = defaultIo()): Promi
     });
   }
 
-  // --- attend: the answerer, when this machine was asked to have one ---------
-  // ONE reader — `attendState` (attend.ts) — and doctor re-derives NOTHING
-  // from attend's files. This file's history is a list of second
-  // implementations that contradicted the first (the profile hand-parse, the
-  // weaker identity predicate, the by-hand register probe), and each drifted
-  // from the answer the product actually acts on; the attend facts stay with
-  // the code attend's own commands read them through. `attendState` is a pure
-  // reader — no lock, no markRead, no turn token — so "doctor observes" holds.
-  //
-  // "NOT ENABLED" IS A PASS, AND SO IS "DISABLED". main.ts maps any FAIL to a
-  // non-zero exit, and doctor is what provisioning scripts gate on — failing
-  // an account that never opted in would turn every provisioning run red on
-  // machines that never wanted attend, for a feature that is off by default
-  // on purpose. FAIL is reserved for states where the
-  // operator ASKED for an answerer and has a broken one:
-  //   - a config that does not load: `loadAttendConfig` reads that as
-  //     "disabled", so the agent silently stops answering and nothing else
-  //     in the product will ever say why;
-  //   - `bin` no longer an executable file — the same test `attend enable`
-  //     made, re-asked, because an nvm bump moves the path after enable and
-  //     the operator currently learns at turn time, as an exit-127 report to
-  //     their phone;
-  //   - a workdir that is not a directory;
-  //   - unpaired: `attendOnce` refuses to run at all;
-  //   - a unit installed but not running — supervision that is not
-  //     supervising (not-installed stays a PASS: hand-run loops are legal).
-  const attend = attendState(name, {
-    now: () => io.now(),
-    ...(io.attendUnit === undefined ? {} : { service: io.attendUnit }),
-    ...(io.ai?.claudeSdkInstalled === undefined
-      ? {}
-      : { claudeSdkInstalled: io.ai.claudeSdkInstalled }),
-    ...(io.ai?.claudeSdkApiKeyPresent === undefined
-      ? {}
-      : { claudeSdkApiKeyPresent: io.ai.claudeSdkApiKeyPresent }),
-  });
-  {
-    if (attend.state === 'absent' || attend.state === 'disabled') {
-      results.push({
-        check: 'attend',
-        ok: true,
-        detail:
-          attend.state === 'absent'
-            ? 'not enabled — attend is opt-in, and nothing executes'
-            : 'disabled — messages queue for reading, nothing executes',
-      });
-    } else if (attend.state === 'unparseable') {
-      results.push({
-        check: 'attend',
-        ok: false,
-        detail:
-          'attend.json exists and does not load — attend reads that as "disabled" and answers ' +
-          'nothing, but nobody chose it: a clean disable writes an EMPTY file, not a corrupt one',
-        remedy:
-          `re-enable: tacendum attend enable ${shown} — or disable cleanly: ` +
-          `tacendum attend disable ${shown}`,
-      });
-    } else {
-      const faults: string[] = [];
-      const remedies: string[] = [];
-      if (!attend.paired) {
-        faults.push('no pairing — attend refuses to run without an owner binding');
-        remedies.push(`pair it: tacendum pair ${shown} <owner-id>`);
-      }
-      if (!attend.binRunnable) {
-        faults.push(
-          'the agent binary is no longer an executable file (an upgrade that moved the ' +
-            'path, usually) — every turn fails as an exit-127 report to the phone',
-        );
-        remedies.push(`re-resolve it: tacendum attend enable ${shown} --bin <path-to-agent>`);
-      }
-      if (!attend.workdirIsDirectory) {
-        faults.push('the workdir is not a directory — turns cannot run there');
-        remedies.push(`re-point it: tacendum attend enable ${shown} --workdir <dir>`);
-      }
-      if (attend.host === 'claude' && attend.claudeDriver === 'sdk') {
-        if (attend.claudeSdkInstalled !== true) {
-          faults.push(
-            'the Claude Agent SDK is not installed where this CLI runs — every SDK turn refuses',
-          );
-          remedies.push(`install the SDK where this CLI runs: ${CLAUDE_SDK_INSTALL_STEP}`);
-        }
-        if (attend.claudeSdkApiKeyPresent !== true) {
-          faults.push(
-            'ANTHROPIC_API_KEY is not available to this process — every SDK turn refuses',
-          );
-          remedies.push(
-            'provide ANTHROPIC_API_KEY to the attend process and restart it, or re-enable ' +
-              `the default driver: tacendum attend enable ${shown} --host claude ` +
-              '--driver subprocess',
-          );
-        }
-      }
-      if (attend.unit.installed && !attend.unit.running) {
-        faults.push('the attend unit is installed but NOT running');
-        remedies.push(
-          `check the unit's stderr log, then reinstall: tacendum attend service install ${shown}`,
-        );
-      }
-      // AN APPROVAL PENDING PAST ITS OWN DEADLINE IS A CONTRADICTION, not a
-      // wait: a parked pass denies at the TTL, and a pass that
-      // died is swept to `lapsed` by the next pass's restart rule — so a row
-      // still awaiting an answer past its deadline means NO pass has run
-      // since, whatever the unit table says. `attendState` derives the count
-      // (doctor re-derives nothing — this file's standing rule); the grace
-      // and the answering-rows exclusion are argued there, once.
-      if (attend.approvalsPendingPastTtl > 0) {
-        faults.push(
-          `${attend.approvalsPendingPastTtl} approval${
-            attend.approvalsPendingPastTtl === 1 ? '' : 's'
-          } still pending past ${
-            attend.approvalsPendingPastTtl === 1 ? 'its' : 'their'
-          } own deadline — a running pass would have expired ${
-            attend.approvalsPendingPastTtl === 1 ? 'it' : 'them'
-          }, so the answerer is not running`,
-        );
-        remedies.push(
-          `restart the answerer (the sweep will settle the stale card honestly): ` +
-            `tacendum attend service install ${shown} — or run a pass by hand: ` +
-            `tacendum attend run ${shown}`,
-        );
-      }
-      // Counts and states only: no path (the config's paths embed
-      // the operator's tree), no session id, no message text. The approval
-      // journal joins as counts alone — never a payload.
-      const summary =
-        `attend enabled (${attend.host}) — ` +
-        `${
-          !attend.unit.installed
-            ? 'unit not installed'
-            : attend.unit.running
-              ? 'unit running'
-              : 'unit installed, NOT running'
-        }, ${attend.turnsUsed} of ${attend.turnsPerHour} turns used this hour, ` +
-        `approvals: ${attend.approvalsPending} pending / ${attend.approvalsSettled} settled, ` +
-        `${attend.approvalOverCapRefusals} over-cap refusal${
-          attend.approvalOverCapRefusals === 1 ? '' : 's'
-        }`;
-      results.push(
-        faults.length === 0
-          ? { check: 'attend', ok: true, detail: summary }
-          : {
-              check: 'attend',
-              ok: false,
-              detail: `${summary}; ${faults.join('; ')}`,
-              remedy: remedies.join(' — and ')
-            },
-      );
-    }
-  }
-
-  // --- ai: maintained host handlers, answerer capabilities and launch truth --
-  // Host notification/approval hooks and attend are independent lanes. In
-  // particular, an existing Claude notification surface may coexist with a
-  // Codex answerer on the same account; deriving one aggregate from the
-  // account name would hide that working answerer and advertise capabilities
-  // no single provider has. Assess every explicit provider separately, using
-  // the one attend fact only when its provider matches.
-  {
-    const inspections = new Map<SetupSurface, HostConfigInspection>();
-    for (const surface of SETUP_SURFACES) {
-      if (io.ai === undefined) {
-        inspections.set(surface, absentHostInspection());
-        continue;
-      }
-      try {
-        inspections.set(surface, io.ai.inspectHost(surface, name));
-      } catch {
-        inspections.set(surface, {
-          state: 'unreadable',
-          notificationConfigured: false,
-          approvalsConfigured: false,
-        });
-      }
-    }
-
-    const claudeInspection = inspections.get('claude-code') ?? absentHostInspection();
-    const notificationHandlerConfigured = [...inspections.values()].some(
-      inspection => inspection.notificationConfigured,
-    );
-    let listener: { installed: boolean; running: boolean } | null = null;
-    if (
-      (claudeInspection.approvalsConfigured ||
-        notificationHandlerConfigured ||
-        attend.state === 'enabled') &&
-      io.ai !== undefined
-    ) {
-      try {
-        const observed = io.ai.listenerStatus(name);
-        listener = {
-          installed: observed.installed === true,
-          running: observed.running === true,
-        };
-      } catch {
-        listener = null;
-      }
-    }
-
-    const attendFact = aiAttendCapabilityFact(
-      attend.state === 'enabled'
-        ? {
-            configured: true,
-            host: attend.host,
-            paired: attend.paired,
-            binRunnable: attend.binRunnable,
-            workdirIsDirectory: attend.workdirIsDirectory,
-            codexSignedIn: attend.codexSignedIn,
-            codexDriver: attend.codexDriver,
-            codexApprovalPolicy: attend.codexApprovalPolicy,
-            claudeDriver: attend.claudeDriver,
-            claudeSdkInstalled: attend.claudeSdkInstalled,
-            claudeSdkApiKeyPresent: attend.claudeSdkApiKeyPresent,
-          }
-        : { configured: false },
-    );
-    const codexInspection = inspections.get('codex') ?? absentHostInspection();
-    const codexRelevant =
-      codexInspection.notificationConfigured ||
-      (attendFact.configured && attendFact.provider === 'codex');
-    let installedCodexVersion: string | null | undefined;
-    if (codexRelevant && io.ai !== undefined) {
-      try {
-        const configuredBin =
-          attendFact.configured && attendFact.provider === 'codex'
-            ? attendCodexBin(name)
-            : 'codex';
-        installedCodexVersion =
-          configuredBin === undefined ? null : io.ai.codexVersion(configuredBin);
-      } catch {
-        installedCodexVersion = null;
-      }
-    }
-
-    const detail: string[] = [];
-    const issues: string[] = [];
-    const remedies: string[] = [];
-    let preferenceControlReported = false;
-    for (const surface of SETUP_SURFACES) {
-      const inspection = inspections.get(surface) ?? absentHostInspection();
-      if (inspection.state === 'unreadable') {
-        issues.push(`${surface} host configuration is unreadable`);
-        remedies.push(`run: tacendum setup ${surface} --name "<display name>"`);
-      }
-      const provider = AI_SURFACE_PROVIDER[surface];
-      const sameProviderAttend = attendFact.configured && attendFact.provider === provider;
-      const active =
-        inspection.notificationConfigured ||
-        inspection.approvalsConfigured ||
-        sameProviderAttend;
-      if (!active) continue;
-      const assessment = readAiCapabilities({
-        provider,
-        notificationConfigured: inspection.notificationConfigured,
-        nativeClaudePermissionConfigured:
-          provider === 'claude' && inspection.approvalsConfigured,
-        listenerConfigured: listener?.installed === true,
-        ...(listener === null ? {} : { listenerRunning: listener.running }),
-        attend: attendFact,
-        ...(provider === 'codex' && installedCodexVersion !== undefined
-          ? { codexInstalledVersion: installedCodexVersion }
-          : {}),
-      });
-      const caps = assessment.capabilities;
-      if (caps.notifications) preferenceControlReported = true;
-      detail.push(
-        `${provider}: ${capabilityClass(caps)} ` +
-          `(notifications ${caps.notifications ? 'yes' : 'no'}, approvals ${
-            caps.approvals ? 'yes' : 'no'
-          }, tasks ${caps.tasks ? 'yes' : 'no'})`,
-      );
-      if (provider === 'claude' && inspection.approvalsConfigured) {
-        detail.push(
-          'native interactive Claude PermissionRequest approvals apply to interactive sessions only',
-        );
-      }
-      if (provider === 'claude' && attend.state === 'enabled' && attend.host === 'claude') {
-        if ((attend.claudeDriver ?? 'subprocess') === 'subprocess') {
-          detail.push(
-            'claude -p subprocess tasks do not invoke PermissionRequest and have no phone tool-approval lane',
-          );
-        } else if (attend.claudeDriver === 'sdk') {
-          detail.push(
-            'Claude SDK answerer approvals are API-key-only and separate from interactive hook approvals',
-          );
-        }
-      }
-      if (assessment.codexVersion !== undefined) {
-        const version = assessment.codexVersion;
-        if (version.status === 'validated') {
-          detail.push(
-            `Codex installed ${version.installed}; validated target ${version.validatedTarget}`,
-          );
-        } else if (version.status === 'unvalidated') {
-          detail.push(
-            `Codex installed ${version.installed}; validated target ${version.validatedTarget}; ` +
-              'the installed dialect is unvalidated',
-          );
-        } else {
-          detail.push(
-            `Codex installed version unavailable; validated target ${version.validatedTarget}; ` +
-              'the approval dialect is unvalidated',
-          );
-        }
-      }
-    }
-
-    if (preferenceControlReported) {
-      if (listener === null) {
-        issues.push(
-          'routine notification preference listener status could not be read',
-        );
-        remedies.push(`run: tacendum service status ${shown}`);
-      } else if (!listener.installed) {
-        issues.push(
-          'routine notification preference requests have no installed receiving listener',
-        );
-        remedies.push(`run: tacendum service install ${shown}`);
-      } else if (!listener.running) {
-        issues.push(
-          'routine notification preference requests will stay queued while the receiving listener is installed but not running',
-        );
-        remedies.push(
-          `run: tacendum service status ${shown}; restart it with: tacendum service install ${shown}`,
-        );
-      } else {
-        detail.push('routine notification preference listener installed and running');
-      }
-    }
-
-    if (claudeInspection.approvalsConfigured) {
-      if (listener === null) {
-        issues.push(
-          'the interactive Claude PermissionRequest bridge is configured but listener status could not be read',
-        );
-        remedies.push(`run: tacendum service status ${shown}`);
-      } else if (!listener.installed) {
-        issues.push(
-          'the interactive Claude PermissionRequest bridge is configured but the listener is not installed',
-        );
-        remedies.push(`run: tacendum service install ${shown}`);
-      } else if (!listener.running) {
-        issues.push(
-          'the interactive Claude PermissionRequest bridge is configured; the listener is installed but not running',
-        );
-        remedies.push(`run: tacendum service install ${shown}`);
-      } else {
-        detail.push('Claude approval listener installed and running');
-      }
-    }
-
-    if (codexInspection.notificationConfigured) {
-      let dispatch: CodexNotifyDiagnosticRead;
-      try {
-        dispatch = io.ai?.codexDiagnostic(name) ?? { kind: 'missing' };
-      } catch {
-        dispatch = { kind: 'unreadable' };
-      }
-      const status = codexDispatchDetail(dispatch);
-      detail.push(status.detail);
-      if (status.failed) {
-        issues.push('the last Codex notification dispatch did not complete cleanly');
-        remedies.push(CODEX_NOTIFICATION_TEST);
-      }
-    }
-
-    const allDetail = [...detail, ...issues];
-    results.push(
-      issues.length === 0
-        ? {
-            check: 'ai',
-            ok: true,
-            detail:
-              allDetail.length === 0
-                ? 'no maintained AI host handler or attend answerer configured'
-                : allDetail.join('; '),
-          }
-        : {
-            check: 'ai',
-            ok: false,
-            detail: allDetail.join('; '),
-            remedy: [...new Set(remedies)].join(' — and '),
-          },
-    );
-  }
-
   // --- api + clock: one round trip answers both ------------------------------
   // /health is unauthenticated on purpose — reachability must be checkable
   // with dead credentials, or this check could never outlive the session one.
@@ -1446,8 +953,12 @@ export async function runDoctor(name: string, io: DoctorIo = defaultIo()): Promi
             : health.status === 404
               ? `${answered} (HTTP 404 from /health — reachable; this deployment has no ` +
                 'health route)'
-              : `${answered} (HTTP ${health.status} from /health — reachable; an unexpected ` +
-                'answer for a health route, worth a look at whatever fronts the API)',
+              : health.status >= 300 && health.status < 400
+                ? `${answered} (HTTP ${health.status} from /health — a redirect, which this ` +
+                  'client does not follow: every request goes to TACENDUM_API itself, so ' +
+                  'check that it names the API)'
+                : `${answered} (HTTP ${health.status} from /health — reachable; an unexpected ` +
+                  'answer for a health route, worth a look at whatever fronts the API)',
     });
   } else {
     results.push({
@@ -1636,6 +1147,15 @@ export async function runDoctor(name: string, io: DoctorIo = defaultIo()): Promi
             'any send or listen renews it automatically from the identity key; ' +
             `or explicitly — ${forecast.advice}`,
         });
+      } else if (me.status >= 300 && me.status < 400) {
+        results.push({
+          check: 'session',
+          ok: false,
+          detail:
+            `the server answered /v1/me with a redirect (HTTP ${me.status}), which this client ` +
+            'does not follow — the token was not checked, and it was sent nowhere else',
+          remedy: `point TACENDUM_API at the API itself (current: ${API_BASE})`,
+        });
       } else {
         results.push({
           check: 'session',
@@ -1686,10 +1206,10 @@ export async function runDoctor(name: string, io: DoctorIo = defaultIo()): Promi
   // account's one live connection, found it genuinely live, and spared it
   // (handlers/ws.ts, ws_connect_incumbent_spared) — was reported as
   // "unreachable", with a remedy that sent the operator hunting a firewall
-  // that does not exist. On the machine most worth doctoring, the one whose
-  // listen service is installed and running, that refusal is the NORMAL
-  // state: doctor dialled into its own listener's claim and called the
-  // correct answer a dead network.
+  // that does not exist. On a machine where a `tacendum listen` for the
+  // account is running, that refusal is the NORMAL state: doctor dialled
+  // into its own listener's claim and called the correct answer a dead
+  // network.
   //
   // The classification reads the CliError's `status` field — wsclient.ts
   // attaches it for any answered upgrade, and for the local adapter's 1013
@@ -1718,8 +1238,8 @@ export async function runDoctor(name: string, io: DoctorIo = defaultIo()): Promi
         detail: `reachable (${WS_URL}) — it refused the token, which the session check reports`,
       });
     } else if (status === 503) {
-      // One live connection per account is the design, so while the listen
-      // service holds the socket every further listen-role dial is refused
+      // One live connection per account is the design, so while a listener
+      // holds the socket every further listen-role dial is refused
       // exactly like this. Say so plainly; a diagnostic that names the
       // incumbent saves the operator from reading a healthy machine as a
       // broken one.
@@ -1729,7 +1249,7 @@ export async function runDoctor(name: string, io: DoctorIo = defaultIo()): Promi
         detail:
           `reachable (${WS_URL}) — the server answered and refused this dial (HTTP 503): ` +
           'another live connection for this account already holds the socket. Normal while ' +
-          'the listen service is running; not a fault',
+          'a `tacendum listen` for this account is running; not a fault',
       });
     } else if (status !== undefined) {
       results.push({

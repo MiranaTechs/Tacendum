@@ -229,8 +229,8 @@ async function linkSibling(
 }
 
 /** The nine strict keys of the state read, in the pinned wire order (five
- * at the route's birth; the three caller-own facts of the 2026-10-08 gate
- * pass — the live rows' birth stamps and the name's consent bit — after;
+ * at the route's birth; the three caller-own facts — the live rows' birth
+ * stamps and the name's consent bit — after;
  * the email's consent bit from the proof pass last). */
 const STATE_KEYS = [
   'hasVerifiedIdentifier',
@@ -570,7 +570,7 @@ function routesSuite(
       expect((await readState(deps, a)).usernameCooldownUntil).toBe(t0 + USERNAME_RENAME_COOLDOWN_SECONDS);
       // The rename wrote a NEW live row: its birth stamp moves to the
       // rename moment — the fact the phone that still shows `alice` reads
-      // its row against (the gate pass's rename-phantom rule) — and the
+      // its row against (the rename-phantom rule) — and the
       // bit is the rename's own.
       expect(await readState(deps, a)).toMatchObject({ usernameSince: t0, usernameFindable: true });
       deps.advanceMs(USERNAME_RENAME_COOLDOWN_SECONDS * 1000 - 1000);
@@ -1087,8 +1087,7 @@ function routesSuite(
       const c = await verifiedAcct(db, deps);
       deps.advanceMs(7_000);
       expectTaken(await claim(deps, c, f('alice')));
-      // THE WINDOW SURVIVES THE GROUP (the 2026-10-08 gate pass, re-cutting
-      // this case's own earlier pin): the dissolving unlink carried its
+      // THE WINDOW SURVIVES THE GROUP: the dissolving unlink carried its
       // stamp onto the member's user row, the solo device reads the window
       // it is inside, and the fresh group the next attach mints inherits
       // it — so "unlink counts as a change" (UN-C6) holds across the
@@ -1132,7 +1131,7 @@ function routesSuite(
       expect((await claim(deps, a, f('bob'), true, usernameRenameRoute)).statusCode).toBe(200);
     });
 
-    gated('the take-back survives the OTHER order too (gate pass 2026-10-08): the name leaves first (the group survives, stamped), then the email dissolves the group — the earlier tombstone names the MEMBER beside the dead group, the carried stamp keeps a different name waiting, and the former owner takes the name back from a fresh group', async () => {
+    gated('the take-back survives the OTHER order too: the name leaves first (the group survives, stamped), then the email dissolves the group — the earlier tombstone names the MEMBER beside the dead group, the carried stamp keeps a different name waiting, and the former owner takes the name back from a fresh group', async () => {
       const { db } = on();
       const deps = freshDeps(db);
       const f = family();

@@ -106,8 +106,8 @@ function isReservedUsername(normalized: string, skeleton: string): boolean {
 }
 
 /** The later of the group row's `usernameRenamedAt` and the caller row's
- * (the stamp a dissolving unlink carried onto the member; 2026-10-08 gate
- * pass), or undefined when neither stands. Unix seconds. */
+ * (the stamp a dissolving unlink carried onto the member), or undefined
+ * when neither stands. Unix seconds. */
 function latestUsernameStamp(
   groupStamp: number | undefined,
   callerStamp: number | undefined,
@@ -227,7 +227,7 @@ const makeUsernameClaimHandler =
     // enforcement and rename/unlink consume it on success alone): the
     // same cutoff arithmetic the five-item rename and the claim condition on.
     // The LATER of the group's stamp and the caller's own (the stamp a
-    // dissolving unlink carried onto the member — the 2026-10-08 gate pass;
+    // dissolving unlink carried onto the member;
     // the next lazy-solo attach copies it onto the group it mints, so the
     // transaction's group-row condition agrees).
     const inCooldown = cooldownRunning(
@@ -412,10 +412,10 @@ const usernameEligibilityHandler: AuthedHandler = async (_event, deps, auth) => 
  *    UNIX SECONDS while a window runs (`usernameRenamedAt + 30 d`, the
  *    exact arithmetic the rename and claim conditions use), else null —
  *    from the LATER of the group's stamp and the caller's own user-row
- *    stamp (the one a dissolving unlink carried; the gate pass), so a
+ *    stamp (the one a dissolving unlink carried), so a
  *    solo device that just removed its last identifier still reads the
  *    window it is inside;
- *  - `usernameSince` / `emailSince` (the 2026-10-08 gate pass): the unix
+ *  - `usernameSince` / `emailSince`: the unix
  *    seconds the LIVE claim row of that class was written, or null — the
  *    one fact that tells a device its local row is a PHANTOM when a
  *    sibling RENAMED the name or REPLACED the address (both leave

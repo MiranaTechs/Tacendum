@@ -3,9 +3,15 @@ import { join } from 'node:path';
 import { monotonicFactory } from 'ulid';
 import type { PrekeyBundle } from '@tacendum/shared';
 import { clientDir } from './config.js';
-import { loadProfile, type Profile } from './profile.js';
+import { loadProfile, normalizeUserId, type Profile } from './profile.js';
 import { FileStores } from './stores.js';
-import { MessageLog } from './msglog.js';
+import { MessageLog, inboundRecord, receiptTs } from './msglog.js';
+import {
+  AGENT_RECIPIENT_REFUSAL,
+  GRANTED_RECIPIENT_REFUSAL,
+  outboundRestrictions,
+  type OutboundRestrictions,
+} from './retired-agents.js';
 import {
   maySpool,
   prefixLines,
@@ -37,11 +43,16 @@ import {
 } from './messaging.js';
 import { apiGetPrekeyBundle } from './api.js';
 import { MAX_BODY_BYTES } from './send.js';
-import { applyOwnerNotifyPreference, composeNotifyPreferenceAck } from './ai-notify-preference.js';
 import { CliError, EXIT } from './exit.js';
 import { AuthSession } from './session.js';
 import { WsClient } from './wsclient.js';
-import { CallRunner, fixtureCandidate, type CallLogRow } from './call.js';
+import {
+  CallRunner,
+  declaredTcm,
+  fixtureCandidate,
+  isCallTransportBody,
+  type CallLogRow,
+} from './call.js';
 import { GroupCallRunner, type ReceiptKind } from './group-call.js';
 
 /**
@@ -130,6 +141,31 @@ export class CallSession {
    * documents.
    */
   readonly group: GroupCallRunner | undefined;
+  /**
+   * Whom this account holds no call with, read once when the session starts
+   * (retired-agents.ts). Two rules come from it, and they are different:
+   *
+   *  - an AI agent this machine's records certify gets no call effect at all:
+   *    its call signalling — an offer, an invitation, anything under `call.`
+   *    — is acknowledged and goes no further, so nothing rings and nothing
+   *    answers it, not even a busy signal. The server's refusal of an urgent
+   *    frame from an agent does not see inside encrypted signalling, so this
+   *    client is the one that has to.
+   *  - nothing this session sends goes to an agent, or to an account this
+   *    account granted AI-agent consent to (`sendEncrypted`): not a 1:1
+   *    answer, not a group leg, not a roster update.
+   *
+   * A grant restricts only what is sent: a call from such an account still
+   * rings, and its words still arrive. A record that could not be read leaves
+   * this session unable to tell who is an agent, so it holds no call at all
+   * and sends nothing — and messages still arrive.
+   *
+   * Read once rather than per frame: no command of this build adds to these
+   * records, so the set can only shrink while a session runs (a revoke in
+   * another terminal), and a session that keeps the older, larger set errs
+   * toward sending less.
+   */
+  private readonly restrictions: OutboundRestrictions;
 
   /**
    * Settled with the ws close code the first time the connected socket dies
@@ -156,6 +192,13 @@ export class CallSession {
   ) {
     this.profile = loadProfile(name);
     this.stores = new FileStores(name);
+    this.restrictions = outboundRestrictions(name);
+    if (this.restrictions.unreadable !== null) {
+      console.error(
+        `!! ${this.restrictions.unreadable} — until then no call is answered or placed here, ` +
+          'and messages still arrive',
+      );
+    }
     this.probe = probeStorePersistence(this.stores);
     this.auth = new AuthSession(name, this.stores);
     this.log = new MessageLog(name);
@@ -199,6 +242,9 @@ export class CallSession {
             expOffsetMs: options.expOffsetMs,
             autoAnswer: options.autoAnswer,
             autoDecline: options.autoDecline,
+            // The same rule for a session: not answered when its starter is
+            // an account this account granted AI-agent consent to.
+            mayAutoAnswer: ({ sid, starterId }) => this.mayAutoAnswer(sid, starterId),
             // The account's ordinary 1:1 runner stays reachable underneath the
             // session, so chat still renders and a plain call still works
             // around one rather than disappearing into the session layer. It
@@ -359,6 +405,74 @@ export class CallSession {
     }
   }
 
+  /** Whether call signalling from `peerId` is refused before any runner sees
+   * it: an AI agent this machine's records certify, or anyone at all while
+   * those records could not be read. A grant alone does not count here —
+   * it restricts what is sent, never what arrives (see `restrictions`). */
+  private holdsNoCallWith(peerId: string): boolean {
+    return (
+      this.restrictions.unreadable !== null ||
+      this.restrictions.agents.has(normalizeUserId(peerId))
+    );
+  }
+
+  /** The call (a 1:1 cid or a session id) `--auto-answer` left unanswered. */
+  private unanswered: string | null = null;
+
+  /**
+   * Whether `--auto-answer` may answer the ringing call `key` from `peerId`.
+   *
+   * Not when this account granted the caller AI-agent consent with an
+   * earlier build: the answer would be refused at `sendEncrypted`, and a
+   * grant restricts what is sent, never what arrives — so the call keeps
+   * ringing, as it would with no auto-answer, and one line says why. Asked on
+   * the frame that started the ringing, which is always the caller's own;
+   * a later frame of any sender — the same call's signalling, or another
+   * caller's offer that is answered busy — finds the call already decided
+   * and cannot answer it.
+   */
+  private mayAutoAnswer(key: string, peerId: string): boolean {
+    if (this.unanswered === key) return false;
+    if (!this.restrictions.granted.has(normalizeUserId(peerId))) return true;
+    this.unanswered = key;
+    console.error(
+      `!! a call from ${sanitizeServerField(peerId)} was not answered: this account granted it ` +
+        'AI-agent consent with an earlier build; withdraw the grant first: tacendum consent ' +
+        'revoke <account> <agent-id>',
+    );
+    return false;
+  }
+
+  /** One line for a refused call or invitation — not for the rest of its
+   * signalling, which a caller can send in any quantity. */
+  private noteRefusedCall(body: string, shownFrom: string): void {
+    const tcm = declaredTcm(body);
+    if (tcm !== 'call.offer' && tcm !== 'call.ginvite') return;
+    console.error(
+      this.restrictions.unreadable !== null
+        ? `!! a call from ${shownFrom} was not answered: this account's record of the ` +
+            'accounts it does not send to could not be read'
+        : `!! a call from ${shownFrom} was not answered: it is an AI agent account, and this ` +
+            'CLI holds no calls with agents',
+    );
+  }
+
+  /**
+   * Refuse a frame this session would send to an account this account does
+   * not send to — before the size check, the socket gate, the prekey fetch
+   * and the ratchet, so a refused frame costs nothing. Every frame this class
+   * sends comes through `sendEncrypted`: the 1:1 runner's answers and busy
+   * signals, every group leg, every roster update. The refusal is this
+   * package's own fixed prose and names nobody.
+   */
+  private refuseRestrictedPeer(peerId: string): void {
+    const { agents, granted, unreadable } = this.restrictions;
+    if (unreadable !== null) throw new CliError(EXIT.ERROR, unreadable);
+    const id = normalizeUserId(peerId);
+    if (agents.has(id)) throw new CliError(EXIT.REFUSED, AGENT_RECIPIENT_REFUSAL);
+    if (granted.has(id)) throw new CliError(EXIT.REFUSED, GRANTED_RECIPIENT_REFUSAL);
+  }
+
   private async onMessage(frame: {
     msgId: string;
     from: string;
@@ -487,22 +601,34 @@ export class CallSession {
     }
 
     // The server's receipt time is the one clock both ends share, and the
-    // reducer uses it to decide whether an invite is too old to ring.
-    const serverTs = frame.ts ?? Date.now();
+    // reducer uses it to decide whether an invite is too old to ring — kept
+    // no later than this clock (`receiptTs`, the plain listener's rule), so a
+    // call-log row dated from it, a held invitation's age and the spool row
+    // below can never wait on a date the server put in the future.
+    const now = Date.now();
+    const serverTs = receiptTs(frame.ts, now);
+    // A KNOWN AGENT'S CALL GOES NO FURTHER THAN THIS LINE, before either
+    // runner can ring, answer, refuse busy or open a leg (see
+    // `restrictions`). The frame is still acknowledged below, like any
+    // other: nothing about the ack tells the sender it was refused.
+    const refusedCall = isCallTransportBody(body) && this.holdsNoCallWith(frame.from);
+    if (refusedCall) this.noteRefusedCall(body, shownFrom);
     // ONE entry point per client, chosen at construction. The group runner
     // routes a session envelope to the session reducer, a leg's frame to that
     // leg, and everything else back to `this.runner` — so a group client is a
     // strict superset of a 1:1 one, and a 1:1 client never reaches the group
     // parser at all (SessionOptions.group).
-    const wasCall = this.group
-      ? await this.group.onBody(frame.from, body, serverTs)
-      : await this.runner.onBody(frame.from, body, serverTs);
+    const wasCall = refusedCall
+      ? false
+      : this.group
+        ? await this.group.onBody(frame.from, body, serverTs)
+        : await this.runner.onBody(frame.from, body, serverTs);
 
     // THE ACK MOVED BELOW THIS LINE. It used to fire
     // before anything knew whether the frame was a call, and an ordinary chat
     // arriving during `listen --calls` was printed once and then acked —
     // deleting the server's only copy of a message this process never wrote
-    // anywhere. It was absent from `inbox` and from every MCP read, and the
+    // anywhere. It was absent from `inbox`, and the
     // ratchet had advanced so it could not be recovered by reconnecting.
     // Call signalling is transport and has nothing to persist; a message does,
     // and it is persisted first, exactly as inbound.ts orders it.
@@ -536,64 +662,22 @@ export class CallSession {
     // fold must never be forked by a local block list.
     const blocked = isBlocked(this.name, frame.from);
 
-    // `listen --calls` owns the account's queue while it runs, so an owner
-    // preference arriving here cannot be left for attachInbound: this path is
-    // about to mark the frame seen and purge the relay copy. Apply the same
-    // authenticated owner rule before that ack. A fresh frame carrying the
-    // same q can then re-ack a lost application response without rebinding it.
-    let notifyPreferenceAck: string | undefined;
-    if (!blocked) {
-      try {
-        const applied = applyOwnerNotifyPreference(
-          this.name,
-          frame.from,
-          this.profile.ownerUserId,
-          body,
-        );
-        if (applied !== null) {
-          notifyPreferenceAck = composeNotifyPreferenceAck(applied);
-        }
-      } catch {
-        console.error(
-          '!! notification preference could not be saved — request not applied; retry from phone',
-        );
-      }
-    }
     // The SAME spool rule the plain listener uses — plain text and replies
     // only. Persisting every non-call body wrote profile cards and reactions
     // into the plaintext spool that ordinary `listen` deliberately keeps out.
     if (maySpool(rendered) && !blocked) {
+      // The SAME record, too (`inboundRecord`): a room row keeps its room and
+      // its AI marker here exactly as in plain `listen`, or an agent heard
+      // only through this listener would get a leg of the next room message.
+      const record = inboundRecord(frame, rendered, now);
       try {
-        this.log.append({
-          id: frame.msgId,
-          dir: 'in',
-          peer: frame.from,
-          // `serverTs` already resolved the optional above — the shared clock
-          // both ends agree on, falling back to ours only when the server
-          // sent none.
-          ts: serverTs,
-          tcm: rendered.tcm,
-          text: rendered.text,
-          read: false,
-          ...(rendered.ref ? { ref: rendered.ref } : {}),
-          ...(rendered.ofs ? { ofs: rendered.ofs } : {}),
-        });
+        this.log.append(record);
       } catch (err) {
         // PRESERVE, THEN FAIL CLOSED, like the message listener: the ratchet
         // already advanced, so redelivery is a duplicate that gets purged as
         // poison — the quarantine, not the queue, is what makes this message
         // recoverable. No ack, no markSeen; see inbound.ts for the argument.
-        const preserved = quarantineUndelivered(this.name, {
-          id: frame.msgId,
-          dir: 'in',
-          peer: frame.from,
-          ...(rendered.ref ? { ref: rendered.ref } : {}),
-          ...(rendered.ofs ? { ofs: rendered.ofs } : {}),
-          ts: serverTs,
-          tcm: rendered.tcm,
-          text: rendered.text,
-          read: false,
-        });
+        const preserved = quarantineUndelivered(this.name, record);
         // `localErrno`, never `err.message` — the mirror of inbound.ts's
         // spool-failure note, and the same reason: an fs error's message
         // quotes the spool path, which carries the account name. The
@@ -617,25 +701,6 @@ export class CallSession {
     this.stores.markSeen(frame.msgId);
     this.ws.send({ type: 'ack', msgId: frame.msgId });
 
-    // This application ack is transport, never conversation: it bypasses the
-    // spool and rings nothing. `sendAcked` uses this session's live socket,
-    // serial send chain and ratchet owner, then waits a bounded five seconds
-    // for the server to accept it. The preference is already durable, so a
-    // failed response is retried by a fresh owner request with the same q.
-    if (notifyPreferenceAck !== undefined) {
-      let receipt: ReceiptKind | null = null;
-      try {
-        receipt = await this.sendAcked(frame.from, notifyPreferenceAck, false);
-      } catch {
-        // The fixed diagnostic below owns every post-apply failure shape.
-      }
-      if (receipt === null) {
-        console.error(
-          '!! notification preference applied; acknowledgement could not be sent — retry from phone',
-        );
-      }
-    }
-
     if (wasCall) {
       // A SESSION is answered once, by a person — not once per leg — so a
       // group client's auto-answer lives at the session and this per-call one
@@ -645,7 +710,8 @@ export class CallSession {
       if (this.group) {
         // owned by GroupCallRunner.maybeAutoRespond
       } else if (this.options.autoAnswer && this.runner.stateName === 'incoming_ringing') {
-        await this.runner.accept();
+        const cid = this.runner.cid;
+        if (cid !== null && this.mayAutoAnswer(cid, frame.from)) await this.runner.accept();
       } else if (this.options.autoDecline && this.runner.stateName === 'incoming_ringing') {
         await this.runner.decline();
       }
@@ -914,6 +980,9 @@ export class CallSession {
     trackReceipt = false,
   ): Promise<string> {
     const next = this.sendChain.then(async () => {
+      // NOTHING GOES TO AN ACCOUNT THIS ACCOUNT DOES NOT SEND TO, whichever
+      // runner, leg or fan-out asked — refused ahead of everything below.
+      this.refuseRestrictedPeer(peerId);
       // the recorded residual, closed: this is the one `encryptText`
       // caller outside send.ts, held to the same law by the same constant.
       // Refused FIRST — before the socket gate, before the bundle fetch (a

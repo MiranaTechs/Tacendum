@@ -22,7 +22,7 @@
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
-import { AGENT_COPY } from '../src/machine';
+import { AGENT_TAG } from '../src/agentTag';
 import { ChatThreadScreen } from '../src/screens/ChatThreadScreen';
 
 interface FakeDb {
@@ -59,9 +59,13 @@ const SLOT_ROWS = [
   { memberId: BEN, writerId: ME, seq: 1, state: 'in' },
 ];
 
-function installDb(messageRows: Row[], opts: { machines?: string[]; room?: boolean } = {}) {
+function installDb(
+  messageRows: Row[],
+  opts: { machines?: string[]; room?: boolean; classed?: string[] } = {},
+) {
   const machines = opts.machines ?? [];
   const inRoom = opts.room ?? true;
+  const classed = new Set(opts.classed ?? []);
   const instance = sqlite.instances.get('tacendum.sqlite')!;
   const base = instance.execute.getMockImplementation()!;
   instance.execute.mockImplementation(
@@ -77,7 +81,14 @@ function installDb(messageRows: Row[], opts: { machines?: string[]; room?: boole
           : { rows: [] };
       }
       if (s.includes('FROM group_members')) {
-        return inRoom && params?.[0] === ROOM ? { rows: SLOT_ROWS } : { rows: [] };
+        return inRoom && params?.[0] === ROOM
+          ? {
+              rows: SLOT_ROWS.map(slot => ({
+                ...slot,
+                class: classed.has(slot.memberId) ? 'integration' : null,
+              })),
+            }
+          : { rows: [] };
       }
       if (s.includes('FROM chats') && s.includes('ORDER BY')) {
         return { rows: NAME_ROWS };
@@ -227,8 +238,8 @@ test('VoiceOver hears the marker-derived attribution too, before the words', asy
   const tree = await renderThread(STRANGERBOT);
   const bubble = tree.root.findByProps({ testID: 'msg-A1' });
   const label = String(bubble.props.accessibilityLabel);
-  expect(label).toContain(`, ${AGENT_COPY.spokenClause}, said:`);
-  expect(label.indexOf(AGENT_COPY.spokenClause)).toBeLessThan(label.indexOf('done'));
+  expect(label).toContain(`, ${AGENT_TAG.spokenClause}, said:`);
+  expect(label.indexOf(AGENT_TAG.spokenClause)).toBeLessThan(label.indexOf('done'));
 });
 
 test('an OUTSIDER row still badges and still speaks the attribution', async () => {
@@ -269,8 +280,8 @@ test('an OUTSIDER row still badges and still speaks the attribution', async () =
     .findAllByProps({ testID: `outsider-${STRANGERBOT}.M9` })
     .find(n => typeof n.props.accessibilityLabel === 'string');
   const label = String(outsiderRow?.props.accessibilityLabel);
-  expect(label).toContain(AGENT_COPY.spokenClause);
-  expect(label.indexOf(AGENT_COPY.spokenClause)).toBeLessThan(
+  expect(label).toContain(AGENT_TAG.spokenClause);
+  expect(label.indexOf(AGENT_TAG.spokenClause)).toBeLessThan(
     label.indexOf('deploy finished'),
   );
 });
@@ -302,7 +313,7 @@ test('my own sends never badge, marker column or not', async () => {
  * still comes from the two sources above and from nowhere else — and a `d`
  * in a body is not a third one.
  */
-test('a DETAIL-bearing row still badges from the column, and the disclosure rides the badged row', async () => {
+test('a DETAIL-bearing row still badges from the column, and its full answer rides the badged row', async () => {
   const anchor = `${ME}.M0`;
   installDb([
     row({ msgId: anchor, direction: 'out', status: 'sent', authorId: ME, ts: T0, body: 'where are we?' }),
@@ -327,7 +338,7 @@ test('a DETAIL-bearing row still badges from the column, and the disclosure ride
   ).toBeGreaterThan(0);
   expect(
     tree.root.findAll(
-      n => typeof n.type === 'string' && n.props.testID === `detail-${STRANGERBOT}.M4`,
+      n => typeof n.type === 'string' && n.props.testID === `detail-body-${STRANGERBOT}.M4`,
     ),
   ).toHaveLength(1);
 });
@@ -359,7 +370,7 @@ test('a spoof body carrying a fake `d` does not badge — the column is still th
   expect(tree.root.findAllByProps({ testID: `ai-badge-${BEN}.M4` }).length).toBe(0);
 });
 
-test('three replies in one round keep three badges and three disclosures — disclosure is per MESSAGE', async () => {
+test('three replies to one turn keep three badges and three full answers — both are per MESSAGE', async () => {
   const anchor = `${ME}.M0`;
   const answer = (author: string, m: string, ts: number) =>
     row({
@@ -388,23 +399,110 @@ test('three replies in one round keep three badges and three disclosures — dis
     answer(BEN, 'M5', T0 + 3_000),
   ]);
   const tree = await renderThread(ROOM);
-  const disclosures = tree.root.findAll(
+  const details = tree.root.findAll(
     n =>
       typeof n.type === 'string' &&
       typeof n.props.testID === 'string' &&
-      n.props.testID.startsWith('detail-') &&
-      !n.props.testID.startsWith('detail-body-'),
+      n.props.testID.startsWith('detail-body-'),
   );
-  expect(disclosures).toHaveLength(3);
+  expect(details).toHaveLength(3);
   for (const id of [CLAUDE, STRANGERBOT, BEN]) {
     expect(
       tree.root.findAllByProps({ testID: `ai-badge-${id}.M5` }).length,
     ).toBeGreaterThan(0);
   }
-  // One round, one header — the badges stayed per message all the same.
+  // No line is drawn above them: three answers are three messages.
   expect(
     tree.root.findAll(
-      n => typeof n.type === 'string' && n.props.testID === `round-${anchor}-out`,
+      n =>
+        typeof n.type === 'string' &&
+        typeof n.props.testID === 'string' &&
+        n.props.testID.startsWith('round-'),
     ),
-  ).toHaveLength(1);
+  ).toHaveLength(0);
+});
+
+/**
+ * What does NOT put the tag on a message: the tag is about the message — the
+ * label it arrived with, or a sender this device recorded as one of its
+ * machines — never about how else this device treats the account. A sharing
+ * grant or a linked device's machine list makes a conversation read-only;
+ * the room's member class tags the member in the room's roster. None of the
+ * three tags an unlabelled message.
+ */
+describe('what does not put the tag on a message', () => {
+  const { messaging } = require('../src/messaging') as typeof import('../src/messaging');
+
+  test.each([
+    ['a sharing grant', 'grant'],
+    ['a linked device’s machine list', 'sibling'],
+  ] as const)('%s alone: the conversation is read-only, and its unlabelled messages carry no tag', async (_label, source) => {
+    jest
+      .spyOn(messaging, 'recognisedAgentSource')
+      .mockImplementation(id => (id === STRANGERBOT ? source : undefined));
+    installDb(
+      [
+        {
+          peerId: STRANGERBOT,
+          direction: 'in',
+          status: 'received',
+          deletedAt: null,
+          msgId: 'G1',
+          body: 'plain words',
+          ts: T0,
+          authorId: null,
+        },
+      ],
+      { room: false },
+    );
+    const tree = await renderThread(STRANGERBOT);
+    // Treated as an agent: nothing here sends to it.
+    expect(tree.root.findAllByProps({ testID: 'composer-input' })).toHaveLength(0);
+    // Yet the message wears no tag, and nothing explains one.
+    expect(tree.root.findAllByProps({ testID: 'ai-badge-G1' })).toHaveLength(0);
+    expect(tree.root.findAllByProps({ testID: 'ai-tag-info' })).toHaveLength(0);
+  });
+
+  test('the room’s member class alone: an unlabelled message from that member carries no tag', async () => {
+    installDb(
+      [row({ msgId: `${CLAUDE}.C1`, body: 'plain words', ts: T0, authorId: CLAUDE })],
+      { classed: [CLAUDE] },
+    );
+    const tree = await renderThread(ROOM);
+    expect(tree.root.findAllByProps({ testID: `msg-${CLAUDE}.C1` }).length).toBeGreaterThan(0);
+    expect(tree.root.findAllByProps({ testID: `ai-badge-${CLAUDE}.C1` })).toHaveLength(0);
+  });
+});
+
+test('the explanation says what puts the tag on a message, and that the label proves nothing about who wrote it', async () => {
+  // The machine-record case, on a message that arrived with no label.
+  installDb(
+    [
+      {
+        peerId: CLAUDE,
+        direction: 'in',
+        status: 'received',
+        deletedAt: null,
+        msgId: 'R1',
+        body: 'the build passed',
+        ts: T0,
+        authorId: null,
+      },
+    ],
+    { machines: [CLAUDE], room: false },
+  );
+  const tree = await renderThread(CLAUDE);
+  expect(tree.root.findAllByProps({ testID: 'ai-badge-R1' }).length).toBeGreaterThan(0);
+  const toggle = tree.root.findAll(
+    n => n.props?.testID === 'ai-tag-info' && typeof n.props?.onPress === 'function',
+  )[0]!;
+  await ReactTestRenderer.act(async () => toggle.props.onPress());
+  const shown = tree.root
+    .findAllByType(require('react-native').Text)
+    .map(n => String(n.props.children ?? ''));
+  const { DEVICE_NOUN } = require('../src/deviceNoun') as typeof import('../src/deviceNoun');
+  expect(AGENT_TAG.info).toBe(
+    `The AI tag shows on a message that arrived with an AI label, or that came from an account this ${DEVICE_NOUN} recorded as one of your machines. Any sender can add that label, so it doesn’t prove who wrote a message. Tacendum no longer works with AI agents; these messages stay as history.`,
+  );
+  expect(shown).toContain(AGENT_TAG.info);
 });

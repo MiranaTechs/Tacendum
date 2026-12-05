@@ -26,7 +26,7 @@ import com.miranatechnologies.tacendum.messaging.MessageNotifier
  * lease armed, the banner names the sender and never the content, because
  * content only exists after the app's own socket drains the ciphertext —
  * showing less than iOS's `.full` decrypt, which is the permitted direction.
- * The banner is keyed on the wire msgId, so when the drained message reaches
+ * The banner is keyed on the sender and wire msgId, so when the drained message reaches
  * the ordinary delivery path, its own `notifyMessage` REPLACES this banner
  * rather than stacking a second one.
  *
@@ -54,8 +54,11 @@ internal object PushWakeHandler {
 
   fun handle(context: Context, wake: PushWake) {
     when (wake) {
-      is PushWake.CallRing ->
+      is PushWake.CallRing -> {
+        if (MessageNotifier.admitsWakes()) {
           CallWake.reportIncomingPlaceholder(context, wake.cid, wake.from, wake.to)
+        }
+      }
       is PushWake.Message ->
           try {
             MessageNotifier.show(
@@ -65,6 +68,7 @@ internal object PushWakeHandler {
                 roomId = "",
                 preview = "",
                 structured = false,
+                wake = true,
             )
           } catch (failed: Exception) {
             // A banner is not worth crashing a push handler over — the

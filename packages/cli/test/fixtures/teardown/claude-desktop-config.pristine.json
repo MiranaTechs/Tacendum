@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "fixture-tools": {
+      "command": "/usr/local/bin/fixture-tools",
+      "args": [
+        "serve"
+      ]
+    }
+  },
+  "globalShortcut": ""
+}

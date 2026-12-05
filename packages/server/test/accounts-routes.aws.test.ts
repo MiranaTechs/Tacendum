@@ -618,7 +618,7 @@ describe('flag ON: the REAL handlers answer behind the AWS dispatch (not a mount
 });
 
 describe('the caller-owned state read reaches ITS OWN handler through the REAL AWS dispatch (2026-10-08 — the field report\'s sibling fix)', () => {
-  it('GET /v1/identifiers/state answers the eight strict keys for the bearer\'s OWN group and nothing else (five at birth, the three caller-own facts of the 2026-10-08 gate pass after), the eligibility key beside it keeps its ONE key (builds 31-33), and a bearer-less read is the ordinary 401 once both flags are on', async () => {
+  it('GET /v1/identifiers/state answers the eight strict keys for the bearer\'s OWN group and nothing else (five at birth, the three caller-own facts after), the eligibility key beside it keeps its ONE key (builds 31-33), and a bearer-less read is the ordinary 401 once both flags are on', async () => {
     db.setAccountsFeatureEnabled(true);
     db.setAccountsUsernameFeatureEnabled(true);
     try {

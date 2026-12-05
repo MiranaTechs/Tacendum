@@ -70,16 +70,17 @@ const HINT = 'if this was a message body, put -- before it';
  */
 const KNOWN_FLAGS = [
   '--json', '--plain', '--help', '-h', '--title', '--seconds', '--ice', '--peer',
-  '--limit', '--account', '--host', '--write', '--drain', '--integration',
+  '--limit', '--drain',
   '--video', '--unread', '--peek', '--purge', '--auto-answer', '--auto-decline',
   '--calls', '--version', '--everyone', '--attach', '--save-dir',
+  '--dry-run', '--yes', '--purge-local',
 ] as const;
 
 /** Cheap edit-distance ceiling: is `a` within one or two typos of `b`? */
 function nearMiss(a: string, b: string): boolean {
   if (Math.abs(a.length - b.length) > 2) return false;
   // Count positions that differ after aligning from both ends — enough to
-  // catch --titel/--title, --jsn/--json, --acount/--account.
+  // catch --titel/--title, --jsn/--json, --unred/--unread.
   let i = 0;
   while (i < a.length && i < b.length && a[i] === b[i]) i++;
   let j = 0;

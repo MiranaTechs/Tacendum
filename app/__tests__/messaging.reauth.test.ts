@@ -203,11 +203,8 @@ test('a token delivered after stop() never re-arms the service', async () => {
   messaging.stop();
   reauth.__reauth.emitToken('fresh-after-stop');
 
-  // A renewal that lands after a relock must not put a live bearer back into a
-  // quiesced service — that is precisely the shape the quiesce rules
-  // forbid, and it is why the unsubscribe runs in stop() rather than being
-  // left to the next start() to tidy up.
-  await check();
-  expect(reauth.probeAndHeal).toHaveBeenLastCalledWith(null);
+  // A callback captured by the previous transport cannot probe the account.
+  await expect(check()).resolves.toEqual({ verdict: 'blip' });
+  expect(reauth.probeAndHeal).not.toHaveBeenCalled();
   expect(reauth.__reauth.unsubscribe).toHaveBeenCalledTimes(1);
 });

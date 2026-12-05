@@ -104,6 +104,14 @@ interface Props {
   who: string;
   /** When this device blocked them, or null. A blocked Room sends nothing. */
   blockedAt: number | null;
+  /**
+   * This conversation is with an account recorded as an AI agent, which is
+   * sent nothing new. No save is offered — no Add, Edit, Keep or Send again —
+   * and a removal clears the item from this device only, which is what the
+   * confirm says. Items an earlier build stored stay readable and removable.
+   * With nothing stored, the section is not shown at all.
+   */
+  readOnly?: boolean;
 }
 
 /**
@@ -157,7 +165,13 @@ async function undeliveredVaultIds(
   return stuck;
 }
 
-export function VaultSection({ peerId, meUserId, who, blockedAt }: Props) {
+export function VaultSection({
+  peerId,
+  meUserId,
+  who,
+  blockedAt,
+  readOnly = false,
+}: Props) {
   const t = useTheme();
   const [items, setItems] = useState<db.VaultItemRow[]>([]);
   /** Both live values of a contested item, by item id. Read only for the items
@@ -452,8 +466,11 @@ export function VaultSection({ peerId, meUserId, who, blockedAt }: Props) {
     return () => clearTimeout(timer);
   }, [copied]);
 
+  // Nothing stored and nothing can be added: there is nothing to show.
+  if (readOnly && items.length === 0) return null;
+
   return (
-    <View style={styles.section}>
+    <View style={styles.section} testID="peer-vault">
       <Text
         accessibilityRole="header"
         style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
@@ -594,22 +611,24 @@ export function VaultSection({ peerId, meUserId, who, blockedAt }: Props) {
                     onPress={() => copyValue(item)}
                     testID={`peer-vault-copy-${item.id}`}
                   />
-                  <RowAction
-                    label={VAULT.edit}
-                    a11y={VAULT.editLabel(item.title)}
-                    disabled={busy || blocked}
-                    onPress={() => {
-                      setRemoving(null);
-                      setNameError(null);
-                      setValueError(null);
-                      setComposing({
-                        id: item.id,
-                        title: item.title,
-                        body: item.body,
-                      });
-                    }}
-                    testID={`peer-vault-edit-${item.id}`}
-                  />
+                  {readOnly ? null : (
+                    <RowAction
+                      label={VAULT.edit}
+                      a11y={VAULT.editLabel(item.title)}
+                      disabled={busy || blocked}
+                      onPress={() => {
+                        setRemoving(null);
+                        setNameError(null);
+                        setValueError(null);
+                        setComposing({
+                          id: item.id,
+                          title: item.title,
+                          body: item.body,
+                        });
+                      }}
+                      testID={`peer-vault-edit-${item.id}`}
+                    />
+                  )}
                   <RowAction
                     label={VAULT.remove}
                     a11y={VAULT.removeLabel(item.title)}
@@ -660,15 +679,17 @@ export function VaultSection({ peerId, meUserId, who, blockedAt }: Props) {
                 >
                   {VAULT.contestedBody}
                 </Text>
-                <Text
-                  style={[
-                    t.type.compactBody,
-                    styles.panelLine,
-                    { color: t.color.inkBody },
-                  ]}
-                >
-                  {VAULT.contestedChoose}
-                </Text>
+                {readOnly ? null : (
+                  <Text
+                    style={[
+                      t.type.compactBody,
+                      styles.panelLine,
+                      { color: t.color.inkBody },
+                    ]}
+                  >
+                    {VAULT.contestedChoose}
+                  </Text>
+                )}
                 {pair.map(slot => {
                   const key = `${item.id}:${slot.writerId}`;
                   const seen = shown.has(key);
@@ -725,13 +746,15 @@ export function VaultSection({ peerId, meUserId, who, blockedAt }: Props) {
                           onPress={() => toggleShown(key)}
                           testID={`peer-vault-slot-reveal-${item.id}-${slot.writerId}`}
                         />
-                        <RowAction
-                          label={VAULT.keep}
-                          a11y={VAULT.keepLabel(said, slot.title)}
-                          disabled={busy || blocked}
-                          onPress={() => void keepValue(item, slot)}
-                          testID={`peer-vault-keep-${item.id}-${slot.writerId}`}
-                        />
+                        {readOnly ? null : (
+                          <RowAction
+                            label={VAULT.keep}
+                            a11y={VAULT.keepLabel(said, slot.title)}
+                            disabled={busy || blocked}
+                            onPress={() => void keepValue(item, slot)}
+                            testID={`peer-vault-keep-${item.id}-${slot.writerId}`}
+                          />
+                        )}
                       </View>
                     </View>
                   );
@@ -745,7 +768,7 @@ export function VaultSection({ peerId, meUserId, who, blockedAt }: Props) {
                 still listed means the peer's later save won it back, so the
                 local state is "this item is live" and there is nothing to
                 repair. */}
-            {undelivered.get(item.id) === 'set' ? (
+            {!readOnly && undelivered.get(item.id) === 'set' ? (
               <View
                 testID={`peer-vault-unsent-panel-${item.id}`}
                 style={[
@@ -815,10 +838,10 @@ export function VaultSection({ peerId, meUserId, who, blockedAt }: Props) {
                     { color: t.color.inkBody },
                   ]}
                 >
-                  {VAULT.removeBody}
+                  {readOnly ? VAULT.removeBodyHereOnly : VAULT.removeBody}
                 </Text>
                 <DangerAction
-                  label={VAULT.removeConfirm}
+                  label={readOnly ? VAULT.remove : VAULT.removeConfirm}
                   onPress={() => void removeItem(item.id)}
                   disabled={busy}
                   testID={`peer-vault-remove-confirm-${item.id}`}
@@ -845,7 +868,10 @@ export function VaultSection({ peerId, meUserId, who, blockedAt }: Props) {
           tombstone drops the title along with the value, and inventing a name
           would mean keeping one, which is the thing removal was for. */}
       {[...undelivered]
-        .filter(([id, op]) => op === 'del' && !items.some(item => item.id === id))
+        .filter(
+          ([id, op]) =>
+            !readOnly && op === 'del' && !items.some(item => item.id === id),
+        )
         .map(([id]) => id)
         .sort()
         .map(id => (
@@ -1015,7 +1041,7 @@ export function VaultSection({ peerId, meUserId, who, blockedAt }: Props) {
             />
           </View>
         </View>
-      ) : (
+      ) : readOnly ? null : (
         <View style={styles.addOut}>
           <TextAction
             label={items.length === 0 ? VAULT.addFirst : VAULT.add}
@@ -1037,15 +1063,19 @@ export function VaultSection({ peerId, meUserId, who, blockedAt }: Props) {
       ) : null}
 
       {/* TIER TWO: "what this is", behind the QrPanel affordance. The
-          consequence above the list is not optional reading; this is. */}
-      <View style={styles.explainOut}>
-        <TextAction
-          label={VAULT.explainToggle}
-          onPress={() => setExplain(o => !o)}
-          testID="peer-vault-explain"
-        />
-      </View>
-      {explain
+          consequence above the list is not optional reading; this is. Not
+          offered read-only: it describes saving and sending, which this
+          conversation no longer does. */}
+      {readOnly ? null : (
+        <View style={styles.explainOut}>
+          <TextAction
+            label={VAULT.explainToggle}
+            onPress={() => setExplain(o => !o)}
+            testID="peer-vault-explain"
+          />
+        </View>
+      )}
+      {explain && !readOnly
         ? VAULT_LIMITS.map(line => (
             <Text
               key={line}

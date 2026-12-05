@@ -100,8 +100,10 @@ jest.mock('../src/db', () => ({
   getGroup: jest.fn(),
 }));
 
+import { AppState } from 'react-native';
 import type { OutboxRow } from '../src/db';
 import { messaging } from '../src/messaging';
+import { clearFocusedConversation, setFocusedConversation } from '../src/messageSound';
 import { session } from '../src/session';
 
 /**
@@ -171,7 +173,10 @@ function sentFrame(): Record<string, unknown> | undefined {
     .find(f => f.type === 'send' && f.msgId === ROW);
 }
 
+const initialAppState = AppState.currentState;
 beforeEach(async () => {
+  AppState.currentState = 'active';
+  setFocusedConversation(FRIEND);
   messaging.stop();
   session.setMode('real');
   for (const name of Object.keys(db)) {
@@ -224,6 +229,8 @@ beforeEach(async () => {
 afterEach(() => {
   messaging.stop();
   session.setMode('real');
+  clearFocusedConversation(FRIEND);
+  AppState.currentState = initialAppState;
 });
 
 /** Serve one outbox row, then drive a flush with unrelated traffic. */
@@ -319,6 +326,42 @@ describe('the send frame', () => {
     const frame = sentFrame();
     expect(frame?.urgent).toBe(true);
     expect(frame?.notify).toBe(false);
+  });
+});
+
+describe('a relock while a profile card is being applied', () => {
+  it('cannot write its snapshot into the next workspace: the card is not marked seen and not acknowledged', async () => {
+    let release!: () => void;
+    db.applyPeerProfile!.mockImplementationOnce(
+      () => new Promise<void>(resolve => { release = resolve; }),
+    );
+    const msgId = '01PROFILEFRAMEZ3NDEKTSV4RR';
+    crypto.decryptEnvelope!.mockResolvedValue(
+      JSON.stringify({ tcm: 'profile', n: 'Sam', a: '', v: Date.now() }),
+    );
+    ws.handlers.frame?.({
+      type: 'msg',
+      from: FRIEND,
+      msgId,
+      msgType: 'ciphertext',
+      payload: 'Q0lQSEVS',
+      ts: 5,
+    });
+    await settle(10);
+    // The apply really is the await this relock lands inside.
+    expect(db.applyPeerProfile).toHaveBeenCalledTimes(1);
+    messaging.stop();
+    release();
+    await settle();
+
+    expect(
+      db.markSeen!.mock.calls.filter(([id]) => id === msgId),
+    ).toHaveLength(0);
+    expect(
+      ws.calls.send.mock.calls
+        .map(c => c[0] as { type?: string; msgId?: string })
+        .filter(f => f.type === 'ack' && f.msgId === msgId),
+    ).toHaveLength(0);
   });
 });
 

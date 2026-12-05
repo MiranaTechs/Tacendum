@@ -60,6 +60,22 @@ test('switching back to real reaches the real file again', async () => {
   expect(sqlite.opened[sqlite.opened.length - 1]).toBe('tacendum.sqlite');
 });
 
+test('each workspace writer configures secure deletion before its first write', async () => {
+  await db.initDb();
+  expect(sqlite.instances.get('tacendum.sqlite')!.execute.mock.calls[0]?.[0]).toBe('PRAGMA secure_delete = ON');
+
+  const side = db.openDecoyConnection();
+  await side.execute('DELETE FROM seen');
+  side.close();
+  const decoy = sqlite.instances.get('tacendum-decoy.sqlite')!;
+  expect(decoy.execute.mock.calls.slice(0, 2).map(c => c[0])).toEqual(['PRAGMA secure_delete = ON', 'DELETE FROM seen']);
+
+  await db.close();
+  db.setWorkspace('decoy');
+  await db.initDb();
+  expect(decoy.execute.mock.calls[2]?.[0]).toBe('PRAGMA secure_delete = ON');
+});
+
 test('setWorkspace with an open connection throws (rule 14)', async () => {
   await db.initDb();
   expect(() => db.setWorkspace('decoy')).toThrow(/close/i);

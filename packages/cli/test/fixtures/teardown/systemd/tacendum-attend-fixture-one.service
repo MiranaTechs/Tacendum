@@ -1,0 +1,13 @@
+[Unit]
+Description=Tacendum attend (fixture-one) — attend — answers the owner’s messages
+
+[Service]
+ExecStart=@@HOME@@/node/bin/node @@ENTRY@@ attend run fixture-one --plain
+Restart=always
+RestartSec=60
+StandardOutput=null
+StandardError=append:@@HOME@@/.tacendum/state/fixture-one/attend.err.log
+Environment=TACENDUM_HOME=@@HOME@@/.tacendum
+
+[Install]
+WantedBy=default.target

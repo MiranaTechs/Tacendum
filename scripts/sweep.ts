@@ -2,8 +2,7 @@
  * Local tables carry NO TTL — scripts/create-tables.ts enables none on
  * DynamoDB Local, because 2.x ENFORCES it (proved on 2.5.4, 2026-10-08) and
  * the test rig's frozen clocks write expiries that are already in the past.
- * (PLAN §4, §9 still describe the older "DynamoDB Local ignores TTL" world;
- * the 1.x it was written against did.) This sweep is therefore the only
+ * (The older DynamoDB Local 1.x ignored TTL.) This sweep is therefore the only
  * reaper a local store has: it deletes rows whose `expiresAt` (unix seconds)
  * is in the past, from the tables that carry one. In AWS the same attribute
  * is a real TTL and this script is unnecessary.

@@ -141,7 +141,7 @@ beforeEach(async () => {
   picker.launchImageLibrary.mockReset();
   // The state read keeps a landed answer for a moment: never across tests.
   accountsUsername.invalidateIdentifierState();
-  // The lookup ledger is the DEVICE's, per process (the gate pass): every
+  // The lookup ledger is the DEVICE's, per process: every
   // test starts its day and minute empty.
   resetLookupPacing();
 });
@@ -924,7 +924,7 @@ describe('D1: your own email or name from a linked sibling — no local rows, th
     expect(has(tree, 'discovery-link-email')).toBe(false);
     const lines = info(tree, 'discovery-info').props.lines as string[];
     expect(lines[0]).toBe(COPY.missInfoLeadEmail);
-    // RE-CUT 2026-10-08 (the gate pass): the self rule is said ONCE in this
+    // The self rule is said ONCE in this
     // sheet — by the shared email deck's line the sheet appends — no longer
     // also at the end of the lead (the sheet read the same rule twice).
     expect(lines.filter(line => line.endsWith('from any of your devices, always shows no match.'))).toHaveLength(1);
@@ -1015,7 +1015,7 @@ describe('D1: your own email or name from a linked sibling — no local rows, th
       sibling();
       misses();
       stateReads(answer);
-      // The DEVICE's lookup ledger (the gate pass) counts across these
+      // The DEVICE's lookup ledger counts across these
       // screens exactly as across remounts; this case is about the door,
       // so each screen starts its minute empty.
       resetLookupPacing();
@@ -1485,9 +1485,9 @@ describe('D3: the lookup budgets are paced here before the wire refuses them as 
   });
 });
 
-/* ── the gate pass (2026-10-08): the ledger is the device’s, not the visit’s ── */
+/* ── the ledger is the device’s, not the visit’s ── */
 
-describe('the gate pass: the lookup ledger survives a remount of Open a room', () => {
+describe('the lookup ledger survives a remount of Open a room', () => {
   test('five lookups, leave, come back: the sixth press in the same minute is refused here with no wire call', async () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-10-08T15:00:00.000Z'));

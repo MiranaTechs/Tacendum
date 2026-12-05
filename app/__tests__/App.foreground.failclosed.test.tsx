@@ -58,13 +58,14 @@ import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import { AppState } from 'react-native';
 import App from '../App';
+import { readInbox } from 'tacendum-crypto';
 import { resetCallingForTests } from '../src/call';
 import * as db from '../src/db';
+import { downloadBlob } from '../src/api';
 import { messaging } from '../src/messaging';
 import { createOrRestoreAccount } from '../src/registration';
 import { session } from '../src/session';
 import * as calling from '../src/call';
-import { getWritingConnections } from '../src/aiWritingService';
 import { SettingsScreen } from '../src/screens/SettingsScreen';
 import { ProfileScreen } from '../src/screens/ProfileScreen';
 
@@ -90,7 +91,7 @@ const crypto = jest.requireMock('tacendum-crypto') as {
 };
 const ws = jest.requireMock('../src/ws') as {
   __ws: {
-    calls: { start: jest.Mock; stop: jest.Mock; running: boolean };
+    calls: { start: jest.Mock; stop: jest.Mock; send: jest.Mock; running: boolean };
   };
 };
 const createOrRestoreAccountMock =
@@ -117,22 +118,20 @@ function deferred<T>(): {
   return { promise, resolve };
 }
 
-/** A real workspace holding a finished account (back.android's fixture). */
-function seedRealWorkspaceWithProfile(): void {
+function seedWorkspaceWithProfile(
+  name = 'tacendum.sqlite',
+  profile = PROFILE,
+): FakeDb {
   const instance: FakeDb = {
-    name: 'tacendum.sqlite',
+    name,
     execute: jest.fn(async (sql: string) => {
       const s = String(sql);
       if (s.includes('FROM profile')) {
         return {
-          rows: [
-            { key: 'userId', value: USER_ID },
-            { key: 'registrationId', value: '7' },
-            { key: 'displayName', value: 'Me' },
-            { key: 'about', value: '' },
-            { key: 'avatarB64', value: '' },
-            { key: 'profileVersion', value: '3' },
-          ],
+          rows: Object.entries(profile).map(([key, value]) => ({
+            key,
+            value: String(value),
+          })),
         };
       }
       if (s.includes('PRAGMA table_info(attachments')) {
@@ -148,7 +147,8 @@ function seedRealWorkspaceWithProfile(): void {
     }),
     close: jest.fn(),
   };
-  sqlite.instances.set('tacendum.sqlite', instance);
+  sqlite.instances.set(name, instance);
+  return instance;
 }
 
 const mounted: ReactTestRenderer.ReactTestRenderer[] = [];
@@ -189,38 +189,90 @@ function currentRoute(): string {
   return (globalThis as Record<string, unknown>).TacendumDevRoute as string;
 }
 
-async function unlockWritingWorkspace() {
+async function unlockWorkspace() {
   const tree = await renderApp();
-  expect((await getWritingConnections()).status).toBe('failed');
   for (const key of ['1', '2', '3', '4', '5', '6']) await press(tree, `pin-key-${key}`);
   await press(tree, 'pin-submit');
   await ReactTestRenderer.act(flush);
   expect(currentRoute()).toBe('chats');
-  expect((await getWritingConnections()).status).toBe('completed');
   return tree;
 }
 
-test('writing stays denied until the latest foreground lock verdict completes', async () => {
-  await unlockWritingWorkspace();
-  await transition('background');
-  expect((await getWritingConnections()).status).toBe('failed');
-  const gate = deferred<string | null>();
-  crypto.getSecret.mockImplementation(key => key === 'lock.enabled' ? gate.promise : healthyGetSecret(key));
-  await transition('active');
-  expect((await getWritingConnections()).status).toBe('failed');
-  await transition('background');
+
+test('a relock prevents an inbox drain from reopening the transport during call teardown', async () => {
+  const tree = await unlockWorkspace();
   await ReactTestRenderer.act(async () => {
-    gate.resolve('1');
-    await flush();
+    const nav = (globalThis as unknown as { TacendumDevNav: (route: { name: string }) => void }).TacendumDevNav;
+    nav({ name: 'settings' });
   });
-  expect((await getWritingConnections()).status).toBe('failed');
-  crypto.getSecret.mockImplementation(healthyGetSecret);
-  await transition('active');
-  expect((await getWritingConnections()).status).toBe('completed');
+  const drain = deferred<Awaited<ReturnType<typeof readInbox>>>();
+  const inbox = jest.mocked(readInbox).mockImplementationOnce(() => drain.promise);
+  await transition('background');
+  const waking = messaging.resume();
+  expect(inbox).toHaveBeenCalled();
+
+  const gate = deferred<void>();
+  const quiesce = jest.spyOn(calling, 'endCallOnQuiesce').mockImplementation(() => gate.promise);
+  const stop = jest.spyOn(messaging, 'stop');
+  ws.__ws.calls.start.mockClear();
+  try {
+    await ReactTestRenderer.act(async () => {
+      tree.root.findByType(SettingsScreen).props.onLockNow();
+      await flush();
+    });
+    expect(quiesce).toHaveBeenCalledTimes(1);
+    expect(stop).not.toHaveBeenCalled();
+
+    await ReactTestRenderer.act(async () => {
+      drain.resolve([]);
+      await waking;
+    });
+    expect(ws.__ws.calls.start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  } finally {
+    await ReactTestRenderer.act(async () => {
+      gate.resolve();
+      await flush();
+    });
+  }
+  expect(currentRoute()).toBe('locked');
 });
 
-test('Lock now revokes writing before waiting for call teardown', async () => {
-  const tree = await unlockWritingWorkspace();
+
+test('Lock now aborts an outstanding blob transfer', async () => {
+  const tree = await unlockWorkspace();
+  await ReactTestRenderer.act(async () => {
+    const nav = (globalThis as unknown as { TacendumDevNav: (route: { name: string }) => void }).TacendumDevNav;
+    nav({ name: 'settings' });
+  });
+  const observed = deferred<AbortSignal>();
+  const response = deferred<Response>();
+  const fetch = jest.spyOn(globalThis, 'fetch').mockImplementationOnce((_input, init) => {
+    const signal = init!.signal!;
+    observed.resolve(signal);
+    signal.addEventListener('abort', () => response.resolve({
+      ok: false, status: 499,
+    } as Response));
+    return response.promise;
+  });
+  const transfer = downloadBlob('https://blobs.invalid/attachment').catch(() => undefined);
+  const signal = await observed.promise;
+  try {
+    await ReactTestRenderer.act(async () => {
+      tree.root.findByType(SettingsScreen).props.onLockNow();
+      await flush();
+    });
+    expect(currentRoute()).toBe('locked');
+    expect(signal.aborted).toBe(true);
+  } finally {
+    response.resolve({ ok: false, status: 499 } as Response);
+    await transfer;
+    fetch.mockRestore();
+  }
+});
+
+test('Lock now waits for call teardown before it shows the lock screen', async () => {
+  const tree = await unlockWorkspace();
   await ReactTestRenderer.act(async () => {
     const nav = (globalThis as unknown as { TacendumDevNav: (route: { name: string }) => void }).TacendumDevNav;
     nav({ name: 'settings' });
@@ -236,7 +288,6 @@ test('Lock now revokes writing before waiting for call teardown', async () => {
   // AppState is still active, and Settings is still mounted behind the await.
   expect(AppState.currentState).toBe('active');
   expect(currentRoute()).toBe('settings');
-  expect((await getWritingConnections()).status).toBe('failed');
   await ReactTestRenderer.act(async () => {
     gate.resolve();
     await pending;
@@ -246,7 +297,7 @@ test('Lock now revokes writing before waiting for call teardown', async () => {
 });
 
 test('a stale profile deletion completion cannot replace a newer lock or unlock', async () => {
-  const tree = await unlockWritingWorkspace();
+  const tree = await unlockWorkspace();
   const nav = (globalThis as unknown as {
     TacendumDevNav: (route: { name: string; from?: string }) => void;
   }).TacendumDevNav;
@@ -308,9 +359,10 @@ beforeEach(async () => {
   crypto.identityPublicKey.mockResolvedValue('BQ0IDENTITYKEYBASE64');
   createOrRestoreAccountMock.mockReset().mockRejectedValue(new Error('unused'));
   sqlite.reset();
-  seedRealWorkspaceWithProfile();
+  seedWorkspaceWithProfile();
   ws.__ws.calls.start.mockClear();
   ws.__ws.calls.stop.mockClear();
+  ws.__ws.calls.send.mockClear();
   ws.__ws.calls.running = false;
   fetchMock.mockClear();
   globalThis.fetch = fetchMock as unknown as typeof fetch;
@@ -447,14 +499,9 @@ test('a foreground lock.status() rejection invalidates the cold-boot healing ope
   ).toBeGreaterThan(0);
   expect(stopSpy).toHaveBeenCalled();
   expect(resumeSpy).not.toHaveBeenCalled();
-  // The stale start crossed the first relock and briefly revived the socket.
-  // The coordinator owns that continuation, waits for it, then relocks once
-  // more so the final transport state is down.
-  expect(ws.__ws.calls.start).toHaveBeenCalledTimes(1);
+  // The relock invalidates the pending startup before it can dial.
+  expect(ws.__ws.calls.start).not.toHaveBeenCalled();
   expect(ws.__ws.calls.running).toBe(false);
-  expect(ws.__ws.calls.stop.mock.invocationCallOrder.at(-1)).toBeGreaterThan(
-    ws.__ws.calls.start.mock.invocationCallOrder.at(-1)!,
-  );
 });
 
 test('a foreground lock.status() rejection invalidates an opening still on the locked route', async () => {
@@ -507,6 +554,78 @@ test('a foreground lock.status() rejection invalidates an opening still on the l
   expect(resumeSpy).not.toHaveBeenCalled();
   expect(ws.__ws.calls.start).not.toHaveBeenCalled();
 });
+
+test.each(['unlock', 'foreground'] as const)(
+  'an expired decoy message is removed on %s without opening its thread or sending anything',
+  async when => {
+    const now = Date.now.bind(Date);
+    let elapsed = 0;
+    jest.spyOn(Date, 'now').mockImplementation(() => now() + elapsed);
+    const baseline = now();
+    const message: db.MessageRow = {
+      msgId: 'decoy-timed-message',
+      peerId: 'decoy-peer',
+      direction: 'out',
+      body: 'See you soon',
+      ts: baseline - 120_000,
+      status: 'sent',
+      expiresAt: baseline + (when === 'unlock' ? -60_000 : 60_000),
+    };
+    const decoy = seedWorkspaceWithProfile('tacendum-decoy.sqlite', {
+      ...PROFILE,
+      userId: '01DECBY0000000000000000000',
+    });
+    const execute = decoy.execute;
+    let stored: db.MessageRow | null = message;
+    const due = (cutoff: number) =>
+      stored !== null && stored.expiresAt != null && stored.expiresAt <= cutoff;
+    decoy.execute = jest.fn((sql: string, params: unknown[] = []) => {
+      if (sql.includes('FROM messages WHERE msgId = ? AND direction = ?')) {
+        const matches = stored && params[0] === stored.msgId && params[1] === stored.direction;
+        return { rows: matches ? [stored] : [] };
+      }
+      if (sql.startsWith('SELECT msgId, peerId, direction FROM messages WHERE expiresAt')) {
+        return { rows: due(Number(params[0])) ? [{ msgId: message.msgId }] : [] };
+      }
+      if (sql.startsWith('DELETE FROM messages WHERE expiresAt') && due(Number(params[0]))) {
+        stored = null;
+      }
+      if (sql.startsWith('SELECT MIN(deadline) AS deadline')) {
+        return { rows: [{ deadline: stored?.expiresAt ?? null }] };
+      }
+      return execute(sql, params);
+    });
+    const resume = jest.spyOn(messaging, 'resume');
+
+    try {
+      const tree = await renderApp();
+      expect(currentRoute()).toBe('locked');
+      for (const key of '654321') await press(tree, `pin-key-${key}`);
+      await press(tree, 'pin-submit');
+      await ReactTestRenderer.act(flush);
+      expect(session.mode).toBe('duress');
+      expect(currentRoute()).toBe('chats');
+
+      if (when === 'foreground') {
+        expect(await db.getMessage(message.msgId, 'out')).toEqual(message);
+        await transition('background');
+        // The wall clock passes the deadline without running the scheduled timer.
+        elapsed = 120_000;
+        await transition('active');
+      }
+
+      expect(currentRoute()).toBe('chats');
+      expect(sqlite.opened).not.toContain('tacendum.sqlite');
+      expect(resume).not.toHaveBeenCalled();
+      expect(ws.__ws.calls.start).not.toHaveBeenCalled();
+      expect(ws.__ws.calls.send).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(await db.getMessage(message.msgId, 'out')).toBeNull();
+    } finally {
+      messaging.stop();
+    }
+  },
+);
 
 test('a clock moved BACKWARDS while backgrounded relocks, never resumes', async () => {
   // `away` is wall-clock arithmetic (Date.now() on the way in minus the

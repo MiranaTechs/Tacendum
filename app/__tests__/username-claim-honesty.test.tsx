@@ -109,10 +109,10 @@ function stubRows(opts: {
   jest.spyOn(db, 'loadUsernameUnlink').mockImplementation(async () => opts.unlink ?? null);
 }
 
-/** The claim surface reads the caller-owned STATE (fix/username-discovery,
- * 2026-10-08); the find surfaces still read the legacy eligibility. Both
- * stubbed eligible, every sibling fact UNKNOWN (null) — the one-device
- * world of the cases above; section 8 stubs the facts it needs. */
+/** The claim surface reads the caller-owned STATE; the find surfaces still
+ * read the legacy eligibility. Both stubbed eligible, every sibling fact
+ * UNKNOWN (null) — the one-device world of the cases above; section 8 stubs
+ * the facts it needs. */
 const STATE_ELIGIBLE_DEFAULT: accountsUsername.IdentifierState = {
   source: 'state',
   eligibility: 'eligible',
@@ -480,8 +480,8 @@ describe('unchecking consent on the CLAIM form says what a claim with findabilit
 
 describe('the authoritative claim precondition', () => {
   it('missing group proof shows the verification door and withholds the claim form', async () => {
-    // Re-cut 2026-10-08 (U6): the form used to render under a permanently
-    // grey button; the reason and the door now stand alone.
+    // No form under a button that could never be pressed: the reason and
+    // the door to verification stand alone.
     jest
       .spyOn(accountsUsername, 'getIdentifierState')
       .mockResolvedValue({ ...STATE_ELIGIBLE_DEFAULT, eligibility: 'needs_verification' });
@@ -541,15 +541,15 @@ describe('the authoritative claim precondition', () => {
   });
 });
 
-/* ── 8. fix/username-discovery (2026-10-08): U1 — the linked sibling ──── */
+/* ── 8. the linked sibling ─────────────────────────────────────────── */
 
 /**
- * THE FOUNDER'S REPORT (2026-10-08): on a linked sibling (the iPad, a
- * reinstalled phone) the screen read as if the account had never set a
- * name — the empty claim form, the held name refused as "try again later",
- * a different name silently RENAMING the account. The server never echoes
- * a name (§4.9) and the rows do not sync, so the only honest source of
- * "does this account hold a name" is the caller-owned state read.
+ * WHAT THIS PINS: on a linked sibling (the iPad, a reinstalled phone) the
+ * screen must not read as if the account had never set a name — the empty
+ * claim form, the held name refused as "try again later", a different name
+ * silently RENAMING the account. The server never sends a name back and the
+ * rows do not sync, so the only honest source of "does this account hold a
+ * name" is the caller-owned state read.
  */
 const STATE_ELIGIBLE: accountsUsername.IdentifierState = {
   source: 'state',
@@ -567,7 +567,7 @@ const stateOf = (
   partial: Partial<accountsUsername.IdentifierState>,
 ): accountsUsername.IdentifierState => ({ ...STATE_ELIGIBLE, ...partial });
 
-describe('U1: a linked sibling with no local row on a group that holds a name', () => {
+describe('a linked sibling with no local row on a group that holds a name', () => {
   it('never renders the claim form and never sends /claim: the held-elsewhere state, Change = the rename form sent as /rename with the consent bit explicit', async () => {
     const device = { row: null as db.UsernameIdentifierRow | null };
     jest.spyOn(db, 'loadUsernameIdentifier').mockImplementation(async () => device.row);
@@ -594,8 +594,8 @@ describe('U1: a linked sibling with no local row on a group that holds a name', 
     expect(rendered(tree)).toContain('another device');
     // Not the claim form, not a held name this device cannot know, and no
     // switch over a bit the state read did not carry (null here): the
-    // fact is said instead (the proof pass — with the bit, the switch
-    // renders; section 9 below).
+    // fact is said instead (with the bit, the switch renders; section 9
+    // below).
     expect(has(tree, 'account-username-input')).toBe(false);
     expect(has(tree, 'account-username-held')).toBe(false);
     expect(has(tree, 'username-discoverable-toggle')).toBe(false);
@@ -637,7 +637,7 @@ describe('U1: a linked sibling with no local row on a group that holds a name', 
     const cooldownMemory = jest.spyOn(db, 'saveUsernameCooldown').mockResolvedValue(undefined);
     jest.spyOn(reauth, 'currentToken').mockResolvedValue('tok');
     // The server's answer after the unlink carries the window the unlink
-    // stamped — the one this screen shows (the gate pass).
+    // stamped — the one this screen shows.
     jest.spyOn(accountsUsername, 'getIdentifierState').mockImplementation(async () =>
       stateOf({
         holdsUsername: group.holds,
@@ -669,7 +669,7 @@ describe('U1: a linked sibling with no local row on a group that holds a name', 
   });
 });
 
-describe('U1: a phantom local row — the group holds no name (a sibling removed it)', () => {
+describe('a phantom local row — the group holds no name (a sibling removed it)', () => {
   it('is cleared on holdsUsername === false from the state route, with the changed-or-removed notice, and the claim form follows', async () => {
     const device = { row: HELD as db.UsernameIdentifierRow | null };
     jest.spyOn(db, 'loadUsernameIdentifier').mockImplementation(async () => device.row);
@@ -687,8 +687,8 @@ describe('U1: a phantom local row — the group holds no name (a sibling removed
     expect(has(tree, 'account-username-held')).toBe(false);
     expect(rendered(tree)).not.toContain(ACCOUNTS_USERNAME_COPY.held('alice_7'));
     expect(has(tree, 'account-username-phantom')).toBe(true);
-    // RE-CUT 2026-10-08 (the proof pass): the notice says WHICH happened —
-    // the group holds no name, so the name was REMOVED — never the hedge.
+    // The notice says WHICH happened — the group holds no name, so the name
+    // was REMOVED — never the hedge.
     expect(rendered(tree)).toContain(ACCOUNTS_USERNAME_COPY.phantomRemoved);
     expect(rendered(tree)).not.toContain(ACCOUNTS_USERNAME_COPY.phantomCleared);
     expect(ACCOUNTS_USERNAME_COPY.phantomRemoved).toContain('removed from another device');
@@ -722,7 +722,7 @@ describe('U1: a phantom local row — the group holds no name (a sibling removed
   });
 });
 
-describe('U1: the legacy path (today’s production server has no state route)', () => {
+describe('the legacy path (a server with no state route)', () => {
   it('keeps the claim form, and a refused claim with no local row adds the stop-gap sentence under the generic retry', async () => {
     stubRows({ email: EMAIL_ROW });
     jest.spyOn(db, 'loadUsernameCooldown').mockResolvedValue(null);
@@ -758,10 +758,10 @@ describe('U1: the legacy path (today’s production server has no state route)',
   });
 });
 
-/* ── 9. the gate pass (2026-10-08): the phantom after a sibling's RENAME,
+/* ── 9. the phantom after a sibling's RENAME,
  *      this device's own verbs, the server's bit, the offline re-read ── */
 
-describe('the gate pass: a phantom row after a sibling’s RENAME (holdsUsername stays true; the live row is younger than this one)', () => {
+describe('a phantom row after a sibling’s RENAME (holdsUsername stays true; the live row is younger than this one)', () => {
   function stubMemories(): void {
     jest.spyOn(db, 'loadUsernameNotice').mockResolvedValue(null);
     jest.spyOn(db, 'loadUsernameUnlink').mockResolvedValue(null);
@@ -804,15 +804,15 @@ describe('the gate pass: a phantom row after a sibling’s RENAME (holdsUsername
     expect(rendered(tree)).not.toContain('alice_7');
     expect(has(tree, 'username-discoverable-toggle')).toBe(false);
     expect(has(tree, 'account-username-phantom')).toBe(true);
-    // RE-CUT 2026-10-08 (the proof pass): the name was CHANGED — the live
-    // row is newer — and the notice says so, never the hedge.
+    // The name was CHANGED — the live row is newer — and the notice says so,
+    // never the hedge.
     expect(rendered(tree)).toContain(ACCOUNTS_USERNAME_COPY.phantomRenamed);
     expect(rendered(tree)).not.toContain(ACCOUNTS_USERNAME_COPY.phantomCleared);
     expect(has(tree, 'account-username-held-elsewhere')).toBe(true);
     expect(has(tree, 'account-username-input')).toBe(false);
     // The window the sibling started is said with its date — and the
     // sibling's name is UNFINDABLE (the state carried the bit): the switch
-    // on the held-elsewhere state shows it off (the proof pass).
+    // on the held-elsewhere state shows it off.
     expect(has(tree, 'account-username-cooldown-until')).toBe(true);
     const sw = tree.root
       .findAllByProps({ testID: 'username-discoverable-toggle-elsewhere' })
@@ -846,7 +846,7 @@ describe('the gate pass: a phantom row after a sibling’s RENAME (holdsUsername
     expect(accountsUsername.localRowStale(NOW_MS, NOW_MS + 5 * 60_000)).toBe(false);
     expect(accountsUsername.localRowStale(NOW_MS, NOW_MS + 5 * 60_000 + 1)).toBe(true);
     expect(accountsUsername.localRowStale(NOW_MS, null)).toBe(false);
-    // A row that carries the server's own stamp (the proof pass) is judged
+    // A row that carries the server's own stamp is judged
     // by EXACT equality instead — the skew allowance plays no part: one
     // second's difference is a sibling's write; a slow clock is not.
     expect(accountsUsername.localRowStale(NOW_MS, NOW_MS + 60_000, NOW_MS + 60_000)).toBe(false);
@@ -879,7 +879,7 @@ describe('the gate pass: a phantom row after a sibling’s RENAME (holdsUsername
   });
 });
 
-describe('the gate pass: this device’s own verbs never read as a sibling’s (the row moves in the same batch as the fact)', () => {
+describe('this device’s own verbs never read as a sibling’s (the row moves in the same batch as the fact)', () => {
   /** A database that answers like op-sqlite: a few milliseconds later,
    * never inside the act() batch the verb resolves in. */
   const later = <T,>(value: () => T): Promise<T> =>
@@ -1013,7 +1013,7 @@ describe('the gate pass: this device’s own verbs never read as a sibling’s (
   });
 });
 
-describe('the gate pass: a refused or failed RE-read keeps the last landed facts', () => {
+describe('a refused or failed RE-read keeps the last landed facts', () => {
   it('a sibling on the held-elsewhere state taps Remove with the network gone: still held elsewhere, never the claim form', async () => {
     // The REAL state read, through the api spy (the file's module stub lifted).
     jest.restoreAllMocks();
@@ -1056,11 +1056,10 @@ describe('the gate pass: a refused or failed RE-read keeps the last landed facts
   });
 });
 
-/* ── 9. the proof pass (2026-10-08): the server's stamp on the row, the
- *       sibling's rename inside the skew window, and the switch on the
- *       held-elsewhere state ───────────────────────────────────────── */
+/* ── 9. the server's stamp on the row, the sibling's rename inside the
+ *       skew window, and the switch on the held-elsewhere state ──────── */
 
-describe('the proof pass: a local row carries the server’s own stamp, so a sibling’s rename inside five minutes is seen — and a slow clock is not a phantom', () => {
+describe('a local row carries the server’s own stamp, so a sibling’s rename inside five minutes is seen — and a slow clock is not a phantom', () => {
   function stubMemories(): void {
     jest.spyOn(db, 'loadUsernameNotice').mockResolvedValue(null);
     jest.spyOn(db, 'loadUsernameUnlink').mockResolvedValue(null);
@@ -1162,7 +1161,7 @@ describe('the proof pass: a local row carries the server’s own stamp, so a sib
   });
 });
 
-describe('the proof pass: findability on the held-elsewhere state — the account’s bit, shown and movable from a sibling', () => {
+describe('findability on the held-elsewhere state — the account’s bit, shown and movable from a sibling', () => {
   function stubSibling(findable: boolean | null): { state: { findable: boolean | null } } {
     const group = { findable };
     jest.spyOn(db, 'loadUsernameIdentifier').mockResolvedValue(null);
@@ -1242,7 +1241,7 @@ describe('the proof pass: findability on the held-elsewhere state — the accoun
     expect(rendered(tree)).not.toContain(ACCOUNTS_USERNAME_COPY.phantomCleared);
     expect(rendered(tree)).not.toContain(ACCOUNTS_USERNAME_COPY.cooldownElsewhere(label));
     // The claim form follows, its submit dark inside the window, with the
-    // date on the control for a screen reader (the proof pass).
+    // date on the control for a screen reader.
     const submit = tree.root
       .findAllByProps({ testID: 'account-username-submit' })
       .find(n => n.props.accessibilityState !== undefined);
@@ -1251,7 +1250,7 @@ describe('the proof pass: findability on the held-elsewhere state — the accoun
   });
 });
 
-describe('the proof pass: the holder’s own row follows the account’s consent bit', () => {
+describe('the holder’s own row follows the account’s consent bit', () => {
   function stubHolder(bit: boolean | null): { device: { row: db.UsernameIdentifierRow | null } } {
     const device = { row: { username: 'alice_7', claimedAt: NOW_MS - DAY_MS, discoverable: true, since: NOW_MS - DAY_MS } as db.UsernameIdentifierRow | null };
     jest.spyOn(db, 'loadUsernameIdentifier').mockImplementation(async () => device.row);

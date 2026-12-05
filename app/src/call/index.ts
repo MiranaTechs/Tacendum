@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { CallState } from '@tacendum/shared';
 import { idleState, OFFER_TTL_MS } from '@tacendum/shared';
 import * as native from 'tacendum-call';
-import { getSecret, setSecret } from 'tacendum-crypto';
+import { getSecret, readSharedState, setSecret } from 'tacendum-crypto';
 import { AppState, Platform, type AppStateStatus } from 'react-native';
 import {
   apiDeletePushToken,
@@ -12,19 +12,30 @@ import {
   apiTurnCredentials,
 } from '../api';
 import * as db from '../db';
+import { setInCallProbe } from '../messageSound';
 import { AUTH_TOKEN_KEY, messaging } from '../messaging';
 import { pushTokensAllowed, setPushTokensAllowed } from '../pushConsent';
 import { personName, sanitizeDisplayName } from '../person';
 import { session } from '../session';
+import { removeMissedCallNotices } from '../notificationCleanup';
+import { SELF_ID_FILE } from '../nse';
+import { withSenderPreviewPermission } from '../previews';
 import { nextMsgId } from '../msgid';
-import { CallController } from './controller';
+import { captureMissedCallNotice, invalidateMissedCallNotices } from './missedCallNotices';
+import { invalidateOutgoingCallAttempts } from './outgoingAttempt';
+import {
+  CallController,
+  type AnswerPermission,
+  type CallEligibility,
+  type CallEligibilityMoment,
+} from './controller';
 // The refusal type, re-exported so the shell can name it. `placeCall` throws
 // it, App.tsx has to tell "you blocked them" from "their safety number
 // changed" to say why a Call button did nothing, and it imports the call
 // module from this barrel — so the alternative was App.tsx becoming the first
 // production module outside `src/call/` to reach into `controller.ts`. One
 // line here keeps that boundary where it is.
-export { CallRefusedError } from './controller';
+export { CallRefusedError, LOCAL_CALL_REFUSAL_DELAY_MS } from './controller';
 import { callMetricDrain, callMetricLifecycle } from './metrics';
 import {
   GroupCallCoordinator,
@@ -45,6 +56,8 @@ import {
   type CallQuality,
   type CallQualityStatus,
 } from './quality';
+
+export { captureOutgoingCallAttempt } from './outgoingAttempt';
 
 /**
  * The app's single call controller, wired to the real everything.
@@ -498,6 +511,73 @@ function notifyMedia(): void {
   for (const s of subscribers) s(state);
 }
 
+/**
+ * Whether a call with `peerId` may carry media now, for both call shapes
+ * (`CallEligibility`): refused for an account this user's devices recorded
+ * as an AI agent.
+ *
+ * A LIVE question is answered from the set messaging holds — the set every
+ * send is refused by, kept current as records land. A RESTORE also asks the
+ * store itself, through the same door the restored call is read through
+ * (`db.isRecordedAgentForRing`): a call answered from the lock screen after
+ * the app was killed is serviced from the store, before any unlock and before
+ * messaging has loaded that set at all. The door answers one yes or no about
+ * this one account and opens nothing else.
+ *
+ * `unknown` when that read fails, which the callers treat as `allowed`: a
+ * failed read never makes anyone an agent.
+ *
+ * Nothing here turns on the session's mode. A lock-screen answer belongs to
+ * the account the push woke, whichever passcode is typed while it is being
+ * serviced, and a duress session sends nothing anyway.
+ */
+async function callEligibility(
+  peerId: string,
+  moment: CallEligibilityMoment,
+): Promise<CallEligibility> {
+  if (messaging.recognisedAgentSource(peerId) !== undefined) return 'refused';
+  if (moment === 'live') return 'allowed';
+  try {
+    return (await db.isRecordedAgentForRing(peerId)) ? 'refused' : 'allowed';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * THE ROOM AS A CALL MAY DIAL IT: its members as the roster folds now, less
+ * every member it holds as an AI agent — the accounts this user's devices
+ * recorded as agents (the store's records and the set messaging holds), the
+ * members the owner's roster classes as agents, and the members whose own
+ * messages in this room carried the AI marker. That is the agent set new
+ * composition in a room is narrowed by (`messaging.roomAgentIdsFor`).
+ *
+ * Membership and roster classes come from one roster read. Other records
+ * are read separately. A missing room or failed read returns null, which
+ * the coordinator treats as a refusal, not as a roster without agents.
+ */
+async function roomCallMembers(roomId: string): Promise<string[] | null> {
+  try {
+    const group = await db.getGroup(roomId);
+    if (!group) return null;
+    const fold = foldRoster(group.ownerId, await db.listGroupMemberSlots(roomId));
+    const recorded = await db.listRecognisedAgents();
+    const marked = await db.listRoomAgentAuthorIds(roomId);
+    const agents = new Set<string>([
+      ...recorded.map(agent => agent.peerId),
+      ...marked,
+      ...Object.entries(fold.classes)
+        .filter(([, cls]) => cls === 'integration')
+        .map(([id]) => id),
+    ]);
+    return fold.members.filter(
+      id => !agents.has(id) && messaging.recognisedAgentSource(id) === undefined,
+    );
+  } catch {
+    return null;
+  }
+}
+
 export function callController(): CallController {
   if (controller) return controller;
   controller = new CallController({
@@ -510,6 +590,8 @@ export function callController(): CallController {
       return { iceServers, ttlSeconds };
     },
     writeLog: async row => {
+      const notice = row.missed && row.direction === 'in' && !row.silenced
+        ? captureMissedCallNotice(row.peerId) : null;
       // Two writes, not one: the row is OPENED when the call starts so a crash
       // mid-call still leaves evidence it happened, and closed here.
       // `startCallLog` is a no-op on conflict, so replaying a terminal effect
@@ -529,30 +611,12 @@ export function callController(): CallController {
           missed: row.missed,
         });
       } finally {
-        // A missed call on a locked phone used to leave NOTHING: CallKit ends
-        // the ring as .unanswered but is excluded from Recents, and the app
-        // posted no notification — the person learned of the call only by
-        // opening the Calls tab. The row IS the fact; this is its notice —
-        // and it is posted WHETHER OR NOT the row could be written, because
-        // the phone most likely to miss a call is the locked one, whose
-        // workspace refuses the write. The name goes along only when this
-        // device actually knows one; '' lets native fall back to the name
-        // mirror the ring itself paints from. …and NEVER for a row the
-        // controller wrote on a silenced caller's behalf (§10.6, `silenced`):
-        // the notice is audible and on the lock screen, so keyed on `missed`
-        // alone it let a stranger chime the phone the policy keeps quiet,
-        // once per offer.
-        if (row.missed && row.direction === 'in' && !row.silenced) {
-          const known = await db
-            .getChat(row.peerId)
-            .then(
-              chat =>
-                sanitizeDisplayName(chat?.localName) ||
-                sanitizeDisplayName(chat?.displayName) ||
-                '',
-            )
-            .catch(() => '');
-          void postMissedCallNotice(row.peerId, known);
+        // The log stays authoritative, but a locked phone may be unable to
+        // write it until reconciliation. Its notice can still be generic.
+        if (notice) {
+          void postMissedCallNotice(row.peerId, notice.current)
+            .catch(() => console.warn('[notices] missed-call post was not confirmed'))
+            .finally(notice.release);
         }
       }
     },
@@ -595,8 +659,20 @@ export function callController(): CallController {
       if (messaging.isPeerBlocked(peerId)) {
         return { allowed: false, reason: 'identity_changed' };
       }
+      // An account this user's devices recorded as an AI agent is sent
+      // nothing new, so a call to it could never be offered: refused here,
+      // before the camera, the microphone or the system's call screen, by
+      // whatever way the call was started.
+      if (messaging.recognisedAgentSource(peerId) !== undefined) {
+        return { allowed: false, reason: 'ai_agent' };
+      }
       return { allowed: true };
     },
+    // The incoming half: asked before an offer rings, at Answer, and before a
+    // call restored after a kill spends anything (`callEligibility` below).
+    callEligibility,
+    requestAnswerPermissions: Platform.OS === 'android' ? requestPermissionsForAnswer : undefined,
+    inDuress: Platform.OS === 'android' ? isDuressSession : undefined,
     // Read per call rather than captured, so toggling the setting takes effect
     // on the next call instead of the next app launch.
     relayOnly: () => alwaysRelay,
@@ -744,19 +820,12 @@ export function groupCall(): GroupCallCoordinator {
       return { allowed: true };
     },
     isBlockedLocally: peerId => messaging.isBlockedLocally(peerId),
-    // The fold, performed at Add time rather than trusted from a picker
-    // that folded once when the call started. The same two reads and the same
-    // fold the room thread and the send path act on (`App.tsx`'s candidate
-    // list, `messaging.ts`'s fan-out), so the coordinator can never disagree
-    // with the room about who is in it — and a room this device cannot read
-    // answers null, which the coordinator refuses on.
-    roomMembers: async roomId => {
-      const group = await db.getGroup(roomId).catch(() => null);
-      if (!group) return null;
-      const slots = await db.listGroupMemberSlots(roomId).catch(() => null);
-      if (!slots) return null;
-      return [...foldRoster(group.ownerId, slots).members];
-    },
+    // The fold, performed at Start and at Add rather than trusted from a
+    // picker that folded once when the screen drew it — see `roomCallMembers`.
+    roomMembers: roomId => roomCallMembers(roomId),
+    // The same person-level answer the 1:1 controller gets.
+    callEligibility,
+    requestAnswerPermissions: Platform.OS === 'android' ? requestPermissionsForAnswer : undefined,
     inDuress: () => session.mode === 'duress',
     // The push placeholder's tombstone lives on the 1:1 controller because a
     // VoIP wake carries a peer and not a session. Without this consult
@@ -838,6 +907,7 @@ export async function clearCallingAccount(): Promise<void> {
 }
 
 export function setSelfAccountId(id: string | null): void {
+  if (id === null || id !== selfAccountId) invalidateMissedCallNotices(null);
   selfAccountId = id;
 }
 
@@ -899,8 +969,13 @@ export async function refreshSelfAccountId(): Promise<string | null> {
  * makes that safe rather than merely unlikely.
  */
 async function learnSelfIdForRingService(): Promise<void> {
-  if (selfAccountId) return;
-  setSelfAccountId(await db.loadSelfAccountIdForRing().catch(() => null));
+  if (selfAccountId || (Platform.OS === 'android' && isDuressSession())) return;
+  const generation = accountGeneration;
+  const id = await db.loadSelfAccountIdForRing().catch(() => null);
+  if (!selfAccountId && generation === accountGeneration &&
+      !(Platform.OS === 'android' && isDuressSession())) {
+    setSelfAccountId(id);
+  }
 }
 
 /**
@@ -979,6 +1054,7 @@ export function disposeGroupCall(): void {
  * a hangup that fails must not stop the relock behind it.
  */
 export async function endCallOnQuiesce(): Promise<void> {
+  invalidateOutgoingCallAttempts();
   if (!controller || controller.state.name === 'idle') return;
   await controller.hangup().catch(() => undefined);
 }
@@ -991,8 +1067,9 @@ export async function startGroupCall(
   others: readonly string[],
   video: boolean,
   roomId: string | null = null,
+  attemptIsCurrent?: () => boolean,
 ): Promise<string> {
-  return groupCall().startGroupCall(others, video, roomId);
+  return groupCall().startGroupCall(others, video, roomId, attemptIsCurrent);
 }
 
 /** Subscribe a component to the live session. */
@@ -1264,6 +1341,7 @@ export async function setSilenceUnknownCallers(on: boolean): Promise<void> {
  */
 export async function startCalling(): Promise<() => void> {
   const c = callController();
+  const clearSoundProbe = setInCallProbe(() => c.state.name !== 'idle' || groupView !== null);
   const subs = [
     // Routed by cid: a session leg's candidates belong to that leg's service,
     // which owns its own batching window and its own 40-candidate budget. The
@@ -1289,6 +1367,8 @@ export async function startCalling(): Promise<() => void> {
     // comes back carrying it and the coordinator claims it; a 1:1 cid does not
     // match any session and falls through unchanged.
     native.events.callKitAnswer(e => {
+      const android = Platform.OS === 'android';
+      if (android && isDuressSession()) return;
       const cid = e.cid;
       // SYNCHRONOUSLY, BEFORE SQLITE. A cold lookup can wait while a fresh
       // ring reuses the dead one's remotely minted sid; reading the ring after
@@ -1297,9 +1377,13 @@ export async function startCalling(): Promise<() => void> {
       // private ledger that made it.
       const group = cid ? groupCall() : null;
       const ticket = group?.captureCallKitPress() ?? null;
+      const directPress = c.captureCallKitAnswer();
+      const generation = accountGeneration;
+      const movedWorkspace = () => generation !== accountGeneration || (android && isDuressSession());
       void (async () => {
         if (cid && group && ticket) {
           const evidence = await callKitNamesSession(cid);
+          if (movedWorkspace()) return;
           if (evidence !== null) {
             const result = await group.onCallKitAnswer(cid, ticket, evidence);
             // A claimed press already acted, and a stale press belongs to the
@@ -1308,7 +1392,8 @@ export async function startCalling(): Promise<() => void> {
             if (result !== 'not-ours') return;
           }
         }
-        await c.onCallKitAnswer(cid);
+        if (movedWorkspace()) return;
+        await c.onCallKitAnswer(cid, directPress);
       })();
     }),
     native.events.callKitEnd(e => {
@@ -1490,6 +1575,7 @@ export async function startCalling(): Promise<() => void> {
   // exactly the behaviour before any of this existed.
   await native.requestNotificationPermission().catch(() => 'denied');
   return () => {
+    clearSoundProbe();
     clearAlertRetry();
     // The metric heartbeat is a 30-second `setInterval` that WRITES SQLITE, so
     // it has to die with the session that armed it: a timer outliving its
@@ -1925,16 +2011,27 @@ export async function restorePushTokens(): Promise<void> {
  * method (an older binary under a newer JS bundle) or a refused post costs
  * the notice, never the row or the call.
  */
-function postMissedCallNotice(peerId: string, name: string): Promise<void> {
-  return Promise.resolve()
-    .then(() => missedCallBridge.post(peerId, name))
-    .catch(() => undefined);
+async function postMissedCallNotice(peerId: string, currentNotice: () => boolean): Promise<void> {
+  const isCurrent = () => currentNotice() && session.mode === 'real';
+  if (!isCurrent()) return;
+  const [chat, localId] = await Promise.all([
+    db.getChat(peerId).catch(() => null),
+    readSharedState(SELF_ID_FILE).catch(() => null),
+  ]);
+  if (!isCurrent()) return;
+  const name = localId
+    ? sanitizeDisplayName(chat?.localName) || sanitizeDisplayName(chat?.displayName)
+    : '';
+  await withSenderPreviewPermission(async allowName => {
+    if (isCurrent()) await missedCallBridge.post(peerId, allowName ? name : '');
+  });
 }
 
 export function clearMissedCallNotices(peerId: string | null): Promise<void> {
+  invalidateMissedCallNotices(peerId);
   return Promise.resolve()
     .then(() => missedCallBridge.clear(peerId ?? ''))
-    .catch(() => undefined);
+    .then(() => undefined, () => undefined);
 }
 
 /**
@@ -1945,8 +2042,8 @@ export function clearMissedCallNotices(peerId: string | null): Promise<void> {
  */
 export const missedCallBridge = {
   post: (peerId: string, displayName: string): Promise<void> =>
-    native.postMissedCall(peerId, displayName),
-  clear: (peerId: string): Promise<void> => native.clearMissedCall(peerId),
+    native.postMissedCallNotification(peerId, displayName),
+  clear: removeMissedCallNotices,
 };
 
 /** Local track state, mirrored for the UI. */
@@ -2267,17 +2364,33 @@ export async function flipCamera(): Promise<void> {
  */
 export async function acceptIncomingCall(
   withVideo: boolean,
-): Promise<{ ok: boolean; video: boolean; reason?: string }> {
+): Promise<AnswerPermission> {
   const c = callController();
-  const permission = await ensurePermissions(withVideo);
-  // The ring can end under the prompt — the caller cancels, the ring times
-  // out. Nothing to accept then, and nothing to decline either.
-  if (c.state.name !== 'incoming_ringing') return permission;
+  const ring = c.captureIncomingRing();
+  if (!ring) return { ok: false, video: false };
+  const permission = await requestPermissionsForAnswer(withVideo, () => c.captureIncomingRing() === ring);
+  // Permission is not consent to answer a different ring.
+  if (!permission || c.captureIncomingRing() !== ring) return { ok: false, video: false };
   if (!permission.ok) {
-    await c.decline().catch(() => undefined);
+    await c.decline(ring).catch(() => undefined);
     return permission;
   }
-  await c.accept(permission.video ? undefined : { video: false });
+  await c.accept({ video: permission.video }, ring);
+  return permission;
+}
+
+function isDuressSession(): boolean {
+  return session.mode === 'duress';
+}
+
+async function requestPermissionsForAnswer(
+  withVideo: boolean,
+  stillRinging: () => boolean,
+): Promise<AnswerPermission | null> {
+  if (isDuressSession() || !stillRinging()) return null;
+  const generation = accountGeneration;
+  const permission = await ensurePermissions(withVideo).catch(() => ({ ok: false, video: false }));
+  if (generation !== accountGeneration || isDuressSession() || !stillRinging()) return null;
   return permission;
 }
 
@@ -2301,7 +2414,7 @@ export async function cameraAvailableForAnswer(): Promise<boolean> {
  * still a call. A denied microphone genuinely cannot proceed, and the caller
  * is told which one is missing rather than "permission denied".
  */
-export async function ensurePermissions(video: boolean): Promise<{ ok: boolean; video: boolean; reason?: string }> {
+export async function ensurePermissions(video: boolean): Promise<AnswerPermission> {
   const result = await native.requestPermissions(video);
   if (result.mic !== 'granted') {
     return { ok: false, video: false, reason: 'Microphone access is off. Turn it on in Settings to make calls.' };
@@ -2337,6 +2450,8 @@ export function currentStateForTests(): CallState {
 
 /** Test seam: drop the singleton so a suite can build a fresh one. */
 export function resetCallingForTests(): void {
+  invalidateOutgoingCallAttempts();
+  invalidateMissedCallNotices(null);
   accountGeneration += 1;
   accountBinding = Promise.resolve();
   pushRegistrationGeneration += 1;

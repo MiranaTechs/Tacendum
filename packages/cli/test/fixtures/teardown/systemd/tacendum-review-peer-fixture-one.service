@@ -1,0 +1,13 @@
+[Unit]
+Description=Tacendum review-peer (fixture-one) — review peer — canned replies to anyone, no agent behind it
+
+[Service]
+ExecStart=@@HOME@@/node/bin/node @@ENTRY@@ review-peer run fixture-one --plain
+Restart=always
+RestartSec=60
+StandardOutput=null
+StandardError=append:@@HOME@@/.tacendum/state/fixture-one/review-peer.err.log
+Environment=TACENDUM_HOME=@@HOME@@/.tacendum
+
+[Install]
+WantedBy=default.target

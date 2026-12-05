@@ -192,7 +192,7 @@ export const WS_URL = resolved.ws;
 // The one place a target announcement cannot be forgotten: every network
 // entry point (`api.ts`, `wsclient.ts`) imports this module, so this line
 // precedes the first request of any process. Stderr, because stdout belongs
-// to --json consumers and the MCP transport.
+// to --json consumers.
 {
   let host: string;
   try {
@@ -208,6 +208,17 @@ export function tacendumHome(): string {
   return process.env.TACENDUM_HOME ?? join(homedir(), '.tacendum');
 }
 
+/**
+ * The directories every account of a home shares: `<home>/state/<name>` and
+ * `<home>/locks`. An account under either name — in any case, because on a
+ * filesystem that ignores case `State` IS `state` — would keep its keys inside
+ * a directory other accounts use, and removing "its" directory would remove
+ * theirs. A new account may not take them; an account that already has a
+ * profile under one keeps working (`teardown` lists it for the person to
+ * handle and never removes that directory).
+ */
+const SHARED_DIR_NAMES = /^(?:state|locks)$/i;
+
 function checkedName(name: string): string {
   if (!/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(name)) {
     // THE REJECTED NAME IS NOT ECHOED. Found by harness.canary.test.ts: a
@@ -218,6 +229,12 @@ function checkedName(name: string): string {
     throw new Error(
       'invalid client name — use 1-32 characters of letters, digits, "_" or "-", ' +
         'starting with a letter or digit',
+    );
+  }
+  if (SHARED_DIR_NAMES.test(name) && !existsSync(join(tacendumHome(), name, 'profile.json'))) {
+    throw new Error(
+      'invalid client name — "state" and "locks", in any mix of capitals, are reserved for ' +
+        "the directories this home's accounts share; choose another name",
     );
   }
   return name;

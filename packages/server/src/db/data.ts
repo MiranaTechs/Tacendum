@@ -118,7 +118,7 @@ export interface UserRecord {
   groupId?: string;
   /**
    * The username cool-down stamp CARRIED onto the member by a DISSOLVING
-   * identifier unlink (§4.8; the 2026-10-08 gate pass): a
+   * identifier unlink (§4.8): a
    * one-device attach-created group dies with its last identifier, and its
    * `usernameRenamedAt` would die with it — so the person could claim a
    * different name at once from the fresh group their next verified attach
@@ -640,8 +640,8 @@ export interface IdentifierClaimRecord {
  * nobody-reclaims shape: operator revocation and the deletion /
  * dissolve sweeps (the account is gone, so no reclaim right could ever be
  * exercised) write both absent. A rename and a NON-dissolving unlink write
- * BOTH (the group that held the name, and the member that acted — since the
- * 2026-10-08 gate pass; before it the group alone), so the take-back
+ * BOTH (the group that held the name, and the member that acted), so the
+ * take-back
  * survives a LATER dissolve of that group by its other class's unlink or
  * by the downgrade. The dissolving UNLINK (a one-device attach-created
  * group whose last identifier was its name) writes `formerUserId` alone
@@ -2363,8 +2363,8 @@ export interface DataLayer {
     nowMs: number;
     /** The caller's still-running username cool-down stamp (unix seconds;
      * `UserRecord.usernameRenamedAt`, carried there by a dissolving
-     * unlink), copied onto the group the lazy solo path mints (2026-10-08
-     * gate pass). Ignored on the existing-group branch; undefined when no
+     * unlink), copied onto the group the lazy solo path mints.
+     * Ignored on the existing-group branch; undefined when no
      * window is running. */
     usernameRenamedAt?: number;
     /** The still-live recovery cool-down carried onto the fresh claim (the re-arm rule: a re-minted claim may not shed a cool-down the
@@ -2537,7 +2537,7 @@ export interface DataLayer {
    * exists, and a dangling group id must not outlive its row) but the
    * member's `formerUserId`, and the stamp — with no group row left to take
    * it — is carried onto the member's user row (`UserRecord.
-   * usernameRenamedAt`, the 2026-10-08 gate pass), so the 30-day rule
+   * usernameRenamedAt`), so the 30-day rule
    * survives the group.
    */
   unlinkUsername(input: {
@@ -3398,7 +3398,7 @@ async function usernameDissolveTombstones(
  * the hoarding fix). A DISSOLVING group has no row left to stamp, so the
  * stamp — this unlink's own, or the one the dying row already carried from
  * an earlier rename/unlink, whichever is later — is CARRIED onto the
- * member's user row in the same transaction (the 2026-10-08 gate pass):
+ * member's user row in the same transaction:
  * the 30-day rule used to die with the row, and the person could claim a
  * different name at once from the fresh group their next attach minted.
  */
@@ -8687,7 +8687,7 @@ export function makeTestOnlyDataLayer(
                     createdAt: nowMs,
                     attachCreated: true,
                     // The username cool-down a dissolving unlink carried
-                    // onto the member (2026-10-08 gate pass): a fresh
+                    // onto the member: a fresh
                     // group inherits the running window, so the person
                     // cannot shed the 30-day rule by re-verifying.
                     ...(usernameRenamedAt !== undefined ? { usernameRenamedAt } : {}),
@@ -9072,7 +9072,7 @@ export function makeTestOnlyDataLayer(
       const newRefs = refsSnapshot.map((ref) => (ref === oldClaimKey ? newClaimKey : ref));
       const items: TransactItem[] = [];
       // (1) The old claim key becomes its tombstone — former owner = this
-      // group AND the member that acted (the gate pass: the right must
+      // group AND the member that acted (the right must
       // survive a later dissolve of the group), 30-day reclaim right. (It
       // remembers its skeleton tombstone for the reaping read only when
       // one is written beside it.)
@@ -9265,7 +9265,7 @@ export function makeTestOnlyDataLayer(
           // The former-owner right rides the GROUP while the group survives
           // to exercise it — and the MEMBER beside it, so the right outlives
           // a LATER dissolve of that group (the email unlink or the downgrade
-          // after the name left; the 2026-10-08 gate pass) — and the MEMBER
+          // after the name left) — and the MEMBER
           // alone when this unlink dissolves it (S3): a dissolved group's id
           // must not dangle in a row, but the person is still here and the
           // unlink confirmation promised them the name back for 30 days —

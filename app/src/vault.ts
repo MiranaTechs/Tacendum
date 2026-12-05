@@ -148,6 +148,10 @@ export const VAULT = {
   removeBody:
     'It goes from both devices, and the value is cleared from this one. The notice in the room stays until it is removed there or the timer takes it.',
   removeConfirm: 'Remove from both devices',
+  /** The same confirm in a conversation that sends nothing new (an account
+   * recorded as an AI agent): the removal happens on this device only. */
+  removeBodyHereOnly:
+    'It is removed from this device only. The notice in the room stays until it is removed there or the timer takes it.',
 
   /* ── contested ───────── */
   contested: 'You both changed this',

@@ -10,19 +10,14 @@ import org.w3c.dom.Element
 /**
  * What the call module's manifest declares.
  *
- * `BLUETOOTH_CONNECT` used to be declared here (A8, f8be8fd) on the belief
- * that `AudioManager.availableCommunicationDevices` could not see a headset
- * without it. It can: the route matrix (`CallAudioGate.applyRoute`) reads
- * devices by TYPE and selects one by port id, and `BLUETOOTH_CONNECT` gates
- * the `android.bluetooth.*` APIs and the headset's MAC-address STRING —
- * nothing this module reads. A runtime permission that is declared and never
- * requested is a Play-review question with no answer, so the pin reads the
- * manifest SOURCE and refuses the declaration's return.
+ * `CallAudioGate.applyRoute` routes through the Telecom connection when it has
+ * an audio state; otherwise, on Android 12 and later, it selects the first
+ * available communication device by type.
+ * It uses neither Bluetooth APIs nor headset MAC addresses, so the manifest
+ * does not declare `BLUETOOTH_CONNECT`.
  *
- * `USE_FULL_SCREEN_INTENT` is pinned PRESENT beside it: the ring's
- * full-screen path is a manifest permission plus a runtime app-op, and
- * losing the manifest half would degrade every locked-phone ring to a
- * heads-up card with nothing to say why.
+ * The manifest declares `USE_FULL_SCREEN_INTENT` because a full-screen
+ * incoming call needs both the declaration and runtime authorization.
  *
  * Read as a file, deliberately — the merged manifest is a build output. The
  * path is module-relative because Gradle runs unit tests with the module

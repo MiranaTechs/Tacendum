@@ -141,7 +141,7 @@ describe('the two dormant defects, fixed because group fan-out makes them live',
     const instance = sqlite.instances.get(REAL)!;
     const original = instance.execute.getMockImplementation()!;
     instance.execute.mockImplementation(async (sql: string, params?: unknown[]) => {
-      if (String(sql).startsWith('SELECT msgId FROM messages WHERE expiresAt')) {
+      if (String(sql).startsWith('SELECT msgId, peerId, direction FROM messages WHERE expiresAt')) {
         return { rows: [{ msgId: '01GONE' }] };
       }
       return original(sql, params);

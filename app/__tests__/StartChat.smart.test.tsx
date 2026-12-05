@@ -128,7 +128,7 @@ beforeEach(async () => {
   await db.initDb();
   // The state read keeps a landed answer for a moment: never across tests.
   accountsUsername.invalidateIdentifierState();
-  // The lookup ledger is the DEVICE's, per process (the gate pass): every
+  // The lookup ledger is the DEVICE's, per process: every
   // test starts its day and minute empty.
   resetLookupPacing();
 });

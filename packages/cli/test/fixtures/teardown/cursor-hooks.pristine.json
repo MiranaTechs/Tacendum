@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "hooks": {
+    "stop": [
+      {
+        "command": "/usr/local/bin/notifier --event stop"
+      }
+    ]
+  }
+}

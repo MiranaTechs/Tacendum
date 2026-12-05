@@ -8,6 +8,7 @@ import android.telecom.ConnectionService
 import android.telecom.DisconnectCause
 import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
+import java.util.UUID
 
 /**
  * The self-managed `ConnectionService` — Android's answer to
@@ -36,6 +37,14 @@ import android.telecom.TelecomManager
  * service the system cannot bind and a call that never rings.
  */
 class TacendumConnectionService : ConnectionService() {
+
+  override fun onDestroy() {
+    try {
+      TelecomCenter.reset()
+    } finally {
+      super.onDestroy()
+    }
+  }
 
   override fun onCreateIncomingConnection(
       connectionManagerPhoneAccount: PhoneAccountHandle?,
@@ -92,6 +101,10 @@ class TacendumConnection internal constructor(
 ) : Connection() {
 
   @Volatile internal var cid: String = initialCid
+  internal val actionToken: String = UUID.randomUUID().toString()
+  // Only TelecomCenter's lock reads or writes the answer claim.
+  internal var systemAnswerClaimed = false
+  @Volatile internal var ringSilenced = false
 
   /** The last mute state reported upward, so only CHANGES cross the bridge. */
   private var lastMuted = false
@@ -140,7 +153,7 @@ class TacendumConnection internal constructor(
   }
 
   override fun onSilence() {
-    CallNotifications.silenceRing()
+    ringSilenced = true
   }
 
   /**
@@ -157,7 +170,10 @@ class TacendumConnection internal constructor(
   override fun onStateChanged(state: Int) {
     when (state) {
       STATE_ACTIVE -> CallAudioGate.onConnectionActive(this)
-      STATE_DISCONNECTED -> CallAudioGate.onConnectionInactive(this)
+      STATE_DISCONNECTED -> {
+        CallConnectionPresence.exit(this)
+        CallAudioGate.onConnectionInactive(this)
+      }
       else -> Unit
     }
   }
@@ -199,8 +215,12 @@ class TacendumConnection internal constructor(
   }
 
   internal fun finish(cause: Int) {
-    setDisconnected(DisconnectCause(cause))
-    destroy()
+    try {
+      setDisconnected(DisconnectCause(cause))
+      destroy()
+    } finally {
+      CallConnectionPresence.exit(this)
+    }
   }
 
   @Suppress("DEPRECATION")

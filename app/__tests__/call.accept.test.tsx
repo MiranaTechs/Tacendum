@@ -12,7 +12,7 @@ import { IncomingCallScreen } from '../src/screens/IncomingCallScreen';
 import { ThemeProvider, themeTokens } from '../src/theme';
 
 /**
- * Answering an incoming call (PLAN §7.5).
+ * Answering an incoming call.
  *
  * The three outgoing paths have always asked for the microphone and camera
  * at the moment of the call. The two accept handlers called `accept()`
@@ -37,6 +37,17 @@ async function flush(): Promise<void> {
   for (let i = 0; i < 60; i++) await Promise.resolve();
 }
 
+function deliver(peerId: string, envelope: unknown, msgId: string): void {
+  const listener = (messaging.onEnvelope as jest.Mock).mock.calls.at(
+    -1,
+  )![0] as (
+    peerId: string,
+    envelope: unknown,
+    meta: { msgId: string; ts: number },
+  ) => void;
+  listener(peerId, envelope, { msgId, ts: Date.now() });
+}
+
 /** Ring this phone with a 1:1 offer through messaging's envelope listener. */
 async function ringing(video: boolean): Promise<void> {
   jest.spyOn(messaging, 'onEnvelope');
@@ -50,14 +61,7 @@ async function ringing(video: boolean): Promise<void> {
       lastMessageAt: Date.now(),
     } as db.ChatRow);
   teardown = await calling.startCalling();
-  const listener = (messaging.onEnvelope as jest.Mock).mock.calls.at(
-    -1,
-  )![0] as (
-    peerId: string,
-    envelope: unknown,
-    meta: { msgId: string; ts: number },
-  ) => void;
-  listener(
+  deliver(
     PEER,
     {
       tcm: 'call.offer',
@@ -66,7 +70,7 @@ async function ringing(video: boolean): Promise<void> {
       vid: video,
       exp: Date.now() + 60_000,
     },
-    { msgId: '01HQMSG000000000000000000C', ts: Date.now() },
+    '01HQMSG000000000000000000C',
   );
   await flush();
   await calling.callController().whenIdle();
@@ -135,6 +139,17 @@ describe('acceptIncomingCall asks for permissions FIRST', () => {
     expect(calling.callController().state.call?.video).toBe(false);
   });
 
+  it('does not answer when the microphone prompt is cancelled', async () => {
+    await ringing(false);
+    jest.mocked(native.requestPermissions).mockRejectedValueOnce(
+      Object.assign(new Error(), { code: 'permission_cancelled' }),
+    );
+
+    await expect(calling.acceptIncomingCall(false)).resolves.toMatchObject({ ok: false, video: false });
+    expect(native.requestPermissions).toHaveBeenCalledWith(false);
+    expect(native.createAnswer).not.toHaveBeenCalled();
+  });
+
   it('declines, with a reason, when the microphone is refused — a silent call is not an answer', async () => {
     await ringing(false);
     (native.requestPermissions as jest.Mock).mockResolvedValueOnce({
@@ -194,6 +209,45 @@ describe('acceptIncomingCall asks for permissions FIRST', () => {
     expect(native.createAnswer).not.toHaveBeenCalled();
     expect(sent).not.toHaveBeenCalled();
   });
+
+  it.each(['granted', 'denied'] as const)(
+    'leaves the next caller ringing when the first caller’s microphone request returns %s',
+    async mic => {
+      await ringing(false);
+      let release!: () => void;
+      (native.requestPermissions as jest.Mock).mockImplementationOnce(
+        () =>
+          new Promise(resolve => {
+            release = () => resolve({ camera: 'denied', mic });
+          }),
+      );
+      const accepting = calling.acceptIncomingCall(false);
+      await flush();
+      expect(native.requestPermissions).toHaveBeenCalledWith(false);
+
+      deliver(PEER, { tcm: 'call.end', cid: CID, r: 'cancelled' }, '01J0000000000000000000000D');
+      const next = { cid: '01J0000000000000000000000W', peer: '01J0000000000000000000000V' };
+      deliver(next.peer, {
+        tcm: 'call.offer', cid: next.cid, sdp: OFFER_SDP, vid: false,
+        exp: Date.now() + 60_000,
+      }, '01J0000000000000000000000E');
+      await calling.callController().whenIdle();
+      expect(calling.callController().state).toMatchObject({
+        name: 'incoming_ringing', call: { cid: next.cid, peerId: next.peer },
+      });
+      const sent = messaging.sendCallEnvelope as jest.Mock;
+      sent.mockClear();
+
+      release();
+      await accepting;
+
+      expect(calling.callController().state).toMatchObject({
+        name: 'incoming_ringing', call: { cid: next.cid, peerId: next.peer },
+      });
+      expect(native.createAnswer).not.toHaveBeenCalled();
+      expect(sent).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('the screen reads the camera itself when nobody tells it', () => {

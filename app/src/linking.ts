@@ -16,20 +16,19 @@ import { DEVICE_SLOT_CLASS, type DeviceSlotClass } from './deviceNoun';
 // THE NONCE'S RANDOMNESS (the proof pass, 2026-10-08 — a shipped defect
 // since 1.1 (33)): the `ulid` package's default generator looks for
 // `globalThis.crypto`, which Hermes does not provide (no polyfill is
-// installed, on purpose — PLAN §7 rule 1 forbids a JS-side RNG), so every
+// installed, on purpose — the app's crypto rules forbid a JS-side RNG), so every
 // unlink, revoke and dissolve threw `ULIDError PRNG_DETECT` before any
 // request left: the roster screen showed the LINK refusal for an unlink, a
 // lost tablet's slot could never be freed, and the downgrade removed the
 // email and then failed on the dissolve, every retry. Jest never saw it
 // because Node has crypto. The nonce now comes from msgid's ULID factory
 // over the NATIVE RNG (SecRandomCopyBytes through tacendum-crypto): the
-// same source every message id already uses, and the one PLAN §7 allows.
+// same source every message id already uses, and the one the crypto rules allow.
 import { nextMsgId } from './msgid';
 // The cached account-level read every identifier surface renders from
 // (accountsUsername.getIdentifierState): every roster change this module
 // lands — a link completed on either side, a member* notice applied, a
-// revocation — changes what that read would answer (the gate pass,
-// 2026-10-08: a new iPad that read the state just before linking kept
+// revocation — changes what that read would answer (a new iPad that read the state just before linking kept
 // "verify an email first" for the cache's life). Call-time use only; the
 // import cycle through accounts.ts is inert (accounts.ts says the same).
 import { invalidateIdentifierState } from './accountsUsername';
@@ -619,7 +618,7 @@ export class OffererCeremony {
         ...(groupedServerSide ? {} : { offererClass: localDeviceClass() }),
       });
       this.init = init;
-      // NOTHING is recorded locally at init (the gate pass, 2026-10-08): the
+      // NOTHING is recorded locally at init: the
       // group the server named becomes local truth only when the acceptance
       // is VERIFIED (`completeOffererLink` stores it), exactly as before this
       // train. A row written here outlived an abandoned ceremony, and when

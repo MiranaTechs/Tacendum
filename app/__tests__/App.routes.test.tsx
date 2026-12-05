@@ -55,7 +55,6 @@ const FIXTURES: Record<Route['name'], Route> = {
   register: { name: 'register' },
   chats: { name: 'chats' },
   calls: { name: 'calls' },
-  attention: { name: 'attention' },
   newChat: { name: 'newChat' },
   newRoom: { name: 'newRoom' },
   thread: { name: 'thread', peerId: PEER },
@@ -112,6 +111,18 @@ test('a route name with no case is REJECTED by the same predicate — the falsif
 });
 
 describe('origins: Back returns to the surface a person actually came from', () => {
+  test('a thread opened from Calls pops to calls; from Chats or with no origin, to chats', () => {
+    expect(backDestination({ name: 'thread', peerId: PEER, from: 'calls' })).toEqual({
+      name: 'calls',
+    });
+    expect(backDestination({ name: 'thread', peerId: PEER, from: 'chats' })).toEqual({
+      name: 'chats',
+    });
+    expect(backDestination({ name: 'thread', peerId: PEER })).toEqual({
+      name: 'chats',
+    });
+  });
+
   test('a profile opened from Calls pops to calls; from Chats, to chats', () => {
     expect(backDestination({ name: 'profile', from: 'calls' })).toEqual({
       name: 'calls',
@@ -222,6 +233,6 @@ describe('origins: Back returns to the surface a person actually came from', () 
     // `visibleSurface.ts` classifies by route NAME, so the 23-name matrix
     // must not have moved. Its own suite proves the cells; this proves the
     // count — a new name added here would have to register in eleven places.
-    expect(NAMES).toHaveLength(24);
+    expect(NAMES).toHaveLength(23);
   });
 });

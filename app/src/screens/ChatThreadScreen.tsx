@@ -2,6 +2,7 @@ import React, {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -15,7 +16,6 @@ import {
   findNodeHandle,
   FlatList,
   Image,
-  Keyboard,
   Linking,
   Platform,
   Pressable,
@@ -29,10 +29,6 @@ import {
   type ViewToken,
 } from 'react-native';
 import { BLOCK_COPY as BLOCK, disappearLabel } from '../blocking';
-import { AI_WRITING_INPUT_MAX, type AiWritingAction, type AiWritingResult } from '../aiWriting';
-import { generateWriting, getWritingRevision } from '../aiWritingService';
-import { maskWritingMentions, sameWritingDraft, type WritingDraftSnapshot } from '../aiWritingDraft';
-import { WritingAssistant } from '../ui/WritingAssistant';
 import { CallLogRow } from '../components/CallLogRow';
 import {
   CameraGlyph,
@@ -63,17 +59,18 @@ import {
   type RecordingResult,
 } from 'tacendum-audio';
 import { clearMissedCallNotices, useCallState } from '../call';
+import { CALL_REFUSAL, type CallStartRefusal } from '../callRefusalCopy';
 import * as db from '../db';
 import { DEVICE_NOUN } from '../deviceNoun';
+import { session } from '../session';
 import {
   clearFocusedConversation,
   setFocusedConversation,
 } from '../messageSound';
 import {
   VOICE_MAX_SECONDS,
-  // THE detail reader , envelope.ts's own: the round pass
-  // and the disclosure both ask IT what a body's full answer is, and this
-  // screen never re-parses rendered text for one.
+  // THE detail reader, envelope.ts's own: the bubble asks IT what a body's
+  // full answer is, and this screen never re-parses rendered text for one.
   detailText,
   displayText,
   encodeEnvelope,
@@ -99,11 +96,6 @@ import { useKeyboardInset } from '../keyboardInset';
 import { linkRuns } from '../linkRuns';
 import { groupDeliveryNotice, messaging } from '../messaging';
 import { personName, personRef, sanitizeDisplayName, shortId } from '../person';
-import {
-  STREAM_EXPIRY_MS,
-  streamEdits,
-  type StreamEditOverlay,
-} from '../streamEdits';
 import { createTypingSignaler, TYPING_EXPIRY_MS } from '../typing';
 import {
   SAFETY_COPY,
@@ -131,10 +123,12 @@ import { TickGlyph } from '../ui/TickGlyph';
 import {
   InlineError,
   InlineNotice,
+  OutlineButton,
   RuledLabel,
   ScreenHeader,
   TextAction,
 } from '../ui/primitives';
+import { LEGACY_AGENTS_COPY } from '../ui/LegacyAgentsSection';
 import { QuietRoom } from '../ui/QuietRoom';
 import { RoomMark } from '../ui/RoomMark';
 // The membership fold: the header's people count folds
@@ -148,36 +142,13 @@ import { foldRoster, GROUP_MAX_MEMBERS } from '@tacendum/shared/group-fold';
 import { smallGroupCallParticipantCap } from '@tacendum/shared';
 import { CallPicker } from '../ui/CallPicker';
 import { CALL_CAP_COPY } from './GroupCallScreen';
-// The approval card: derived at render time from the
-// `approvals` table exactly as call chips derive from call_log — never a
-// messages row. The deadline helper is shared so the screen's answer path
-// and the card's grey-out read one clock arithmetic.
-import {
-  APPROVAL_KIND_COPY,
-  ApprovalCard,
-  approvalDeadline,
-} from '../ui/ApprovalCard';
 import { AgentBadge } from '../ui/AgentBadge';
 import { tileName } from '../ui/CallTile';
-import { DetailDisclosure } from '../ui/DetailDisclosure';
 import {
   ReactionDetails,
 } from '../ui/ReactionDetails';
-import { AGENT_COPY } from '../machine';
-import {
-  buildSecondOpinionDraft,
-  eligibleSecondOpinionTargetIds,
-  selectedSecondOpinionTargetsAreCurrent,
-  type SecondOpinionAgentFact,
-} from '../secondOpinion';
-// ROUNDS : the join is a PURE function over the built list
-// plus a resolver, so the whole priority order is testable without a screen.
-import {
-  ROUND_COPY,
-  roomAnchorKey,
-  roundHeaderTestID,
-  rowKey,
-} from '../rounds';
+import { disconnectMachine, stopSharing } from '../legacyAgents';
+import { AGENT_TAG } from '../agentTag';
 // The thread's own modules : the stylesheet
 // and the pure algebra this screen reads but no longer holds. The direction
 // is one-way — styles ← constants ← format ← items — and nothing under
@@ -206,7 +177,6 @@ import {
 } from '../thread/types';
 import {
   aiSenderOf,
-  approvalPlaceholderRow,
   buildItems,
   callPlaceholderRow,
   threadKey,
@@ -266,13 +236,9 @@ import {
 // edits .
 export { roomEventSentence };
 
-/** Quote context never carries request bytes or work metadata into a memo. */
-type ApprovalQuote = Pick<db.ApprovalRow, 'peerId' | 'q' | 'kind'>;
-
 interface Props {
   peerId: string;
-  /** A route from the attention inbox lands on this exact durable request. */
-  focusedApprovalQ?: string;
+  coveredByCall?: boolean;
   onBack: () => void;
   onOpenPeerProfile: () => void;
   onOpenPhoto: (msgId: string, direction: 'in' | 'out') => void;
@@ -281,11 +247,9 @@ interface Props {
    * wherever calling is not wired yet — the button simply is not offered,
    * which is better than one that does nothing.
    */
-  onStartCall?: (kind: 'audio' | 'video') => void;
+  onStartCall?: (kind: 'audio' | 'video') => void | Promise<CallStartRefusal | null>;
   /**
-   * Open the room's profile when `peerId` names a room.
-   * Optional on onStartCall's argument: absent, the header is inert rather
-   * than opening a two-person profile over a twelve-person roster.
+   * Opens a Room profile instead of a 1:1 profile. Without it, the header is inert.
    */
   onOpenGroupProfile?: () => void;
   /**
@@ -295,13 +259,16 @@ interface Props {
    * else. Optional for the same reason `onStartCall` is: absent, the room
    * header offers no call button rather than one that does nothing.
    */
-  onStartRoomCall?: (others: readonly string[], kind: 'audio' | 'video') => void;
+  onStartRoomCall?: (
+    others: readonly string[],
+    kind: 'audio' | 'video',
+  ) => void | Promise<CallStartRefusal | null>;
   /**
    * The list this thread was opened from, which is where Back returns
    * (App.tsx `backDestination` reads the same route field). Only the back
    * control's spoken name reads it. Absent means the Rooms list.
    */
-  from?: 'chats' | 'calls' | 'attention';
+  from?: 'chats' | 'calls';
 }
 
 /** People-facing copy. A raw exception must never reach the screen. */
@@ -309,7 +276,6 @@ const COPY = {
   /** The back control names the list it returns to, by that list's title. */
   backToRooms: 'Back to Rooms',
   backToCalls: 'Back to Calls',
-  backToAttention: 'Back to Needs attention',
   /** The composer's "+" opens photos, the camera, documents and location —
    * it is not a photo button. */
   attach: 'Attach',
@@ -416,8 +382,6 @@ const COPY = {
   // prevent.
   roomBlocked: `Someone in this room is blocked on this ${DEVICE_NOUN}. You can read, but nothing sends until you unblock them or leave.`,
   roomNotIn: 'You aren’t in this room any more, so nothing sends here.',
-  secondOpinionUnavailable:
-    'The selected agent is no longer available for this room. Review the room’s agent access before sending.',
   /** The outsider tag: a message from someone the roster says is out
    * renders visibly tagged and attributed — never as a member's bubble,
    * never silently dropped. Some of these are honest words from someone who
@@ -436,29 +400,6 @@ const COPY = {
    * roster, so their roster changes also sit unreviewed. */
   roomSkipOwner:
     'They run this room, so changes to who’s in it also wait until you review.',
-  /**
-   * THE PRE-CONSENT TEACHING LINE. The consent refusal gates DELIVERY, server-side, which
-   * is exactly right — and invisible: a runtime test showed a second human
-   * staring at unanswered @mentions of an agent that never heard them, with
-   * no hint why. This one quiet LOCAL line (no envelope, no announcement —
-   * consent announcements stay decision-time) says what this device knows and
-   * points at the choice. Undecided and refused get their own sentence,
-   * because "you haven't chosen" and "you chose not to" are different
-   * truths.
-   *
-   * HEDGED, deliberately: the line reads this
-   * client's LOCAL record, which the code knowingly lets drift —
-   * setRoomConsent writes the server edge FIRST and swallows a failed local
-   * write ("the edge stands; only this client's local record is poorer"),
-   * and another device of this account keeps its own record. So 'undecided'
-   * here can coexist with a live edge, and there is no route to ask the
-   * server. The copy therefore claims likelihood, never verified
-   * non-delivery.
-   */
-  roomConsentUndecided: (name: string) =>
-    `${name} likely can’t hear you here — you haven’t chosen whether to share with it on this ${DEVICE_NOUN}. The choice is in this room’s settings.`,
-  roomConsentRefused: (name: string) =>
-    `${name} shouldn’t be able to hear you here — you chose not to share with it. You can change that in this room’s settings.`,
   /**
    * Mentions inside a reply are OUT OF SCOPE, deliberately (the mentions
    * contract): ReplyEnvelope also carries `text`, and composing the two
@@ -525,6 +466,7 @@ function FileContent({
   out: boolean;
   onRetry(): void;
 }): React.JSX.Element {
+  const [previewRefused, setPreviewRefused] = useState(false);
   const state = attachment?.state ?? 'pending';
   const shownName = safeFileName(name);
   // TRUTH OVER CLAIM. `size` is the sender's word; once the bytes are here,
@@ -540,12 +482,20 @@ function FileContent({
   const open = () => {
     if (state === 'failed') return onRetry();
     if (state !== 'ready') return;
-    // Bytes loaded ON TAP, not held in list state — a thread of documents
-    // must not keep every document in memory to scroll.
+    // Read bytes on tap and present them only in the originating workspace.
+    const epoch = session.epoch;
     void (async () => {
       const row = await db.getAttachment(msgId, direction).catch(() => null);
-      if (row?.dataB64) {
-        await previewFile(row.dataB64, shownName).catch(() => undefined);
+      if (row?.dataB64 && session.epoch === epoch) {
+        try {
+          await previewFile(row.dataB64, shownName);
+          if (session.epoch === epoch) setPreviewRefused(false);
+        } catch {
+          if (session.epoch === epoch) {
+            setPreviewRefused(true);
+            AccessibilityInfo.announceForAccessibilityWithOptions('Tap to retry', { queue: true });
+          }
+        }
       }
     })();
   };
@@ -554,7 +504,7 @@ function FileContent({
       onPress={open}
       accessibilityRole="button"
       accessibilityLabel={`Document, ${shownName}, ${formatBytes(shownSize)}${
-        state === 'ready' ? '' : state === 'failed' ? ', tap to retry' : ', downloading'
+        state === 'failed' || previewRefused ? ', tap to retry' : state === 'ready' ? '' : ', downloading'
       }`}
       style={{ flexDirection: 'row', alignItems: 'center', gap: 10, minWidth: 0 }}
     >
@@ -564,10 +514,10 @@ function FileContent({
           {shownName}
         </Text>
         <Text style={[t.type.compactBody, { color: sub }]}>
-          {state === 'ready'
-            ? formatBytes(shownSize)
-            : state === 'failed'
-              ? 'Tap to retry'
+          {state === 'failed' || previewRefused
+            ? 'Tap to retry'
+            : state === 'ready'
+              ? formatBytes(shownSize)
               : 'Downloading…'}
         </Text>
       </View>
@@ -774,7 +724,7 @@ function CallLogChip({
   onRedial,
 }: {
   call: db.CallLogRow;
-  onRedial(kind: 'audio' | 'video'): void;
+  onRedial: ((kind: 'audio' | 'video') => void) | undefined;
 }): React.JSX.Element {
   return (
     <CallLogRow
@@ -792,80 +742,6 @@ function CallLogChip({
   );
 }
 
-/** Facts that can enable a second-opinion target. This deliberately starts
- * from current structured AI state; machine_peers contributes ownership and
- * room attribution only after that intersection, because it is historical. */
-async function secondOpinionFactsForFold(
-  fold: ReturnType<typeof foldRoster>,
-  selfId: string,
-  machines: ReadonlySet<string>,
-  markers: ReadonlySet<string>,
-  knownConsents?: ReadonlyMap<string, db.AgentConsentState>,
-): Promise<SecondOpinionAgentFact[]> {
-  // The ordinary room send path is read-only when ANY folded member is
-  // blocked or has an unaccepted identity change. Do not invite a review the
-  // same path is guaranteed to refuse.
-  if (
-    fold.members.some(
-      id =>
-        id !== selfId &&
-        (messaging.isPeerBlocked(id) || messaging.isBlockedLocally(id)),
-    )
-  ) {
-    return [];
-  }
-  const current = new Map(
-    (await db.listAiAgentStates(Date.now())).map(state => [state.peerId, state]),
-  );
-  const possible = fold.members.filter(id => id !== selfId && current.has(id));
-  return Promise.all(
-    possible.map(async peerId => ({
-      peerId,
-      inRoom: true,
-      recognizedInRoom:
-        fold.classes[peerId] === 'integration' ||
-        machines.has(peerId) ||
-        markers.has(peerId),
-      tasksConfigured: current.get(peerId)?.capabilities?.tasks === true,
-      owned: machines.has(peerId),
-      consent: machines.has(peerId)
-        ? ('undecided' as const)
-        : (knownConsents?.get(peerId) ??
-          (await db
-            .getAgentConsent(peerId)
-            .catch(() => 'undecided' as const))),
-    })),
-  );
-}
-
-async function currentSecondOpinionTargetIds(
-  roomId: string,
-  sourceAuthorId: string,
-): Promise<string[]> {
-  const [group, profile] = await Promise.all([db.getGroup(roomId), db.loadProfile()]);
-  if (!group || !profile) return [];
-  const slots = await db.listGroupMemberSlots(roomId);
-  const fold = foldRoster(group.ownerId, slots);
-  if (!fold.members.includes(profile.userId)) return [];
-  const [machineIds, markerIds] = await Promise.all([
-    db.listMachinePeers(),
-    db.listRoomAgentAuthorIds(roomId),
-  ]);
-  const facts = await secondOpinionFactsForFold(
-    fold,
-    profile.userId,
-    new Set(machineIds),
-    new Set(markerIds),
-  );
-  return eligibleSecondOpinionTargetIds(sourceAuthorId, facts);
-}
-
-interface SecondOpinionReviewState {
-  peerId: string;
-  sourceMsgId: string;
-  sourceAuthorId: string;
-}
-
 /**
  * One conversation. Everything that could have been a floating overlay is
  * attached to the thing it belongs to instead: the reaction rail sits under
@@ -874,7 +750,7 @@ interface SecondOpinionReviewState {
  */
 export function ChatThreadScreen({
   peerId,
-  focusedApprovalQ,
+  coveredByCall = false,
   onBack,
   onOpenPeerProfile,
   onOpenPhoto,
@@ -885,14 +761,10 @@ export function ChatThreadScreen({
 }: Props) {
   const t = useTheme();
   const styles = stylesFor(t);
-  // Back goes where the thread came from (a Calls row, the Needs attention
-  // inbox, or the Rooms list), so the chevron's spoken name says which.
+  // Back goes where the thread came from (a Calls row or the Rooms list), so
+  // the chevron's spoken name says which.
   const threadBackLabel =
-    openedFrom === 'calls'
-      ? COPY.backToCalls
-      : openedFrom === 'attention'
-        ? COPY.backToAttention
-        : COPY.backToRooms;
+    openedFrom === 'calls' ? COPY.backToCalls : COPY.backToRooms;
   // The window's HEIGHT is still the right vertical bound for the panels'
   // maxHeight caps below: every pane spans the window's full height under
   // this shell, so "a banner may take a third of the glass" is a fact about
@@ -952,10 +824,6 @@ export function ChatThreadScreen({
   /** Who is typing here right now: id → wall-clock expiry. In memory only —
    * typing state must never touch the database. */
   const [typists, setTypists] = useState<Map<string, number>>(new Map());
-  /** Repaint counter for the stream overlay: bumped by the store's
-   * signal and by the fade timer below. The overlays themselves live in
-   * streamEdits — memory only, like typists; never the database. */
-  const [streamTick, setStreamTick] = useState(0);
   const groupRef = useRef<db.GroupRow | null>(null);
   const groupKnownRef = useRef(false);
   /** How many people the folded roster says are in this room (me included),
@@ -969,33 +837,24 @@ export function ChatThreadScreen({
   >(new Map());
   /** The machine record: ids the SERVER confirmed as this account's
    * machines, for the AI badge. Loaded on refresh, identity-preserved so the
-   * rows' memo survives the requery storm. Never fed by message content —
-   * see machine.ts for the rule. */
+   * rows' memo survives the requery storm. Never fed by message content. */
   const [machinePeers, setMachinePeers] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   /** Members whose legs fan-out is skipping over an unaccepted identity
    * change — the loud, named, non-pausing banner. */
   const [roomSkipped, setRoomSkipped] = useState<string[]>([]);
-  /** The pre-consent teaching line's subject: one agent
-   * member this account has NOT consented to, with its state — or null when
-   * every nameable non-owned agent is consented (or none exists). */
-  const [consentHint, setConsentHint] = useState<{
-    agentId: string;
-    state: 'undecided' | 'refused';
-  } | null>(null);
   /** The FOLDED members of this room (me included), for the mention picker —
    * the same fold the header count and the send path act on, never a
    * slot count and never a guess. Empty for a 1:1. */
   const [roomMembers, setRoomMembers] = useState<string[]>([]);
-  /** Current, source-backed agent facts for the second-opinion composer.
-   * Empty until the room fold, capability snapshots and consent reads agree. */
-  const [secondOpinionFacts, setSecondOpinionFacts] = useState<
-    SecondOpinionAgentFact[]
-  >([]);
-  /** A prepared request remains local/editable until the ordinary Send tap. */
-  const [secondOpinionReview, setSecondOpinionReview] =
-    useState<SecondOpinionReviewState | null>(null);
+  /** This room's AI agents (messaging.roomAgentIdsFor), read with the
+   * roster: never offered as a mention or a call participant. */
+  const [roomAgents, setRoomAgents] = useState<ReadonlySet<string>>(new Set());
+  /** Whether the last read of `roomAgents` worked. A failed read is not "no
+   * agents": while it stands, nobody is offered as a mention or a call
+   * participant (the count in the header keeps the last answer). */
+  const [roomAgentsKnown, setRoomAgentsKnown] = useState(false);
   /** Mentions the composer is carrying, validated against the draft before
    * every use (see liveMentionChips — the model's own doctrine). */
   const [mentionChips, setMentionChips] = useState<MentionChip[]>([]);
@@ -1035,28 +894,7 @@ export function ChatThreadScreen({
   const [fanoutFailures, setFanoutFailures] = useState<
     Map<string, { failed: number; total: number }>
   >(new Map());
-  const writingRevision = useRef(0);
-  const writingAbort = useRef<AbortController | null>(null);
-  const writingCandidate = useRef<{
-    source: WritingDraftSnapshot;
-    result: { text: string; chips: MentionChip[] };
-  } | null>(null);
-  const [writingUndo, setWritingUndo] = useState<{
-    before: WritingDraftSnapshot;
-    after: WritingDraftSnapshot;
-  } | null>(null);
-  const retireWriting = useCallback(() => {
-    writingRevision.current += 1;
-    writingAbort.current?.abort();
-    writingAbort.current = null;
-    writingCandidate.current = null;
-    setWritingUndo(null);
-  }, []);
-  const [draft, setDraftValue] = useState('');
-  const setDraft = useCallback((next: React.SetStateAction<string>) => {
-    retireWriting();
-    setDraftValue(next);
-  }, [retireWriting]);
+  const [draft, setDraft] = useState('');
   const [sendError, setSendError] = useState<SendError | null>(null);
   const [sendingPhoto, setSendingPhoto] = useState(false);
   /** Retained bytes of a photo that failed to send, so retry is one tap. */
@@ -1084,6 +922,19 @@ export function ChatThreadScreen({
   const [blocked, setBlocked] = useState(messaging.isPeerBlocked(peerId));
   /** This device blocks this person — their own settled decision. */
   const [peerBlocked, setPeerBlocked] = useState(false);
+  /**
+   * The record that makes this one-to-one contact an AI agent here, if any
+   * (messaging.recognisedAgentSource: a machine this device recorded, one a
+   * linked device recorded, or a live sharing grant). Nothing new is sent to
+   * such an account, so its conversation is read-only: no composer, no
+   * calls, no send actions, with a footer for its record. Re-read on every
+   * notify, so a withdrawn grant gives the composer back. A guess — a tag, a
+   * saved prompt — never sets it.
+   */
+  const [agentSource, setAgentSource] = useState(() =>
+    messaging.recognisedAgentSource(peerId),
+  );
+  const sendsNothing = agentSource !== undefined;
   /** The lock-screen mirror is out of step with the block list. Durable-seeded, re-read on every notify, and rendered VISIBLY —
    * the thread is a block/unblock entry point, and its person is exactly the
    * one a stale mirror lies about. */
@@ -1100,21 +951,19 @@ export function ChatThreadScreen({
   const [drawer, setDrawerValue] = useState<Drawer>('none');
   const setDrawer = useCallback((next: React.SetStateAction<Drawer>) => {
     const value = typeof next === 'function' ? next(drawerRef.current) : next;
-    if (value !== drawerRef.current) retireWriting();
     drawerRef.current = value;
     setDrawerValue(value);
-  }, [retireWriting]);
+  }, []);
   const [railFor, setRailFor] = useState<db.MessageRow | null>(null);
   const [railIntent, setRailIntent] = useState<RailIntent>('react');
   /** Replying to, or rewriting, an existing message. Null while composing
    * something new. */
   const [pending, setPendingValue] = useState<Pending | null>(null);
   const setPending = useCallback((next: React.SetStateAction<Pending | null>) => {
-    retireWriting();
     const value = typeof next === 'function' ? next(pendingRef.current) : next;
     pendingRef.current = value;
     setPendingValue(value);
-  }, [retireWriting]);
+  }, []);
   /** Shown after accepting an identity change: accepting is not verifying. */
   const [acceptedNotice, setAcceptedNotice] = useState(false);
   /** Mirrors `atBottom` for rendering — a ref cannot drive the jump control. */
@@ -1123,28 +972,10 @@ export function ChatThreadScreen({
   const reduceMotion = useReduceMotion();
   const listRef = useRef<FlatList<ThreadItem>>(null);
   const [calls, setCalls] = useState<db.CallLogRow[]>([]);
-  // Approvals, derived into the timeline like calls.
-  // `approvalNow` is the once-a-second clock READING the cards render their
-  // countdown from — a reading, never state: remove the tick and every card
-  // stays truthful, just less specific (the CallTile silentMs discipline).
-  const [approvals, setApprovals] = useState<db.ApprovalRow[]>([]);
-  const [approvalsLoaded, setApprovalsLoaded] = useState(false);
-  const [approvalNow, setApprovalNow] = useState(() => Date.now());
-  /** Which approval's answer is in flight (busy buttons), by `q`. */
-  const [approvalBusy, setApprovalBusy] = useState<string | null>(null);
-  /** The SYNCHRONOUS double-tap guard: a second tap must find the first
-   * already holding the id, before any await yields. The store's
-   * conditional settle is the second defence; the CLI spine's burned id is
-   * the third — the card relies on neither. */
-  const inFlightApprovals = useRef<Set<string>>(new Set());
   const peerIdRef = useRef(peerId);
   peerIdRef.current = peerId;
   // The previous peer's chips must not survive even one frame of a switch.
   useEffect(() => setCalls([]), [peerId]);
-  useEffect(() => {
-    setApprovals([]);
-    setApprovalsLoaded(false);
-  }, [peerId]);
   // A call that just ended belongs at the bottom of this very thread.
   const liveCall = useCallState();
   const scrollOffset = useRef(0);
@@ -1186,9 +1017,6 @@ export function ChatThreadScreen({
    * never loops. */
   const scrollRetried = useRef<number | null>(null);
   const scrollRetryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  /** The attention route is a one-shot landing, even when a db notification
-   * requeries the same rows while the person is reading the card. */
-  const focusedApprovalSpent = useRef<string | null>(null);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reactionsRef = useRef<Map<string, db.ReactionRow[]>>(new Map());
   const rowsRef = useRef<db.MessageRow[]>([]);
@@ -1223,12 +1051,6 @@ export function ChatThreadScreen({
   /** Read by the pick/remove callbacks, which must not re-arm per keystroke. */
   const mentionChipsRef = useRef<MentionChip[]>([]);
   const mentionCaretRef = useRef<number | null>(null);
-  const secondOpinionReviewRef = useRef<SecondOpinionReviewState | null>(null);
-  /** Prevent two same-frame Send taps from passing the async revalidation. */
-  const secondOpinionSending = useRef(false);
-  /** Invalidates a delayed room/capability/consent read on switch or unmount. */
-  const secondOpinionGeneration = useRef(0);
-  const screenLive = useRef(true);
   /** Read by the system-back handler, which is registered once and must see
    * what is open at the moment of the press, not at subscription. */
   const callPickerRef = useRef<'audio' | 'video' | null>(null);
@@ -1246,7 +1068,6 @@ export function ChatThreadScreen({
   pendingRef.current = pending;
   mentionChipsRef.current = mentionChips;
   mentionCaretRef.current = mentionCaret;
-  secondOpinionReviewRef.current = secondOpinionReview;
   callPickerRef.current = callPicker;
   safetyOpenRef.current = safetyOpen;
   drawerRef.current = drawer;
@@ -1254,15 +1075,6 @@ export function ChatThreadScreen({
   findQueryRef.current = findQuery;
   photoReviewRef.current = photoReview;
   rowsRef.current = rows;
-
-  useEffect(() => {
-    screenLive.current = true;
-    secondOpinionGeneration.current += 1;
-    return () => {
-      screenLive.current = false;
-      secondOpinionGeneration.current += 1;
-    };
-  }, [peerId]);
 
   useEffect(() => {
     railForRef.current = railFor;
@@ -1283,7 +1095,7 @@ export function ChatThreadScreen({
    * throws, so there is nothing to catch here.
    */
   useEffect(() => {
-    if (!appActive) return;
+    if (!appActive || coveredByCall) return;
     // Rooms send no read receipts. The RULE lives in
     // `sendReadReceipt` itself — the seam consults the same anchor and
     // refuses a room id no matter who calls it — so this gate is
@@ -1295,7 +1107,7 @@ export function ChatThreadScreen({
     // which runs for rooms unchanged.
     if (!groupKnown || group !== null) return;
     void messaging.sendReadReceipt(peerId);
-  }, [peerId, rows, groupKnown, group, appActive]);
+  }, [peerId, rows, groupKnown, group, appActive, coveredByCall]);
 
   const liveCallName = liveCall.name;
   useEffect(() => {
@@ -1313,11 +1125,8 @@ export function ChatThreadScreen({
       if (peerIdRef.current !== peerId) return;
       setChat(row);
     });
-    // ONE profile read per refresh — the room branch below reuses this same
-    // promise for its selfId (a remediation: it used to issue a
-    // second db.loadProfile on every debounced refresh).
-    const profile = db.loadProfile();
-    quiet(profile, setMe);
+    // ONE profile read per refresh.
+    quiet(db.loadProfile(), setMe);
     // Room or 1:1 is the anchor's answer, not a guess from the id's shape.
     // The name map rides the same read so a refresh costs rooms one extra
     // query and a 1:1 none. Guarded by the peer the query was asked about,
@@ -1326,70 +1135,19 @@ export function ChatThreadScreen({
       db.getGroup(peerId).then(async g => {
         const slots = g ? await db.listGroupMemberSlots(peerId) : null;
         const fold = g && slots ? foldRoster(g.ownerId, slots) : null;
-        // The pre-consent teaching line: the same
-        // choice-set the consent surface computes — (roster class ∨ marker) ∧
-        // not mine ∧ not me — read against this account's own decision
-        // record. LOCAL reads only; nothing is ever asked of the server.
-        let hint: { agentId: string; state: 'undecided' | 'refused' } | null =
-          null;
-        let opinionFacts: SecondOpinionAgentFact[] = [];
-        if (g && fold) {
-          const selfId = (await profile)?.userId;
-          const machines = new Set(await db.listMachinePeers().catch(() => []));
-          const markers = new Set(
-            await db.listRoomAgentAuthorIds(peerId).catch(() => []),
-          );
-          const candidates = fold.members.filter(
-            id =>
-              id !== selfId &&
-              !machines.has(id) &&
-              (fold.classes[id] === 'integration' || markers.has(id)),
-          );
-          const consents = new Map<string, db.AgentConsentState>();
-          await Promise.all(
-            candidates.map(async id => {
-              consents.set(
-                id,
-                await db
-                  .getAgentConsent(id)
-                  .catch(() => 'undecided' as const),
-              );
-            }),
-          );
-          let refused: string | null = null;
-          for (const id of candidates) {
-            const state = consents.get(id) ?? 'undecided';
-            if (state === 'undecided') {
-              // The actionable state wins the slot: an unmade choice.
-              hint = { agentId: id, state: 'undecided' };
-              break;
-            }
-            if (state === 'refused' && refused === null) refused = id;
-          }
-          if (hint === null && refused !== null) {
-            hint = { agentId: refused, state: 'refused' };
-          }
-          if (selfId) {
-            opinionFacts = await secondOpinionFactsForFold(
-              fold,
-              selfId,
-              machines,
-              markers,
-              consents,
-            );
-          }
-        }
         return {
           g,
           chats: g ? await db.listChats() : null,
           // The header's people count rides the same read: the folded
           // roster, the one answer the send path also acts on.
           fold,
-          hint,
-          opinionFacts,
+          // Null when it cannot be read: never taken for "no agents".
+          agents: g
+            ? await messaging.roomAgentIdsFor(peerId).catch(() => null)
+            : new Set<string>(),
         };
       }),
-      ({ g, chats, fold, hint, opinionFacts }) => {
+      ({ g, chats, fold, agents }) => {
         if (peerIdRef.current !== peerId) return;
         setGroup(g);
         setGroupKnown(true);
@@ -1397,9 +1155,9 @@ export function ChatThreadScreen({
         // the two can never disagree about who is in this room.
         setMemberCount(fold ? fold.members.length : null);
         setRoomMembers(fold ? [...fold.members] : []);
+        if (agents !== null) setRoomAgents(agents);
+        setRoomAgentsKnown(agents !== null);
         setRoomSkipped(g ? messaging.skippedInRoom(peerId) : []);
-        setConsentHint(hint);
-        setSecondOpinionFacts(opinionFacts);
         if (chats) {
           const next = new Map(
             chats.map(c => [
@@ -1437,17 +1195,6 @@ export function ChatThreadScreen({
     quiet(db.listCallLog(peerId), log => {
       if (peerIdRef.current !== peerId) return;
       setCalls(log.filter(c => c.state === 'ended').reverse());
-    });
-    // Guarded by the peer the query was asked about, like the call log. The
-    // read is also the store's maintenance pass (local lapse, redaction,
-    // retention) — `Date.now()` here is the moving clock every deadline
-    // comparison shares. The cards' countdown base moves with it so a
-    // thread reopened after a night in a pocket wakes on the present.
-    quiet(db.listApprovals(peerId, Date.now()), list => {
-      if (peerIdRef.current !== peerId) return;
-      setApprovals(list);
-      setApprovalsLoaded(true);
-      setApprovalNow(Date.now());
     });
     // The machine record, for the AI badge. Same-valued sets keep
     // their identity, exactly like the name map above, so `isAgentId` stays
@@ -1548,6 +1295,10 @@ export function ChatThreadScreen({
     });
     const nowBlocked = messaging.isPeerBlocked(peerId);
     setBlocked(nowBlocked);
+    const nowAgent = messaging.recognisedAgentSource(peerId);
+    setAgentSource(nowAgent);
+    // Nothing on a read-only conversation's rail can be sent.
+    if (nowAgent !== undefined) setRailFor(null);
     // A conversation with sending paused offers nothing to react to.
     if (nowBlocked) setRailFor(null);
     // The database, not messaging's Set: the Set is enforcement-only and is
@@ -1564,21 +1315,24 @@ export function ChatThreadScreen({
     setMirrorStale(messaging.isBlockNotificationMirrorStale());
   }, [peerId]);
 
-  // Opening the thread is the moment these messages become visible, so it is
-  // the moment inbound rows start their clock — and the moment anything
-  // already past its time should be gone before it is drawn.
+  // Only the visible thread starts inbound clocks. Already-due rows are
+  // removed even when the call covers the thread.
+  const sweepThread = useCallback(() => coveredByCall
+    ? messaging.sweepDisappearing()
+    : messaging.sweepDisappearing(peerId), [coveredByCall, peerId]);
+
   useEffect(() => {
-    void messaging.sweepDisappearing(peerId);
-  }, [peerId]);
+    quiet(sweepThread());
+  }, [sweepThread]);
 
   // Opening a conversation clears that peer's missed-call notices.
   // Repeat when the app becomes active: a call can be missed while this
   // thread remains open in the background. This handles 1:1 calls only;
   // the coordinator does not post missed-call notices for room sessions.
   useEffect(() => {
-    if (!appActive) return;
+    if (!appActive || coveredByCall) return;
     void clearMissedCallNotices(peerId);
-  }, [peerId, appActive]);
+  }, [peerId, appActive, coveredByCall]);
 
   // Foreground as state: the read-receipt effect above keys
   // on `appActive`, so a message that arrived while the phone was pocketed —
@@ -1596,13 +1350,13 @@ export function ChatThreadScreen({
       if (!active) setPhotoReview(discardReview());
       if (!active) return;
       quiet(
-        messaging.sweepDisappearing(peerId).then(() => {
+        sweepThread().then(() => {
           if (peerIdRef.current === peerId) refresh();
         }),
       );
     });
     return () => sub.remove();
-  }, [peerId, refresh]);
+  }, [peerId, refresh, sweepThread]);
 
   /** The soonest expiry among the rows on glass, or Infinity for none. A
    * number, so an unchanged deadline across a requery is not a new one. */
@@ -1628,7 +1382,7 @@ export function ChatThreadScreen({
     const timer = setTimeout(
       () => {
         quiet(
-          messaging.sweepDisappearing(peerId).then(() => {
+          sweepThread().then(() => {
             if (peerIdRef.current === peerId) refresh();
           }),
         );
@@ -1636,7 +1390,7 @@ export function ChatThreadScreen({
       Math.max(0, nextExpiry - Date.now()) + 50,
     );
     return () => clearTimeout(timer);
-  }, [nextExpiry, peerId, refresh]);
+  }, [nextExpiry, peerId, refresh, sweepThread]);
 
   useEffect(() => {
     refresh();
@@ -1712,46 +1466,6 @@ export function ChatThreadScreen({
     });
   }, [rows, peerId]);
 
-  // The stream overlay: repaint whenever the store changes. The store
-  // outlives this screen (messaging writes it whether or not a thread is
-  // open), so the subscription is the whole wiring — no per-thread reset is
-  // needed because `overlays` below is derived, never accumulated.
-  useEffect(() => streamEdits.subscribe(() => setStreamTick(tick => tick + 1)), []);
-
-  /** msgId → the snapshot currently painted over that inbound bubble.
-   * Derived fresh from the store on every requery and on every store
-   * signal; rooms get none by design (v1 is 1:1 only, and messaging's
-   * apply predicate already refuses room rows — the empty map here is the
-   * render-side statement of the same fact). */
-  const overlays = useMemo(() => {
-    void streamTick; // the store's change signal; the map reads the store
-    const map = new Map<string, StreamEditOverlay>();
-    if (group !== null) return map;
-    for (const row of rows) {
-      if (row.direction !== 'in' || row.deletedAt) continue;
-      const overlay = streamEdits.get(peerId, row.msgId);
-      if (overlay) map.set(row.msgId, overlay);
-    }
-    return map;
-  }, [rows, peerId, group, streamTick]);
-
-  useEffect(() => {
-    // The fade, on the typists-expiry pattern: one timer aimed at the
-    // soonest overlay's STREAM_EXPIRY_MS mark, bumping the tick so the
-    // bubble reverts to durable truth on its own — a dead stream must not
-    // freeze a half-sentence on screen.
-    if (overlays.size === 0) return;
-    let soonest = Infinity;
-    for (const overlay of overlays.values()) {
-      soonest = Math.min(soonest, overlay.at + STREAM_EXPIRY_MS);
-    }
-    const timer = setTimeout(
-      () => setStreamTick(tick => tick + 1),
-      Math.max(0, soonest - Date.now()) + 50,
-    );
-    return () => clearTimeout(timer);
-  }, [overlays]);
-
   // A different conversation is a different scroll position and a different
   // draft: nothing about the last one may leak into this one.
   useEffect(() => {
@@ -1777,10 +1491,6 @@ export function ChatThreadScreen({
     if (scrollRetryTimer.current) clearTimeout(scrollRetryTimer.current);
     if (flashTimer.current) clearTimeout(flashTimer.current);
     setFlashKey(null);
-    // And every open full answer: the keys are `${msgId}:${direction}` and
-    // msgIds are PEER-CHOSEN, so a key carried across a peer switch could
-    // open a different conversation's bubble on arrival.
-    setExpandedDetails(new Set());
     // Back to "not answered": the previous thread's roomness must not gate —
     // or ungate — this one's receipts for even one render.
     setGroup(null);
@@ -1790,10 +1500,8 @@ export function ChatThreadScreen({
     // The previous room's people must not be offerable in this one, and its
     // chips must not survive into a draft they no longer describe.
     setRoomMembers([]);
-    setSecondOpinionFacts([]);
-    setSecondOpinionReview(null);
-    secondOpinionReviewRef.current = null;
-    secondOpinionSending.current = false;
+    setRoomAgents(new Set());
+    setRoomAgentsKnown(false);
     setMentionChips([]);
     setSavedMentionBinding(null);
     setMentionCaret(null);
@@ -1820,7 +1528,16 @@ export function ChatThreadScreen({
 
   // What is new in the chat list is measured against this stamp; the thread is
   // the only place that can honestly write it.
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (coveredByCall) return;
+    // Focus describes the committed screen. Register before passive sweeps
+    // and receipts run, and clear as soon as the call takes the screen.
+    setFocusedConversation(peerId);
+    setUnreadWindow(null);
+    setDividerVisible(true);
+    dividerScrolled.current = false;
+    anchoredToEnd.current = true;
+    atBottom.current = true;
     // The stamp this open OVERWRITES is read first, once: the unread divider
     // stands against it, and every later read of the chat row — the
     // debounced refresh on each receipt — answers with this open's own
@@ -1848,18 +1565,12 @@ export function ChatThreadScreen({
     // once per open, not on unmount (the close writes the stamp for THIS
     // device's list; the account-level fact is "it was read", already sent).
     void messaging.syncThreadRead(peerId);
-    // The message chime's "on screen" register (messageSound.ts): a message
-    // for THIS conversation makes no sound while it is open — reading it is
-    // the announcement. The same mount that writes the opened stamp, because
-    // that is the one honest statement of "this thread is up"; `peerId` is
-    // the group id for a room, which is the key the chime compares.
-    setFocusedConversation(peerId);
     return () => {
       closed = true;
       clearFocusedConversation(peerId);
       quiet(db.markChatOpened(peerId, Date.now()));
     };
-  }, [peerId]);
+  }, [peerId, coveredByCall]);
 
   useEffect(() => {
     draftLoaded.current = false;
@@ -1949,11 +1660,37 @@ export function ChatThreadScreen({
    * The folded head count as words ("3 people"), or null while the roster
    * read is in flight. The header says "Group" alone rather than a number it
    * has not folded — a guessed count over a roster would be the tell.
+   * Members this room holds as AI agents are counted apart, as the room's
+   * own screen counts them: "2 people · 1 AI agent". `roomPeopleSpoken` is
+   * the same count with a comma, for the header's spoken label.
    */
+  const roomAgentCount = isRoom
+    ? roomMembers.filter(id => id !== me?.userId && roomAgents.has(id)).length
+    : 0;
+  const roomHumans =
+    isRoom && memberCount !== null ? memberCount - roomAgentCount : null;
+  const roomAgentPart =
+    roomAgentCount === 0
+      ? null
+      : roomAgentCount === 1
+        ? '1 AI agent'
+        : `${roomAgentCount} AI agents`;
+  const roomHumanPart =
+    roomHumans === null
+      ? null
+      : `${roomHumans} ${roomHumans === 1 ? 'person' : 'people'}`;
   const roomPeople =
-    isRoom && memberCount !== null
-      ? `${memberCount} ${memberCount === 1 ? 'person' : 'people'}`
-      : null;
+    roomHumanPart === null
+      ? null
+      : roomAgentPart === null
+        ? roomHumanPart
+        : `${roomHumanPart} · ${roomAgentPart}`;
+  const roomPeopleSpoken =
+    roomHumanPart === null
+      ? null
+      : roomAgentPart === null
+        ? roomHumanPart
+        : `${roomHumanPart}, ${roomAgentPart}`;
   /**
    * The label for an AUTHENTICATED author id: my names
    * for people, from my own chats — never a payload field, never bubble
@@ -2005,8 +1742,6 @@ export function ChatThreadScreen({
       ),
     [isRoom, roomMembers, me?.userId, nameFor],
   );
-  const writingMentionNames = useRef(eligibleMentionNames);
-  writingMentionNames.current = eligibleMentionNames;
 
   useEffect(() => {
     const saved = savedMentionBinding;
@@ -2071,12 +1806,43 @@ export function ChatThreadScreen({
    * The same fold the header count and the send path act on — a call
    * placed against a slot list rather than a fold would ring somebody who
    * has left. Empty while the fold is still in flight, which is what keeps
-   * the button from dialling a room it has not read yet.
+   * the button from dialling a room it has not read yet, and empty while
+   * the room's AI agents cannot be read, so none can be dialled as a person.
    */
   const roomOthers = useMemo(
-    () => (isRoom ? roomMembers.filter(id => id !== me?.userId) : []),
-    [isRoom, roomMembers, me?.userId],
+    () =>
+      isRoom && roomAgentsKnown
+        ? roomMembers.filter(id => id !== me?.userId && !roomAgents.has(id))
+        : [],
+    [isRoom, roomAgentsKnown, roomMembers, roomAgents, me?.userId],
   );
+
+  const [callRefusal, setCallRefusal] = useState<(CallStartRefusal & { seq: number }) | null>(null);
+  const callRefusalSeq = useRef(0);
+  const startingCall = useRef(false);
+  const runCall = useCallback(async (
+    start: () => void | Promise<CallStartRefusal | null>,
+  ) => {
+    if (startingCall.current) return;
+    startingCall.current = true;
+    setCallRefusal(null);
+    try {
+      const refusal = await start();
+      if (refusal && peerIdRef.current === peerId) {
+        setCallRefusal({ ...refusal, seq: ++callRefusalSeq.current });
+      }
+    } catch {
+      if (peerIdRef.current === peerId) {
+        setCallRefusal({ message: CALL_REFUSAL.unavailable, seq: ++callRefusalSeq.current });
+      }
+    } finally {
+      startingCall.current = false;
+    }
+  }, [peerId]);
+
+  const startDirectCall = useCallback((kind: 'audio' | 'video') => {
+    if (onStartCall) void runCall(() => onStartCall(kind));
+  }, [onStartCall, runCall]);
 
   /**
    * Start a room's call, or open the picker when the room is bigger than a
@@ -2094,12 +1860,12 @@ export function ChatThreadScreen({
       const cap = smallGroupCallParticipantCap(kind === 'video');
       // +1 for this device: the cap counts everyone on the call.
       if (roomOthers.length + 1 <= cap) {
-        onStartRoomCall(roomOthers, kind);
+        void runCall(() => onStartRoomCall(roomOthers, kind));
         return;
       }
       setCallPicker(kind);
     },
-    [onStartRoomCall, roomOthers],
+    [onStartRoomCall, roomOthers, runCall],
   );
 
   /** Whether the room header offers call buttons at all: a wired callback and
@@ -2127,14 +1893,13 @@ export function ChatThreadScreen({
   const changeDraft = useCallback(
     (next: string) => {
       const prev = draftRef.current;
-      if (drawerRef.current === 'writing') setDrawer('none');
       setSavedMentionBinding(null);
       setMentionChips(chips => shiftMentionChips(prev, next, chips));
       setMentionCaret(caretAfterEdit(prev, next));
       setDraft(next);
       typingSignaler.onDraftChange(next.trim().length > 0);
     },
-    [typingSignaler, setDraft, setDrawer],
+    [typingSignaler, setDraft],
   );
 
   /** The input's own selection events refine the inferred caret — a tap into
@@ -2161,27 +1926,15 @@ export function ChatThreadScreen({
    * person is reading, so matching anything else would feel broken.
    */
   const mentionChoices = useMemo(() => {
-    if (!isRoom || pending !== null) return [];
+    if (!isRoom || pending !== null || !roomAgentsKnown) return [];
     // The schema caps `who`; the picker stops offering at the same line so
     // compose-strict refusal stays unreachable from this UI.
     if (liveChips.length >= GROUP_MAX_MEMBERS) return [];
     const at = mentionQueryAt(draft, mentionCaret, liveChips);
     if (at === null) return [];
     const needle = at.query.toLowerCase();
-    const reviewTargets = secondOpinionReview
-      ? new Set(
-          eligibleSecondOpinionTargetIds(
-            secondOpinionReview.sourceAuthorId,
-            secondOpinionFacts,
-          ),
-        )
-      : null;
     return roomMembers
-      .filter(
-        id =>
-          id !== me?.userId &&
-          (reviewTargets === null || reviewTargets.has(id)),
-      )
+      .filter(id => id !== me?.userId && !roomAgents.has(id))
       .map(id => {
         // The disc gets the raw stored name, not nameFor's resolved label:
         // a monogram sliced from the label's id-fragment fallback reads
@@ -2201,15 +1954,15 @@ export function ChatThreadScreen({
   }, [
     isRoom,
     pending,
+    roomAgentsKnown,
     liveChips,
     draft,
     mentionCaret,
     roomMembers,
+    roomAgents,
     me?.userId,
     names,
     nameFor,
-    secondOpinionReview,
-    secondOpinionFacts,
   ]);
 
   /** Choosing someone replaces the @-query with `@Name ` and records the
@@ -2263,89 +2016,6 @@ export function ChatThreadScreen({
     setMentionCaret(chip.start);
   }, [setDraft]);
 
-  /** Current targets for one agent answer. The source is removed in the
-   * model, so an agent can never be asked to trigger itself. */
-  const secondOpinionTargetsFor = useCallback(
-    (sourceAuthorId: string): string[] =>
-      eligibleSecondOpinionTargetIds(sourceAuthorId, secondOpinionFacts),
-    [secondOpinionFacts],
-  );
-
-  /** Turn an existing agent answer into a local, editable mention draft.
-   * This performs no send; the ordinary composer Send remains confirmation. */
-  const startSecondOpinion = useCallback(
-    (row: db.MessageRow) => {
-      const sourceAuthorId = row.authorId;
-      if (
-        !isRoom ||
-        sourceAuthorId == null ||
-        row.direction !== 'in' ||
-        row.deletedAt != null ||
-        row.sharedBy != null ||
-        row.outsider === 1 ||
-        !roomMembers.includes(sourceAuthorId) ||
-        (row.ai !== 1 && !machinePeers.has(sourceAuthorId)) ||
-        draftRef.current.trim() !== '' ||
-        pendingRef.current !== null ||
-        secondOpinionReviewRef.current !== null ||
-        photoReviewRef.current.kind !== 'none'
-      ) {
-        return;
-      }
-      const ids = secondOpinionTargetsFor(sourceAuthorId);
-      const built = buildSecondOpinionDraft(
-        ids.map(id => ({ peerId: id, name: nameFor(id) })),
-        row.body,
-      );
-      if (built === null) return;
-      const review: SecondOpinionReviewState = {
-        peerId,
-        sourceMsgId: row.msgId,
-        sourceAuthorId,
-      };
-      // Refs move with the state in the same tick, closing rapid-tap seams.
-      secondOpinionReviewRef.current = review;
-      draftRef.current = built.draft;
-      mentionChipsRef.current = built.chips;
-      setSecondOpinionReview(review);
-      setDraft(built.draft);
-      setMentionChips(built.chips);
-      setMentionCaret(built.draft.length);
-      setRailFor(null);
-      setDrawer('none');
-      setSendError(null);
-    },
-    [setDraft, setDrawer,
-      isRoom,
-      roomMembers,
-      machinePeers,
-      secondOpinionTargetsFor,
-      nameFor,
-      peerId,
-    ],
-  );
-
-  const cancelSecondOpinion = useCallback(() => {
-    const review = secondOpinionReviewRef.current;
-    if (
-      review === null ||
-      review.peerId !== peerIdRef.current ||
-      secondOpinionSending.current
-    ) {
-      return;
-    }
-    typingSignaler.stop();
-    secondOpinionReviewRef.current = null;
-    draftRef.current = '';
-    mentionChipsRef.current = [];
-    setSecondOpinionReview(null);
-    setDraft('');
-    setMentionChips([]);
-    setMentionCaret(null);
-    setSendError(null);
-    quiet(db.setDraft(peerId, ''));
-  }, [setDraft, peerId, typingSignaler]);
-
   /**
    * The fingerprint is thousands of iterations of native work, so it must not
    * run on every incoming message — but it does not exist until a session
@@ -2396,30 +2066,9 @@ export function ChatThreadScreen({
     return map;
   }, [rows]);
 
-  // Approval requests live outside messages. Resolve only this peer's
-  // inbound requests, and keep them out of message/round author algebra.
-  const approvalsByWire = useMemo(() => {
-    const map = new Map<string, ApprovalQuote>();
-    if (group === null) {
-      for (const approval of approvals) {
-        if (approval.peerId === peerId) {
-          // A memoized answer may outlive payload redaction on the request.
-          // Give it only the fixed context and navigation identity it needs.
-          map.set(approval.wireMsgId, {
-            peerId: approval.peerId,
-            q: approval.q,
-            kind: approval.kind,
-          });
-        }
-      }
-    }
-    return map;
-  }, [approvals, group, peerId]);
-
   const quotedFor = useCallback(
-    // Narrower than ThreadItem on purpose: the round pass asks the SAME
-    // resolver about a row it has not built an item for yet, and a second
-    // copy of this arithmetic could drift from the shared calculation.
+    // Narrower than ThreadItem on purpose: it reads only the row and its
+    // parsed body, so any caller holding those two can ask it.
     ({ row, envelope }: Pick<ThreadItem, 'row' | 'envelope'>):
       | db.MessageRow
       | undefined => {
@@ -2431,63 +2080,6 @@ export function ChatThreadScreen({
     },
     [byKey],
   );
-
-  /**
-   * THE ROUND'S REF ARM : which stored row an answer
-   * answers, as a list key — or null when it answers nothing this phone
-   * holds.
-   *
-   * The ref is MATCHED AGAINST ROWS, never trusted as a label, which is what
-   * makes the round key authenticated rather than sender-chosen: the row it
-   * resolves to has a sender the ratchet already vouched for.
-   *
-   * TWO ARMS, because a room ref and a 1:1 ref are different things. A ROOM
-   * ref names its author outright (`${authorId}.${m}`), so the side comes from
-   * the author — `rounds.ts:roomAnchorKey`. Resolving a room ref through
-   * `ofs` instead looks right on the OWNER's phone, where the human turn is an
-   * out row, and silently misses on every other member's, where the same turn
-   * is inbound; the arm then degrades to the window arm with every owner-side
-   * test still green. A 1:1 ref carries no author, so it keeps `quotedFor` —
-   * the same resolver the quote box uses, asked once.
-   */
-  const roundAnchorKey = useCallback(
-    (row: db.MessageRow, envelope: Envelope | null): string | null => {
-      if (envelope?.tcm !== 'reply') return null;
-      if (group !== null) {
-        const key = roomAnchorKey(envelope.ref, me?.userId ?? null);
-        return key !== null && byKey.has(key) ? key : null;
-      }
-      const anchor = quotedFor({ row, envelope });
-      return anchor ? rowKey(anchor.msgId, anchor.direction) : null;
-    },
-    [group, me?.userId, byKey, quotedFor],
-  );
-
-  /** Membership in a round, asked of the same rule the badge asks . */
-  const roundAiSender = useCallback(
-    (row: db.MessageRow): boolean =>
-      aiSenderOf(row, { inRoom: group !== null, isAgentId, peerIsAgent }),
-    [group, isAgentId, peerIsAgent],
-  );
-
-  /**
-   * Which rows have their FULL ANSWER open, by `${msgId}:${direction}`
-   * . Held on the SCREEN, not inside the disclosure:
-   * a thread requeries on every receipt, reaction and download tick, and
-   * state inside the row would close every open detail each time one landed.
-   * A Set, so the memo comparator is one `has` per row.
-   */
-  const [expandedDetails, setExpandedDetails] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  const onToggleDetail = useCallback((row: db.MessageRow) => {
-    const key = rowKey(row.msgId, row.direction);
-    setExpandedDetails(current => {
-      const next = new Set(current);
-      if (!next.delete(key)) next.add(key);
-      return next;
-    });
-  }, []);
 
   // The chip must show what the row says NOW: the peer can retract or rewrite
   // the message being answered while the composer holds it. Dropping a
@@ -2543,20 +2135,15 @@ export function ChatThreadScreen({
     // Calls take their place in the timeline by start time. They are SYSTEM
     // rows in the grouping sense — full-width, no clock, transparent to
     // direction runs — exactly like screenshot and timer notices below.
-    // Approvals ride the identical scheme, placed by their frame's ts.
     const merged: {
       m?: db.MessageRow;
       c?: db.CallLogRow;
-      a?: db.ApprovalRow;
       ts: number;
     }[] = [
       ...rows.map(m => ({ m, ts: m.ts })),
       ...calls.map(c => ({ c, ts: c.startedAt })),
-      ...approvals.map(a => ({ a, ts: a.ts })),
     ].sort((x, y) => x.ts - y.ts);
-    const mergedRows = merged.map(
-      e => e.m ?? (e.c ? callPlaceholderRow(e.c) : approvalPlaceholderRow(e.a!)),
-    );
+    const mergedRows = merged.map(e => e.m ?? callPlaceholderRow(e.c!));
     // Parse ONCE per row per data change. Keyed by the row's identity and
     // checked against its body: a requery returns fresh row objects with
     // the same words, and those are not parsed again. Rebuilt from the
@@ -2579,16 +2166,10 @@ export function ChatThreadScreen({
     return buildItems(
       mergedRows,
       merged.map(e => e.c),
-      merged.map(e => e.a),
       envelopes,
       unreadWindow,
-      { aiSender: roundAiSender, anchorKey: roundAnchorKey },
     );
-    // The two round callbacks are memoised on what they read (the room
-    // anchor, my id, the row map, the machine record), so a requery that
-    // changes none of those leaves this memo's identity alone — which is
-    // what keeps a tick from remounting every row (ChatThread.scrollpin).
-  }, [rows, calls, approvals, unreadWindow, roundAiSender, roundAnchorKey]);
+  }, [rows, calls, unreadWindow]);
 
   /** The items as of this render, for handlers that must not re-identify on
    * every requery (a tapped quote resolves its index at tap time). */
@@ -2638,32 +2219,6 @@ export function ChatThreadScreen({
     [],
   );
 
-  useEffect(() => {
-    if (!focusedApprovalQ) {
-      focusedApprovalSpent.current = null;
-      return;
-    }
-    const focusKey = `${peerId}\u0000${focusedApprovalQ}`;
-    if (focusedApprovalSpent.current === focusKey) return;
-    const index = items.findIndex(
-      item =>
-        item.approval?.peerId === peerId &&
-        item.approval.q === focusedApprovalQ,
-    );
-    // The approvals query answers asynchronously. Leave the request unspent
-    // until its exact row exists so the next render can land on it.
-    if (index < 0) return;
-    focusedApprovalSpent.current = focusKey;
-    // Explicit navigation outranks both ordinary bottom anchoring and the
-    // unread-divider landing; neither may move the requested card away on
-    // the next content-size callback.
-    dividerScrolled.current = true;
-    anchoredToEnd.current = false;
-    atBottom.current = false;
-    setShowJump(true);
-    scrollToRow(index, 0.5, !reduceMotion);
-  }, [focusedApprovalQ, items, peerId, reduceMotion, scrollToRow]);
-
   /**
    * A tapped quote goes to the message it quotes: scroll it to the middle of
    * the view and give it the neutral highlight for a moment (your own words
@@ -2676,12 +2231,7 @@ export function ChatThreadScreen({
       const index = itemsRef.current.findIndex(
         it =>
           it.divider == null &&
-          // A round header is a synthetic item too, and its placeholder's
-          // msgId is built from a peer-chosen one — so it is excluded by
-          // KIND here, exactly as the other placeholders are.
-          it.round == null &&
           !it.call &&
-          !it.approval &&
           it.row.msgId === target.msgId &&
           it.row.direction === target.direction,
       );
@@ -2696,23 +2246,6 @@ export function ChatThreadScreen({
         flashTimer.current = null;
         setFlashKey(current => (current === key ? null : current));
       }, QUOTE_FLASH_MS);
-    },
-    [reduceMotion, scrollToRow],
-  );
-
-  const revealQuotedApproval = useCallback(
-    (target: ApprovalQuote) => {
-      const index = itemsRef.current.findIndex(
-        item =>
-          item.approval?.peerId === target.peerId &&
-          item.approval.q === target.q,
-      );
-      if (index < 0) return;
-      dividerScrolled.current = true;
-      anchoredToEnd.current = false;
-      atBottom.current = false;
-      setShowJump(true);
-      scrollToRow(index, 0.5, !reduceMotion);
     },
     [reduceMotion, scrollToRow],
   );
@@ -2821,93 +2354,6 @@ export function ChatThreadScreen({
     [],
   );
 
-  // The countdown tick: once a second, only while a stored-pending approval
-  // is on screen. The tick updates a CLOCK READING the cards derive from —
-  // stopping it never wedges a card in "pending", because the store's
-  // read-time maintenance and the answer path check the same arithmetic.
-  const anyPendingApproval = approvals.some(a => a.state === 'pending');
-  useEffect(() => {
-    if (!anyPendingApproval) return;
-    const tick = setInterval(() => setApprovalNow(Date.now()), 1000);
-    return () => clearInterval(tick);
-  }, [anyPendingApproval]);
-
-  /**
-   * AUTO-SCROLL ATTRIBUTION: what caused the render
-   * that is about to resize the list?
-   *
-   * Reported from the phone: long-press a bubble to copy or reply and the
-   * screen yanks to the end mid-press — the context menu never opens. The
-   * chain: the approval countdown tick (`approvalNow`, once a second while a
-   * card is pending) or a stream-overlay repaint (`streamTick`, every
-   * snapshot while a reply streams) re-renders the thread; when the repaint
-   * changes the content height by even a point (a countdown label re-wrapping
-   * the card header, the overlay's snapshot growing the bubble),
-   * `onContentSizeChange` fires and — pinned or still `anchoredToEnd` —
-   * called `scrollToEnd`, which cancels the in-progress gesture.
-   *
-   * Standard chat UX, stated as the rule the handler below enforces: a TICK
-   * is never a reason to move the list. Auto-scroll follows CONTENT — new
-   * rows, attachment metadata resizing a bubble, reactions — and only while
-   * the person is pinned at (or anchored to) the bottom. So each render is
-   * attributed here, synchronously, before its commit can fire the resize
-   * callback: a render that changed a clock reading but no content marks the
-   * next resize as tick-born, and the handler refuses to scroll on it. The
-   * flag self-heals on the next content render, and `jumpToLatest` /
-   * `onLayout` re-pinning are untouched — this suppresses exactly one thing,
-   * the scroll nobody asked for.
-   *
-   * A ref written during render, deliberately: an effect would run AFTER
-   * paint, losing the race against the very `onContentSizeChange` it exists
-   * to attribute.
-   */
-  const tickOnlyRepaint = useRef(false);
-  const scrollAttribution = useRef<{
-    items: ThreadItem[] | null;
-    attachments: unknown;
-    reactions: unknown;
-    approvalNow: number;
-    streamTick: number;
-    expandedDetails: ReadonlySet<string> | null;
-  }>({
-    items: null,
-    attachments: null,
-    reactions: null,
-    approvalNow: 0,
-    streamTick: 0,
-    expandedDetails: null,
-  });
-  {
-    const prev = scrollAttribution.current;
-    const contentChanged =
-      prev.items !== items ||
-      prev.attachments !== attachments ||
-      prev.reactions !== reactions;
-    const tickChanged =
-      prev.approvalNow !== approvalNow ||
-      prev.streamTick !== streamTick ||
-      // OPENING A FULL ANSWER is the same class as a tick, and the sharpest
-      // case of it : the disclosure grows the bubble by
-      // hundreds of points, fires this resize, and — pinned — would scroll
-      // the list to the end away from the very words the person just asked
-      // to read. Nothing arrived; a row already on glass got taller.
-      (prev.expandedDetails !== null &&
-        prev.expandedDetails !== expandedDetails);
-    // Content wins a mixed render: a genuinely new row while pinned scrolls
-    // even when a tick rode the same commit.
-    tickOnlyRepaint.current = tickChanged && !contentChanged;
-    scrollAttribution.current = {
-      items,
-      attachments,
-      reactions,
-      approvalNow,
-      streamTick,
-      expandedDetails,
-    };
-  }
-
-
-
   const showError = useCallback(
     (
       err: unknown,
@@ -2937,58 +2383,6 @@ export function ChatThreadScreen({
       setSendError({ ...sendErrorFor(err, kind, COPY), seq: errorSeq.current });
     },
     [isRoom],
-  );
-
-  /** Re-read the approvals slice alone — an answer must repaint its card
-   * without waiting on the debounced full refresh. */
-  const reloadApprovals = useCallback(() => {
-    quiet(db.listApprovals(peerId, Date.now()), list => {
-      if (peerIdRef.current !== peerId) return;
-      setApprovals(list);
-      setApprovalsLoaded(true);
-      setApprovalNow(Date.now());
-    });
-  }, [peerId]);
-
-  /**
-   * Answer one approval: the answer is an
-   * ORDINARY reply — `ref` = the request's wire msgId, text = the verb —
-   * through the existing send path. Zero new crypto call sites, zero new
-   * wire kinds; the CLI consumes it on its already-tested channel.
-   *
-   * Ordering is the contract: the card flips to `answered` only AFTER the
-   * outbox row exists (sendReply resolves), and the store's settle is
-   * conditional on pending-and-inside-the-deadline, so neither a double-tap
-   * nor a race can produce a second answer. A tap that finds the deadline
-   * already passed is refused LOCALLY — the lapse is recorded and nothing
-   * reaches the wire; the machine's own deny-by-timeout is the record of
-   * what settled there.
-   */
-  const answerApproval = useCallback(
-    async (a: db.ApprovalRow, verb: string) => {
-      // Synchronous, before any await: the double-tap's second landing.
-      if (inFlightApprovals.current.has(a.q)) return;
-      if (a.state !== 'pending') return;
-      if (Date.now() >= approvalDeadline(a)) {
-        await db.lapseApproval(peerId, a.q).catch(() => false);
-        reloadApprovals();
-        return;
-      }
-      inFlightApprovals.current.add(a.q);
-      setApprovalBusy(a.q);
-      try {
-        await messaging.sendReply(peerId, a.wireMsgId, 'in', verb);
-        // Only now does the stored state move: the outbox row exists.
-        await db.settleApproval(peerId, a.q, verb, Date.now());
-      } catch (err) {
-        showError(err, 'text');
-      } finally {
-        inFlightApprovals.current.delete(a.q);
-        setApprovalBusy(current => (current === a.q ? null : current));
-      }
-      reloadApprovals();
-    },
-    [peerId, reloadApprovals, showError],
   );
 
   const jumpToFirstNew = useCallback(() => {
@@ -3094,12 +2488,6 @@ export function ChatThreadScreen({
         return;
       }
     }
-    // A resize born of a CLOCK — the approval countdown tick, a stream
-    // overlay repaint — never scrolls, pinned or not: a tick mid-long-press
-    // was cancelling the gesture (the attribution block above holds the
-    // whole story). Content renders reset the flag, so the next genuine row
-    // or bubble resize scrolls exactly as before.
-    if (tickOnlyRepaint.current) return;
     // Anchored OR already at the bottom. The first clause is what makes
     // opening a conversation land on its newest message however many stages
     // the content arrives in.
@@ -3109,22 +2497,11 @@ export function ChatThreadScreen({
   }, [scrollToRow]);
 
   const send = async () => {
-    const review = secondOpinionReviewRef.current;
-    if (review !== null) {
-      if (secondOpinionSending.current) return;
-      secondOpinionSending.current = true;
-    }
-    const releaseSecondOpinionSend = (): void => {
-      if (review !== null) secondOpinionSending.current = false;
-    };
     // Composing ends the moment the person taps send, success or failure —
     // before any await, so the stop precedes the message on the wire.
     typingSignaler.stop();
     const text = draft.trim();
-    if (!text) {
-      releaseSecondOpinionSend();
-      return;
-    }
+    if (!text) return;
     // The chips this send will honour — validated against the draft NOW, so
     // a token the person edited into plain text sends as the plain text they
     // can see, never as a mention of whoever used to stand there.
@@ -3140,53 +2517,7 @@ export function ChatThreadScreen({
         settings: false,
         seq: errorSeq.current,
       });
-      releaseSecondOpinionSend();
       return;
-    }
-    if (review !== null) {
-      const selected = [...new Set(chips.map(chip => chip.id))];
-      const generation = secondOpinionGeneration.current;
-      let source: db.MessageRow | null = null;
-      let eligible: string[] = [];
-      try {
-        [source, eligible] = await Promise.all([
-          db.getMessage(review.sourceMsgId, 'in'),
-          currentSecondOpinionTargetIds(peerId, review.sourceAuthorId),
-        ]);
-      } catch {
-        // The same truthful result as a changed capability/consent fact: this
-        // phone could not confirm the reviewed target, so nothing sends.
-      }
-      const stillHere =
-        screenLive.current &&
-        secondOpinionGeneration.current === generation &&
-        peerIdRef.current === peerId &&
-        secondOpinionReviewRef.current === review;
-      if (!stillHere) {
-        releaseSecondOpinionSend();
-        return;
-      }
-      const now = Date.now();
-      const sourceStillHere =
-        source !== null &&
-        source.peerId === peerId &&
-        source.authorId === review.sourceAuthorId &&
-        source.deletedAt == null &&
-        (source.expiresAt == null || source.expiresAt > now) &&
-        source.sharedBy == null;
-      if (
-        !sourceStillHere ||
-        !selectedSecondOpinionTargetsAreCurrent(selected, eligible)
-      ) {
-        errorSeq.current += 1;
-        setSendError({
-          message: COPY.secondOpinionUnavailable,
-          settings: false,
-          seq: errorSeq.current,
-        });
-        releaseSecondOpinionSend();
-        return;
-      }
     }
     // Your own message is always worth following to.
     anchoredToEnd.current = true;
@@ -3199,7 +2530,6 @@ export function ChatThreadScreen({
       row.deletedAt == null && (row.expiresAt == null || row.expiresAt > Date.now())
     )) {
       cancelPending();
-      releaseSecondOpinionSend();
       return;
     }
     setSavedMentionBinding(null);
@@ -3246,10 +2576,6 @@ export function ChatThreadScreen({
       } else {
         await messaging.sendText(peerId, text);
       }
-      if (review !== null) {
-        secondOpinionReviewRef.current = null;
-        setSecondOpinionReview(null);
-      }
       setAcceptedNotice(false);
       refresh();
     } catch (err) {
@@ -3283,8 +2609,6 @@ export function ChatThreadScreen({
       } else {
         showError(err, action?.kind === 'edit' ? 'edit' : 'text');
       }
-    } finally {
-      releaseSecondOpinionSend();
     }
   };
 
@@ -3581,12 +2905,15 @@ export function ChatThreadScreen({
       const key = `${row.msgId}:out`;
       if (retrying.current.has(key)) return;
       retrying.current.add(key);
+      const sameSession = session.captureIdentity();
+      const isCurrent = () => sameSession() && peerIdRef.current === peerId;
       try {
         setSendError(null);
         const envelope = parseEnvelope(row.body);
         try {
           if (envelope?.tcm === 'image') {
             const att = await db.getAttachment(row.msgId, 'out');
+            if (!isCurrent()) return;
             if (!att?.dataB64) throw new Error('photo unreadable');
             await messaging.sendImage(
               peerId,
@@ -3595,11 +2922,9 @@ export function ChatThreadScreen({
               envelope.h,
             );
           } else if (envelope?.tcm === 'file') {
-            // NOT sendText: the else branch below resends the raw envelope
-            // JSON as ordinary words — the exact shape of the vault retry
-            // bug. The stored bytes and the pointer's own facts rebuild the
-            // send properly (a fresh blob upload, a fresh envelope).
+            // Rebuild the document pointer from its locally stored bytes.
             const att = await db.getAttachment(row.msgId, 'out');
+            if (!isCurrent()) return;
             if (!att?.dataB64) throw new Error('document unreadable');
             await messaging.sendFile(
               peerId,
@@ -3609,26 +2934,24 @@ export function ChatThreadScreen({
               envelope.mime,
             );
           } else if (envelope?.tcm === 'voice') {
-            // NOT sendText: the else branch resends the raw envelope JSON as
-            // ordinary words. Same shape as the vault bug, and as the file
-            // and location branches above.
             const att = await db.getAttachment(row.msgId, 'out');
+            if (!isCurrent()) return;
             if (!att?.dataB64) throw new Error('voice message unreadable');
             await messaging.sendVoice(peerId, att.dataB64, envelope.dur);
           } else if (envelope?.tcm === 'loc') {
             await messaging.sendLocation(peerId, envelope.lat, envelope.lng);
-          } else if (envelope?.tcm === 'mention') {
-            // NOT sendText: the else branch resends the raw envelope JSON as
-            // ordinary words — the vault retry bug's exact shape, and for a
-            // mention it would also render MY names for people on every
-            // phone in the room. The stored body is already the composed
-            // envelope; fanOut wraps it exactly as the original send did.
-            await messaging.fanOut(peerId, row.body);
           } else {
-            await messaging.sendText(peerId, row.body);
+            // Until the anchor read answers, a thread that looks direct may
+            // still be a Room. A failed read must not send its ID as a peer.
+            const room = isRoom || row.authorId != null ||
+              envelope?.tcm === 'mention' || (await db.getGroup(peerId)) !== null;
+            if (!isCurrent()) return;
+            // The stored body already holds the reply reference or mentions.
+            if (room) await messaging.fanOut(peerId, row.body);
+            else await messaging.sendText(peerId, row.body);
           }
         } catch (err) {
-          // Only the send itself may claim the send failed.
+          if (!isCurrent()) return;
           showError(
             err,
             envelope?.tcm === 'image'
@@ -3643,6 +2966,7 @@ export function ChatThreadScreen({
           );
           return;
         }
+        if (!isCurrent()) return;
         // Only once the replacement exists: a second failure must never cost
         // the person the words they were trying to send. And cleanup is its
         // own failure domain — the message is already on its way, so a db
@@ -3656,6 +2980,7 @@ export function ChatThreadScreen({
         } catch {
           // The stale failed row is residue for the next requery or restart.
         }
+        if (!isCurrent()) return;
         refresh();
         // Said once, at the moment it happens. The requery that repaints the
         // replacement announces nothing, so this cannot repeat.
@@ -3667,7 +2992,7 @@ export function ChatThreadScreen({
         retrying.current.delete(key);
       }
     },
-    [peerId, refresh, showError],
+    [isRoom, peerId, refresh, showError],
   );
 
   // --- voice recording ----------------------------------------------------
@@ -3993,125 +3318,7 @@ export function ChatThreadScreen({
     refresh();
   };
 
-  const writingEligible = appActive && draft.trim().length > 0 && draft.length <= AI_WRITING_INPUT_MAX &&
-    pending?.kind !== 'edit' && !secondOpinionReview && photoReview.kind === 'none' &&
-    !recording && !recordingIntent && voiceDraft === null;
-  const writingEligibleRef = useRef(writingEligible);
-  writingEligibleRef.current = writingEligible;
-  const writingSnapshot = useCallback((): WritingDraftSnapshot => ({
-    peerId: peerIdRef.current,
-    text: draftRef.current,
-    chips: liveMentionChips(draftRef.current, mentionChipsRef.current).map(chip => ({ ...chip })),
-    pending: pendingRef.current
-      ? `${pendingRef.current.kind}:${pendingRef.current.row.msgId}:${pendingRef.current.row.direction}`
-      : null,
-    revision: writingRevision.current,
-    providerRevision: getWritingRevision(),
-  }), []);
-  const writingSourceCurrent = useCallback((source: WritingDraftSnapshot) =>
-    screenLive.current && AppState.currentState === 'active' &&
-    sameWritingDraft(source, writingSnapshot()) &&
-    source.chips.every(chip => writingMentionNames.current.get(chip.id) === chip.name),
-  [writingSnapshot]);
-  const requestWriting = useCallback(async (
-    action: AiWritingAction, signal: AbortSignal,
-  ): Promise<AiWritingResult> => {
-    if (!writingEligibleRef.current || drawerRef.current !== 'writing') {
-      return { status: 'failed', reason: 'stale' };
-    }
-    writingAbort.current?.abort();
-    writingCandidate.current = null;
-    const controller = new AbortController();
-    writingAbort.current = controller;
-    const abort = () => controller.abort();
-    signal.addEventListener('abort', abort);
-    if (signal.aborted) controller.abort();
-    const source = writingSnapshot();
-    const masked = maskWritingMentions(source.text, source.chips);
-    try {
-      if (!masked || !writingSourceCurrent(source)) return { status: 'failed', reason: 'stale' };
-      const result = await generateWriting({ draft: masked.draft, action }, controller.signal);
-      if (controller.signal.aborted || !writingSourceCurrent(source) || drawerRef.current !== 'writing') {
-        return { status: 'failed', reason: 'stale' };
-      }
-      if (result.status === 'failed') return result;
-      // A handoff prompt belongs on the clipboard/provider side of the UI. It
-      // is never a candidate draft and can only return through the explicit
-      // pasted-reply validation path below.
-      if (result.status === 'handoff') return result;
-      const restored = masked.restore(result.text);
-      if (!restored) return { status: 'failed', reason: 'invalid_response' };
-      writingCandidate.current = { source, result: restored };
-      return { status: 'completed', text: restored.text };
-    } finally {
-      signal.removeEventListener('abort', abort);
-      if (writingAbort.current === controller) writingAbort.current = null;
-    }
-  }, [writingSnapshot, writingSourceCurrent]);
-  const reviewPastedWriting = useCallback((text: string): AiWritingResult => {
-    if (!writingEligibleRef.current || drawerRef.current !== 'writing') {
-      return { status: 'failed', reason: 'stale' };
-    }
-    writingCandidate.current = null;
-    const source = writingSnapshot();
-    const masked = maskWritingMentions(source.text, source.chips);
-    if (!masked || !writingSourceCurrent(source)) {
-      return { status: 'failed', reason: 'stale' };
-    }
-    const restored = masked.restore(text);
-    if (!restored) return { status: 'failed', reason: 'invalid_response' };
-    if (!writingSourceCurrent(source) || drawerRef.current !== 'writing') {
-      return { status: 'failed', reason: 'stale' };
-    }
-    writingCandidate.current = { source, result: restored };
-    return { status: 'completed', text: restored.text };
-  }, [writingSnapshot, writingSourceCurrent]);
-  const replaceWritingDraft = useCallback((text: string, chips: MentionChip[]) => {
-    setDraft(text);
-    draftRef.current = text;
-    setMentionChips(chips);
-    mentionChipsRef.current = chips;
-    setSavedMentionBinding(null);
-    setMentionCaret(null);
-  }, [setDraft]);
-  const useWriting = useCallback((text: string): boolean => {
-    const candidate = writingCandidate.current;
-    if (!candidate || !writingEligibleRef.current || candidate.result.text !== text || drawerRef.current !== 'writing' ||
-      !writingSourceCurrent(candidate.source)) return false;
-    replaceWritingDraft(text, candidate.result.chips);
-    setDrawer('none');
-    setWritingUndo({ before: candidate.source, after: writingSnapshot() });
-    return true;
-  }, [replaceWritingDraft, setDrawer, writingSnapshot, writingSourceCurrent]);
-  const undoWriting = useCallback(() => {
-    if (!writingUndo || !writingSourceCurrent(writingUndo.after)) {
-      setWritingUndo(null);
-      return;
-    }
-    replaceWritingDraft(writingUndo.before.text, writingUndo.before.chips);
-  }, [writingUndo, writingSourceCurrent, replaceWritingDraft]);
-  // Previews and Undo belong to this foreground visit, never to a later chat.
-  useEffect(() => {
-    retireWriting();
-    const sub = AppState.addEventListener('change', next => {
-      if (next !== 'active') {
-        retireWriting();
-        if (drawerRef.current === 'writing') setDrawer('none');
-      }
-    });
-    return () => {
-      sub.remove();
-      writingAbort.current?.abort();
-      writingCandidate.current = null;
-    };
-  }, [peerId, retireWriting, setDrawer]);
-
   const openDrawer = useCallback((next: Drawer) => {
-    if (next === 'writing') {
-      if (!writingEligibleRef.current) return;
-      Keyboard.dismiss();
-      setMentionCaret(null);
-    }
     setDrawer(current => (current === next ? 'none' : next));
   }, [setDrawer]);
 
@@ -4225,8 +3432,17 @@ export function ChatThreadScreen({
   /** The list's header: one element identity per change of what it shows,
    * so a keystroke in the composer does not hand the list a new header to
    * reconcile. */
-  const threadEmpty =
-    rowsLoaded && approvalsLoaded && rows.length === 0 && approvals.length === 0;
+  const threadEmpty = rowsLoaded && rows.length === 0;
+  /** Whether a message on screen wears the AI tag, by the same rule the
+   * rows themselves use. The tag is explained once, under the encryption
+   * rule, and only where it appears. */
+  const showsAiTag = useMemo(
+    () =>
+      rows.some(row =>
+        aiSenderOf(row, { inRoom: isRoom, isAgentId, peerIsAgent }),
+      ),
+    [rows, isRoom, isAgentId, peerIsAgent],
+  );
   const meUserId = me?.userId;
   const meDisplayName = me?.displayName;
   const meAvatar = me?.avatarB64;
@@ -4239,6 +3455,15 @@ export function ChatThreadScreen({
           marginTop={8}
           marginBottom={12}
         />
+        {showsAiTag ? (
+          <View style={styles.aiTagInfo}>
+            <InfoDisclosure
+              label="About the AI tag"
+              lines={[AGENT_TAG.info]}
+              testID="ai-tag-info"
+            />
+          </View>
+        ) : null}
         {threadEmpty ? (
           <View style={styles.emptyThread}>
             <QuietRoom
@@ -4287,6 +3512,7 @@ export function ChatThreadScreen({
     ),
     [
       threadEmpty,
+      showsAiTag,
       meUserId,
       meDisplayName,
       meAvatar,
@@ -4305,15 +3531,6 @@ export function ChatThreadScreen({
   const renderItem = useCallback(
     ({ item, index }: { item: ThreadItem; index: number }) => {
       const quoted = quotedFor(item);
-      // The same `ofs` authorship boundary as quotedFor: an approval arrived
-      // from the peer, so a ref claiming an outgoing message cannot use it.
-      // A real message (including a tombstone) always retains precedence.
-      const quotedApproval =
-        !quoted &&
-        item.envelope?.tcm === 'reply' &&
-        item.envelope.ofs !== (item.row.direction === 'out')
-          ? approvalsByWire.get(item.envelope.ref)
-          : undefined;
       // "You", or my name for them: the quoted ROW's authorship, resolved as
       // every author label is — in a room the authenticated author, in a 1:1
       // the thread's peer — never anything the reply's envelope says.
@@ -4323,33 +3540,7 @@ export function ChatThreadScreen({
           : quoted.authorId
             ? nameFor(quoted.authorId)
             : name
-        : quotedApproval
-          ? name
-          : undefined;
-      const sourceAuthorId = item.row.authorId ?? null;
-      const secondOpinionTargets = sourceAuthorId
-        ? secondOpinionTargetsFor(sourceAuthorId)
-        : [];
-      const offerSecondOpinion =
-        group !== null &&
-        sourceAuthorId !== null &&
-        roomMembers.includes(sourceAuthorId) &&
-        item.row.direction === 'in' &&
-        item.row.deletedAt == null &&
-        item.row.sharedBy == null &&
-        item.row.outsider !== 1 &&
-        (item.row.ai === 1 || machinePeers.has(sourceAuthorId)) &&
-        item.lastInGroup &&
-        displayText(item.row.body).trim().length > 0 &&
-        secondOpinionTargets.length > 0 &&
-        secondOpinionReview === null &&
-        draft.trim().length === 0 &&
-        pending === null &&
-        drawer === 'none' &&
-        photoReview.kind === 'none' &&
-        voiceDraft === null &&
-        !recording &&
-        !recordingIntent;
+        : undefined;
       return (
       <View>
         {item.newDay ? (
@@ -4377,39 +3568,13 @@ export function ChatThreadScreen({
               marginBottom={8}
             />
           </View>
-        ) : item.round ? (
-          // THE ROUND HEADER , on the unread divider's
-          // ruled geometry and ahead of every bubble path for the approval
-          // card's reason: a synthetic item must never reach MessageRow.
-          // It says only how many agents answered — never that the relay
-          // ordered, attributed or coordinated anything, because it did not.
-          <View
-            testID={roundHeaderTestID(item.round.anchorKey)}
-            accessible
-            accessibilityRole="header"
-            accessibilityLabel={ROUND_COPY.header(item.round.n)}
-          >
-            <RuledLabel
-              label={ROUND_COPY.header(item.round.n)}
-              minHeight={31}
-              marginTop={8}
-              marginBottom={8}
-            />
-          </View>
-        ) : item.approval ? (
-          // Ahead of every bubble path, like the call chip: an approval row
-          // must never reach MessageRow, whose fallback prints row.body.
-          <ApprovalCard
-            approval={item.approval}
-            now={approvalNow}
-            busy={approvalBusy === item.approval.q}
-            onAnswer={verb => void answerApproval(item.approval!, verb)}
-            testID={`approval-${item.approval.q}`}
-          />
         ) : item.call ? (
           <CallLogChip
             call={item.call}
-            onRedial={kind => onStartCall?.(kind)}
+            // A conversation that sends nothing offers no call back.
+            onRedial={sendsNothing || !groupKnown ? undefined : isRoom
+              ? roomCallOffered ? () => startRoomCall('audio') : undefined
+              : onStartCall ? startDirectCall : undefined}
           />
         ) : (
         <>
@@ -4431,6 +3596,7 @@ export function ChatThreadScreen({
           // goes to them at all. Different reasons, different copy, same
           // consequence for a bubble — every control here is outbound.
           interactionsOff={blocked || peerBlocked}
+          sendsNothing={sendsNothing}
           attachment={attachments.get(
             `${item.row.msgId}:${item.row.direction}`,
           )}
@@ -4476,18 +3642,9 @@ export function ChatThreadScreen({
           onReply={startReply}
           onEdit={startEdit}
           quoted={quoted}
-          quotedApproval={quotedApproval}
           quotedAuthor={quotedAuthor}
-          // The full answer's open/closed state lives on the SCREEN, so it
-          // survives this row's re-memo and the thread's next requery.
-          expanded={expandedDetails.has(
-            `${item.row.msgId}:${item.row.direction}`,
-          )}
-          onToggleDetail={onToggleDetail}
           onReveal={revealQuoted}
-          onRevealApproval={revealQuotedApproval}
           flashed={flashKey === `${item.row.msgId}:${item.row.direction}`}
-          overlay={overlays.get(item.row.msgId)}
         />
         {reactionDetail?.msgId === item.row.msgId &&
         reactionDetail.direction === item.row.direction &&
@@ -4519,26 +3676,6 @@ export function ChatThreadScreen({
             </View>
           );
         })() : null}
-
-        {offerSecondOpinion ? (
-          <View style={{ alignItems: 'flex-start', paddingLeft: t.space.s4 }}>
-            <Pressable
-              onPress={() => startSecondOpinion(item.row)}
-              accessibilityRole="button"
-              accessibilityLabel="Ask another agent for a second opinion on this answer"
-              testID={`second-opinion-${item.row.msgId}`}
-              style={({ pressed }) => [
-                styles.textAction,
-                { borderRadius: t.radius.button },
-                pressed && { backgroundColor: t.color.pineWash },
-              ]}
-            >
-              <Text style={[t.type.compactStrong, { color: t.color.pine }]}>
-                Ask for a second opinion
-              </Text>
-            </Pressable>
-          </View>
-        ) : null}
         </>
         )}
       </View>
@@ -4546,11 +3683,8 @@ export function ChatThreadScreen({
     },
     [
       t,
-      styles.textAction,
       name,
       revealQuoted,
-      revealQuotedApproval,
-      approvalsByWire,
       flashKey,
       paneWidth,
       reduceMotion,
@@ -4562,6 +3696,7 @@ export function ChatThreadScreen({
       me?.userId,
       blocked,
       peerBlocked,
+      sendsNothing,
       attachments,
       reactions,
       reactionDetail,
@@ -4571,9 +3706,11 @@ export function ChatThreadScreen({
       fanoutFailures,
       railFor,
       onStartCall,
-      approvalNow,
-      approvalBusy,
-      answerApproval,
+      startDirectCall,
+      startRoomCall,
+      roomCallOffered,
+      groupKnown,
+      isRoom,
       railIntent,
       toggleRail,
       onReact,
@@ -4591,21 +3728,6 @@ export function ChatThreadScreen({
       startReply,
       startEdit,
       quotedFor,
-      overlays,
-      expandedDetails,
-      onToggleDetail,
-      secondOpinionTargetsFor,
-      roomMembers,
-      machinePeers,
-      secondOpinionReview,
-      draft,
-      pending,
-      drawer,
-      photoReview.kind,
-      voiceDraft,
-      recording,
-      recordingIntent,
-      startSecondOpinion,
     ],
   );
 
@@ -4659,7 +3781,7 @@ export function ChatThreadScreen({
             // 1:1 label is unchanged.
             accessibilityLabel={
               isRoom
-                ? `${roomName}, group${roomPeople ? `, ${roomPeople}` : ''}`
+                ? `${roomName}, group${roomPeopleSpoken ? `, ${roomPeopleSpoken}` : ''}`
                 : named
                   ? `Open ${name}’s profile`
                   : 'Open their profile'
@@ -4765,7 +3887,7 @@ export function ChatThreadScreen({
 
                 Both shapes keep the onStartCall doctrine: an unwired callback
                 or an unfolded roster offers no button at all. */}
-            {(isRoom ? roomCallOffered : !!onStartCall)
+            {(isRoom ? roomCallOffered : groupKnown && !!onStartCall && !sendsNothing)
               ? ([
                   // Audio first, video second. The order is the ORDER ON
                   // SCREEN, left to right — there is no separate layout to
@@ -4796,7 +3918,7 @@ export function ChatThreadScreen({
                   <Pressable
                     key={kind}
                     onPress={() =>
-                      isRoom ? startRoomCall(kind) : onStartCall?.(kind)
+                      isRoom ? startRoomCall(kind) : startDirectCall(kind)
                     }
                     accessibilityRole="button"
                     // No call to a blocked peer, and none to
@@ -4847,6 +3969,23 @@ export function ChatThreadScreen({
       />
       )}
 
+      {callRefusal ? (
+        <View style={{ paddingHorizontal: t.layout.gutter }}>
+          <InlineError
+            message={callRefusal.message}
+            seq={callRefusal.seq}
+            testID="thread-call-refusal"
+          />
+          {callRefusal.openSettings ? (
+            <TextAction
+              label="Open Settings"
+              onPress={() => quiet(Linking.openSettings())}
+              testID="call-open-settings"
+            />
+          ) : null}
+        </View>
+      ) : null}
+
       {/* The picker, attached under the header exactly as the safety panel
           is. Its candidates are the folded roster, labelled with the SAME
           author-label rule the thread's bubbles use — one naming rule per
@@ -4863,7 +4002,7 @@ export function ChatThreadScreen({
           onStart={others => {
             const kind = callPicker;
             setCallPicker(null);
-            onStartRoomCall(others, kind);
+            void runCall(() => onStartRoomCall(others, kind));
           }}
         />
       ) : null}
@@ -5180,42 +4319,8 @@ export function ChatThreadScreen({
         </View>
       ) : null}
 
-      {/* THE PRE-CONSENT TEACHING LINE: quiet, local,
-          system-style — the room-skip banner's shape without its alarm tone.
-          Renders while an agent this account has not consented to sits in
-          the roster (undecided OR refused), so the agent's silence — the
-          server's correct consent refusal — is no longer inexplicable; disappears
-          the moment consent is given. LOCAL render only: no envelope, no
-          announcement, nothing on any wire. */}
-      {isRoom && consentHint !== null ? (
-        <View
-          testID="room-consent-hint"
-          style={[
-            styles.offlineRow,
-            {
-              backgroundColor: t.color.paperLayer,
-              borderTopColor: t.color.lineSoft,
-              borderBottomColor: t.color.lineSoft,
-              paddingHorizontal: t.layout.gutter,
-            },
-          ]}
-        >
-          <Text
-            style={[
-              t.type.compactBody,
-              styles.offlineText,
-              { color: t.color.inkBody },
-            ]}
-          >
-            {consentHint.state === 'undecided'
-              ? COPY.roomConsentUndecided(nameFor(consentHint.agentId))
-              : COPY.roomConsentRefused(nameFor(consentHint.agentId))}
-          </Text>
-        </View>
-      ) : null}
-
       {/* THE DISCOVERY PROVENANCE LINE:
-          the consent hint's quiet shape, for a 1:1 the SERVER introduced — a
+          a quiet line, for a 1:1 the SERVER introduced — a
           discovery lookup resolved this person, so no friend's hand-off
           vouches for the account. Persistent until this phone records a
           safety-number match (the row's `safetyCheckedAt`), which is the one
@@ -5287,6 +4392,21 @@ export function ChatThreadScreen({
           theme={t}
           maxHeight={Math.round(height * 0.35)}
           onUnblock={() => void unblockPerson()}
+        />
+      ) : agentSource !== undefined ? (
+        /* A contact recorded as an AI agent is sent nothing new, so its
+           conversation is read-only: this footer replaces the composer, and
+           says which record decided it and what can be done about it. It
+           outranks the identity banner, whose only purpose is to invite a
+           send. */
+        <AgentFooter
+          theme={t}
+          peerId={peerId}
+          source={agentSource}
+          maxHeight={Math.round(height * 0.35)}
+          onSourceChanged={() =>
+            setAgentSource(messaging.recognisedAgentSource(peerId))
+          }
         />
       ) : blocked ? (
         <IdentityBanner
@@ -5404,19 +4524,6 @@ export function ChatThreadScreen({
           }
           draft={draft}
           drawer={drawer}
-          writing={{
-            offered: writingEligible,
-            undo: writingUndo && sameWritingDraft(writingUndo.after, writingSnapshot()) ? undoWriting : null,
-            panel: drawer === 'writing' && writingEligible ? (
-              <WritingAssistant
-                sourceKey={JSON.stringify([peerId, writingRevision.current, draft, liveChips, pending?.kind, pending?.row.msgId])}
-                onRequest={requestWriting}
-                onReview={reviewPastedWriting}
-                onUse={useWriting}
-                onClose={() => setDrawer('none')}
-              />
-            ) : null,
-          }}
           onChangeDraft={changeDraft}
           onSelectionChange={changeSelection}
           mention={{
@@ -5425,15 +4532,6 @@ export function ChatThreadScreen({
             onPick: pickMention,
             onRemoveChip: removeMention,
           }}
-          secondOpinion={
-            secondOpinionReview
-              ? {
-                  room: roomName ?? 'This group',
-                  agents: liveChips.map(chip => chip.name),
-                  onCancel: cancelSecondOpinion,
-                }
-              : null
-          }
           onOpenDrawer={openDrawer}
           onFocusInput={focusComposer}
           onSend={() => void send()}
@@ -5713,9 +4811,8 @@ function SafetyPanel({
           </View>
         )}
 
-        {/* Teaching copy behind the house ⓘ, as ApprovalCard and the
-            account screens do it — this
-            was a bare "What this is" button that unfolded the same lines. */}
+        {/* Teaching copy behind the house ⓘ, as the account screens do
+            it: closed until asked for. */}
         <View style={styles.safetyAbout}>
           <InfoDisclosure
             label="What this is"
@@ -5827,6 +4924,175 @@ function BlockedBanner({
           </Text>
         </Pressable>
       </View>
+    </View>
+  );
+}
+
+/**
+ * THE FOOTER OF A CONVERSATION WITH A RECOGNISED AI AGENT, in the composer's
+ * place. Tacendum no longer works with AI agents, and this device holds a
+ * record that this contact is one, so nothing new is sent to it. Each record
+ * says what can be done about it:
+ *  - a machine this device recorded: Disconnect (the Settings path, through
+ *    the same call), or "Disconnected." once its key is retired;
+ *  - a machine one of this account's linked devices recorded: only that
+ *    device can disconnect it, so the footer says so and offers nothing;
+ *  - an agent the user allowed to receive their messages: Stop sharing.
+ *    Once the grant is withdrawn the contact is an ordinary conversation
+ *    again and the composer returns (`onSourceChanged`).
+ */
+function AgentFooter({
+  theme: t,
+  peerId,
+  source,
+  maxHeight,
+  onSourceChanged,
+}: {
+  theme: Theme;
+  peerId: string;
+  source: db.RecognisedAgentSource;
+  maxHeight: number;
+  onSourceChanged: () => void;
+}) {
+  const styles = stylesFor(t);
+  const [retired, setRetired] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  // Whether this device already retired the machine's key.
+  useEffect(() => {
+    setRetired(false);
+    setConfirming(false);
+    setFailure(null);
+    if (source !== 'machine') return;
+    void db.listMachineRecords().then(
+      records => {
+        if (alive.current) {
+          setRetired(records.some(r => r.peerId === peerId && r.revoked));
+        }
+      },
+      () => undefined,
+    );
+  }, [peerId, source]);
+
+  const disconnect = async () => {
+    setBusy(true);
+    setFailure(null);
+    const result = await disconnectMachine(peerId);
+    if (!alive.current) return;
+    setBusy(false);
+    setConfirming(false);
+    if (result.ok) setRetired(true);
+    else setFailure(result.message);
+  };
+
+  const stop = async () => {
+    setBusy(true);
+    setFailure(null);
+    const result = await stopSharing(peerId);
+    if (!alive.current) return;
+    setBusy(false);
+    if (result.ok) onSourceChanged();
+    else setFailure(result.message);
+  };
+
+  const line =
+    source === 'machine'
+      ? LEGACY_AGENTS_COPY.footer.machine
+      : source === 'sibling'
+        ? LEGACY_AGENTS_COPY.footer.sibling
+        : LEGACY_AGENTS_COPY.footer.grant;
+
+  return (
+    <View
+      testID="agent-footer"
+      style={[
+        styles.banner,
+        {
+          backgroundColor: t.color.paperSheet,
+          borderTopColor: t.color.lineSoft,
+          borderLeftColor: t.color.lineSoft,
+          paddingHorizontal: t.layout.gutter,
+        },
+      ]}
+    >
+      <ScrollView style={{ maxHeight }}>
+        <Text
+          testID="agent-footer-line"
+          style={[t.type.compactBody, styles.bannerBody, { color: t.color.inkBody }]}
+        >
+          {line}
+        </Text>
+        {source === 'machine' && retired ? (
+          <Text
+            testID="agent-footer-disconnected"
+            style={[t.type.compactStrong, styles.bannerBody, { color: t.color.inkStrong }]}
+          >
+            {LEGACY_AGENTS_COPY.footer.disconnected}
+          </Text>
+        ) : null}
+        {source === 'machine' && !retired && confirming ? (
+          <Text style={[t.type.compactStrong, styles.bannerBody, { color: t.color.inkStrong }]}>
+            {LEGACY_AGENTS_COPY.disconnectQuestion}
+          </Text>
+        ) : null}
+        {failure ? (
+          <InlineError message={failure} testID="agent-footer-error" />
+        ) : null}
+      </ScrollView>
+      {source === 'machine' && !retired ? (
+        <View style={styles.bannerActions}>
+          {confirming ? (
+            <>
+              <OutlineButton
+                label={LEGACY_AGENTS_COPY.disconnect}
+                tone="warning"
+                size="compact"
+                onPress={() => void disconnect()}
+                disabled={busy}
+                testID="agent-footer-confirm"
+              />
+              <TextAction
+                label={LEGACY_AGENTS_COPY.notNow}
+                onPress={() => setConfirming(false)}
+                disabled={busy}
+                testID="agent-footer-cancel"
+              />
+            </>
+          ) : (
+            <OutlineButton
+              label={LEGACY_AGENTS_COPY.disconnect}
+              tone="warning"
+              size="compact"
+              onPress={() => {
+                setFailure(null);
+                setConfirming(true);
+              }}
+              disabled={busy}
+              testID="agent-footer-disconnect"
+            />
+          )}
+        </View>
+      ) : null}
+      {source === 'grant' ? (
+        <View style={styles.bannerActions}>
+          <OutlineButton
+            label={LEGACY_AGENTS_COPY.stopSharing}
+            size="compact"
+            onPress={() => void stop()}
+            disabled={busy}
+            testID="agent-footer-stop-sharing"
+          />
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -5966,11 +5232,9 @@ function Composer({
   name,
   draft,
   drawer,
-  writing,
   onChangeDraft,
   onSelectionChange,
   mention,
-  secondOpinion,
   onOpenDrawer,
   onFocusInput,
   onSend,
@@ -5988,7 +5252,6 @@ function Composer({
   name: string | null;
   draft: string;
   drawer: Drawer;
-  writing: { offered: boolean; panel: React.ReactNode; undo: (() => void) | null };
   onChangeDraft: (v: string) => void;
   /** The caret, for the @-query — the picker must follow a tap into the
    * middle of the draft, not only typing. */
@@ -6004,13 +5267,6 @@ function Composer({
     onPick: (id: string) => void;
     onRemoveChip: (chip: MentionChip) => void;
   };
-  /** A reviewed second-opinion request. Its full context is the editable
-   * draft below; this header names the room and selected recipients. */
-  secondOpinion: {
-    room: string;
-    agents: string[];
-    onCancel: () => void;
-  } | null;
   onOpenDrawer: (d: Drawer) => void;
   /** The input taking (or being pressed into while holding) focus: the
    * parent closes whatever the keyboard is about to cover. */
@@ -6048,10 +5304,7 @@ function Composer({
   // the mention chip strip is bare pills on the ground, so it does not — a
   // squared corner under nothing solid reads as a glitch.
   const open =
-    drawer !== 'none' ||
-    chip !== null ||
-    secondOpinion !== null ||
-    mention.choices.length > 0;
+    drawer !== 'none' || chip !== null || mention.choices.length > 0;
   // A ref, not state: the input stays uncontrolled with respect to selection,
   // so a programmatic cursor can never fight the person typing.
   const selection = useRef({ start: 0, end: 0 });
@@ -6090,89 +5343,6 @@ function Composer({
         },
       ]}
     >
-      {writing.panel}
-      {(writing.offered && drawer !== 'writing') || writing.undo ? (
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'flex-end', alignItems: 'center', gap: 8 }}>
-          {writing.undo ? (
-            <Pressable
-              testID="composer-writing-undo"
-              accessibilityRole="button"
-              accessibilityLabel="Undo writing suggestion"
-              onPress={writing.undo}
-              style={{ minHeight: t.layout.touchTarget, justifyContent: 'center', paddingHorizontal: 12 }}
-            >
-              <Text style={[t.type.compactBody, { color: t.color.inkMuted }]}>Undo</Text>
-            </Pressable>
-          ) : null}
-          {writing.offered && drawer !== 'writing' ? (
-            <Pressable
-              testID="composer-writing"
-              accessibilityRole="button"
-              accessibilityLabel="Improve draft"
-              accessibilityHint="Opens writing and translation options"
-              onPress={() => onOpenDrawer('writing')}
-              style={{ minHeight: t.layout.touchTarget, justifyContent: 'center', paddingHorizontal: 12 }}
-            >
-              <Text style={[t.type.compactStrong, { color: t.color.pine }]}>Improve</Text>
-            </Pressable>
-          ) : null}
-        </View>
-      ) : null}
-      {secondOpinion ? (
-        <View
-          testID="second-opinion-review"
-          style={[
-            styles.chip,
-            {
-              backgroundColor: t.color.paperLayer,
-              borderColor: t.color.lineSoft,
-              borderTopLeftRadius: t.radius.drawer,
-              borderTopRightRadius: t.radius.drawer,
-            },
-          ]}
-        >
-          <View style={[styles.chipBar, { backgroundColor: t.color.pine }]} />
-          <View style={styles.chipBody}>
-            <Text style={[t.type.compactStrong, { color: t.color.inkStrong }]}>
-              Second opinion draft
-            </Text>
-            <Text style={[t.type.timeStatus, { color: t.color.inkMuted }]}>
-              {`Group · ${secondOpinion.room}`}
-            </Text>
-            <Text style={[t.type.timeStatus, { color: t.color.inkMuted }]}>
-              {secondOpinion.agents.length === 0
-                ? 'Selected agent · None'
-                : `Selected agent${
-                    secondOpinion.agents.length === 1 ? '' : 's'
-                  } · ${namesInSentence(secondOpinion.agents)}`}
-            </Text>
-            <Text style={[t.type.compactBody, { color: t.color.inkBody }]}>
-              Edit the request below. Send confirms it.
-            </Text>
-            <Text style={[t.type.timeStatus, { color: t.color.inkMuted }]}>
-              {`Rounds must be enabled on the selected agent${
-                secondOpinion.agents.length === 1 ? '’s computer' : 's’ computers'
-              }. This app cannot confirm that setting.`}
-            </Text>
-          </View>
-          <Pressable
-            onPress={secondOpinion.onCancel}
-            accessibilityRole="button"
-            accessibilityLabel="Cancel second opinion draft"
-            testID="second-opinion-cancel"
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-            style={({ pressed }) => [
-              styles.chipCancel,
-              {
-                borderRadius: t.radius.circle,
-                backgroundColor: pressed ? t.color.pineWash : 'transparent',
-              },
-            ]}
-          >
-            <CloseGlyph size={16} color={t.color.inkMuted} />
-          </Pressable>
-        </View>
-      ) : null}
       {/* What this message is about to do to another one, attached to the
           composer so the answer and the thing answered stay together. */}
       {chip ? (
@@ -6814,6 +5984,13 @@ interface MessageRowProps {
    * the single call site in renderItem.
    */
   interactionsOff: boolean;
+  /**
+   * This conversation sends nothing new (the contact is recorded as an AI
+   * agent). Every control that would send is withdrawn — reactions, Reply,
+   * Edit, "For everyone", Try again — while the ones that act only on this
+   * device stay: the rail still opens for Copy and Delete for me.
+   */
+  sendsNothing: boolean;
   attachment: AttachmentMeta | undefined;
   reactions: db.ReactionRow[] | undefined;
   /** The room's honest failure line for MY fan-out — null in a 1:1, for inbound rows, and while
@@ -6843,27 +6020,15 @@ interface MessageRowProps {
   /** The message this one answers, already resolved — undefined when it is
    * not on this device (deleted here, or older than this install). */
   quoted: db.MessageRow | undefined;
-  /** An incoming approval request, when no message matches this reply. */
-  quotedApproval: ApprovalQuote | undefined;
-  /** Who wrote the quoted message or request, resolved from its stored
-   * authorship — "You", or my name for them. */
+  /** Who wrote the quoted message, resolved from its stored authorship —
+   * "You", or my name for them. */
   quotedAuthor: string | undefined;
-  /** This row's FULL ANSWER is open . Screen-held, so a
-   * requery cannot close it. Always false for a row with no detail. */
-  expanded: boolean;
-  /** Open or close this row's full answer. */
-  onToggleDetail: (row: db.MessageRow) => void;
   /** Tapping the quote: scroll to and flash the quoted row. */
   onReveal: (row: db.MessageRow) => void;
-  onRevealApproval: (approval: ApprovalQuote) => void;
   /** This row was just revealed by a tapped quote: the neutral highlight
    * over its own surface for a moment; your own words flash the pressed
    * slab. */
   flashed: boolean;
-  /** The stream snapshot painted over this inbound bubble while the
-   * reply is still being written — undefined when the bubble shows durable
-   * truth (no stream, faded, or closed by the final edit). */
-  overlay: StreamEditOverlay | undefined;
 }
 
 /**
@@ -6880,6 +6045,7 @@ function sameRowProps(a: MessageRowProps, b: MessageRowProps): boolean {
     a.reduceMotion !== b.reduceMotion ||
     a.peerRef !== b.peerRef ||
     a.interactionsOff !== b.interactionsOff ||
+    a.sendsNothing !== b.sendsNothing ||
     a.deliveryNotice !== b.deliveryNotice ||
     a.railOpen !== b.railOpen ||
     a.railIntent !== b.railIntent
@@ -6927,26 +6093,10 @@ function sameRowProps(a: MessageRowProps, b: MessageRowProps): boolean {
     a.quoted?.msgId !== b.quoted?.msgId ||
     a.quoted?.body !== b.quoted?.body ||
     a.quoted?.deletedAt !== b.quoted?.deletedAt ||
-    a.quotedApproval?.peerId !== b.quotedApproval?.peerId ||
-    a.quotedApproval?.q !== b.quotedApproval?.q ||
-    a.quotedApproval?.kind !== b.quotedApproval?.kind ||
     a.quotedAuthor !== b.quotedAuthor ||
     a.onReveal !== b.onReveal ||
-    a.onRevealApproval !== b.onRevealApproval ||
-    a.flashed !== b.flashed ||
-    // Without these two the memo goes stale and the disclosure does not open
-    //  — the defect this comparator's own header warns
-    // about. The detail's CONTENT is free: `x.row.body` is already compared
-    // below, and the detail rides in the body.
-    a.expanded !== b.expanded ||
-    a.onToggleDetail !== b.onToggleDetail
+    a.flashed !== b.flashed
   ) {
-    return false;
-  }
-  // The stream overlay is a fresh object per derivation, so it is compared
-  // by value like the rows are — text for the words on screen, `at` because
-  // the fade timer's revert changes nothing else about the props.
-  if (a.overlay?.text !== b.overlay?.text || a.overlay?.at !== b.overlay?.at) {
     return false;
   }
   const x = a.item;
@@ -7052,6 +6202,7 @@ function MessageRowInner({
   peerIsAgent,
   selfId,
   interactionsOff,
+  sendsNothing,
   attachment,
   reactions,
   deliveryNotice,
@@ -7072,24 +6223,15 @@ function MessageRowInner({
   onReply,
   onEdit,
   quoted,
-  quotedApproval,
   quotedAuthor,
-  expanded,
-  onToggleDetail,
   onReveal,
-  onRevealApproval,
   flashed,
-  overlay,
 }: MessageRowProps) {
   const styles = stylesFor(t);
   const { row, envelope } = item;
   const out = row.direction === 'out';
   const revealQuote =
-    quoted && !quoted.deletedAt
-      ? () => onReveal(quoted)
-      : quotedApproval
-        ? () => onRevealApproval(quotedApproval)
-        : undefined;
+    quoted && !quoted.deletedAt ? () => onReveal(quoted) : undefined;
   const inRoom = room !== null;
   /**
    * The AI marker: marker-OR-record (the Art. 50
@@ -7115,9 +6257,8 @@ function MessageRowInner({
    * no adversary required — used to lose both the badge and the spoken
    * attribution with it.
    *
-   * The RULE itself lives in `aiSenderOf` above, because the round pass asks
-   * the same question of the same row and a round must not become a third
-   * source of this signal .
+   * The RULE itself lives in `aiSenderOf` in thread/items.ts, stated once
+   * so no other surface can grow a different answer to the same question.
    */
   const aiSender = aiSenderOf(row, { inRoom, isAgentId, peerIsAgent });
 
@@ -7195,7 +6336,6 @@ function MessageRowInner({
       ownerId: room?.ownerId ?? null,
       selfId,
       nameFor,
-      isAgentId,
     });
     return (
       <View
@@ -7274,6 +6414,11 @@ function MessageRowInner({
     const words =
       displayText(row.body, id => (id === selfId ? 'you' : nameFor(id))) ||
       previewFor(row.body);
+    // The full answer a former member's message carried, through the same
+    // reader the bubble uses (bounded by the envelope's own schema). A
+    // late round answer from someone removed keeps it, drawn under the
+    // words and spoken after them, once.
+    const outsiderDetail = detailText(row.body);
     return (
       <View
         testID={`outsider-${row.msgId}`}
@@ -7284,8 +6429,8 @@ function MessageRowInner({
         // late, and an outsider row is the one place both marks are true at
         // once — say both, doubt first.
         accessibilityLabel={`${COPY.outsiderTag(subject)}${
-          aiSender ? ` From ${AGENT_COPY.spokenClause}.` : ''
-        } They said: ${words}`}
+          aiSender ? ` From ${AGENT_TAG.spokenClause}.` : ''
+        } They said: ${words}${outsiderDetail !== null ? `. ${outsiderDetail}` : ''}`}
         style={[
           styles.outsiderRow,
           {
@@ -7306,13 +6451,22 @@ function MessageRowInner({
           // disclosure off was a disclosure that lapsed exactly when doubt
           // was highest. Visual-only, like the author-line badge: the row's
           // own label above carries the spoken attribution.
-          <AgentBadge label={AGENT_COPY.badge} testID={`ai-badge-${row.msgId}`} />
+          <AgentBadge label={AGENT_TAG.badge} testID={`ai-badge-${row.msgId}`} />
         ) : null}
         <Text
           style={[t.type.message, styles.outsiderText, { color: t.color.inkBody }]}
         >
           {words}
         </Text>
+        {outsiderDetail !== null ? (
+          <Text
+            testID={`detail-body-${row.msgId}`}
+            selectable
+            style={[t.type.compactBody, { marginTop: t.space.s3, color: t.color.inkBody }]}
+          >
+            {outsiderDetail}
+          </Text>
+        ) : null}
       </View>
     );
   }
@@ -7591,7 +6745,7 @@ function MessageRowInner({
             {COPY.outgoingFailed}
           </Text>
           <View style={styles.failedActions}>
-            {interactionsOff || !retryable ? null : (
+            {interactionsOff || sendsNothing || !retryable ? null : (
               <Pressable
                 onPress={() => onRetrySend(row)}
                 accessibilityRole="button"
@@ -7671,10 +6825,9 @@ function MessageRowInner({
     envelope?.tcm === 'voice';
   /** A gesture, not a sentence: plain words that are one to three emoji
    * draw at display size with no bubble. Plain words ONLY — a reply keeps
-   * its quote box, a mention its marks, a streamed overlay its cursor, and
-   * each of those needs the surface. */
-  const jumbo =
-    envelope === null && overlay === undefined && isEmojiOnly(displayText(row.body));
+   * its quote box and a mention its marks, and each of those needs the
+   * surface. */
+  const jumbo = envelope === null && isEmojiOnly(displayText(row.body));
   /** A tapped quote led to YOUR words on the slab: they flash the pressed
    * slab; every other flashed row takes the highlight layer instead. */
   const flashOwnWords = flashed && out && !isPhoto && !jumbo;
@@ -7763,12 +6916,21 @@ function MessageRowInner({
         return named.length > 0 ? `, mentions ${namesInSentence(named)}` : '';
       })()
     : '';
+  /**
+   * THE FULL ANSWER an older agent sent with this message, or null. Read
+   * through envelope.ts's `detailText` — the one reader — so the words on
+   * glass and the detail under them can never disagree about what a body
+   * is. Structured rows are excluded outright: a photo, voice note, file or
+   * location has no words for a detail to follow. Shown in full under the
+   * words and spoken with them: it is part of the same message.
+   */
+  const detail = isStructured ? null : detailText(row.body);
   // The AI attribution rides RIGHT AFTER the speaker, before the words — a
   // disclosure spoken after the content has been read out came too late (the
   // sharedTag's own rule).
   const bubbleLabel = `${out ? 'You' : speaker}${
-    aiSender ? `, ${AGENT_COPY.spokenClause}` : ''
-  }, said: ${spokenWords}${mentionClause}, ${clock}${
+    aiSender ? `, ${AGENT_TAG.spokenClause}` : ''
+  }, said: ${spokenWords}${detail !== null ? `. ${detail}` : ''}${mentionClause}, ${clock}${
     out ? `, ${STATUS_WORD[row.status] ?? ''}` : ''
   }`;
   const photoLabel = `Photo from ${out ? 'you' : speaker}, ${clock}`;
@@ -7789,7 +6951,7 @@ function MessageRowInner({
    * rows all returned above this line, so none of them can grow an arrow —
    * those are events in the conversation, not things you answer.
    */
-  const replyAffordance = !out && !interactionsOff;
+  const replyAffordance = !out && !interactionsOff && !sendsNothing;
   /**
    * Spoken like the bubble's own label: who, then what. A structured row has
    * no words (`displayText` yields ''), so it borrows `previewFor`'s noun —
@@ -7810,38 +6972,12 @@ function MessageRowInner({
     ? []
     : linkRuns(spokenWords).flatMap(run => (run.kind === 'link' ? [run] : []));
 
-  /**
-   * THE FULL ANSWER carried by this row, or null . Read
-   * through envelope.ts's `detailText` — the one reader — so the brief on
-   * glass and the detail behind the tap can never disagree about what a body
-   * is. Structured rows are excluded outright: a photo, voice note, file or
-   * location has no words to stand above a disclosure.
-   */
-  const detail = isStructured ? null : detailText(row.body);
-  /**
-   * Reading the full answer is not an outbound act, so it survives
-   * `interactionsOff` — which withdraws the rail, the reaction chips, the
-   * retry and the reply arrow, every one of them a way to SEND something.
-   * A blocked or unreviewed peer's message is still a message to read.
-   */
-  const detailAction =
-    detail === null
-      ? []
-      : [
-          {
-            name: 'detail',
-            label: expanded ? ROUND_COPY.hideDetail : ROUND_COPY.showDetail,
-          },
-        ];
-
   const a11yActions = interactionsOff
-    ? detailAction.length > 0
-      ? detailAction
-      : undefined
+    ? undefined
     : [
-        // React works in rooms too: sendReaction fans the same carrier to
-        // every member, addressed by the row's own the design key.
-        { name: 'react', label: 'React' },
+        // A room reaction references the target message by author ID and
+        // message ID. The action is not offered where nothing is sent.
+        ...(sendsNothing ? [] : [{ name: 'react', label: 'React' }]),
         ...(isStructured ? [] : [{ name: 'copy', label: 'Copy' }]),
         // One per address, for the same reason the quote gets one below.
         ...bodyLinks.map((run, i) => ({
@@ -7853,16 +6989,10 @@ function MessageRowInner({
         ...(revealQuote
           ? [{ name: 'reveal', label: 'Go to the quoted message' }]
           : []),
-        // The bubble is ONE element, so the disclosure's own tap is not
-        // reachable through VoiceOver either — the same reason the quote
-        // gets an action, and the same remedy. The label comes from
-        // ROUND_COPY, never a re-typed literal.
-        ...detailAction,
         { name: 'delete', label: 'Delete for me' },
       ];
   const onA11yAction = (name: string) => {
     if (name === 'react') onLongPress(row, index);
-    if (name === 'detail' && detail !== null) onToggleDetail(row);
     if (name === 'reveal') revealQuote?.();
     if (name.startsWith('link:')) {
       const link = bodyLinks[Number(name.slice('link:'.length))];
@@ -7915,7 +7045,7 @@ function MessageRowInner({
             </Text>
           ) : null}
           {aiSender ? (
-            <AgentBadge label={AGENT_COPY.badge} testID={`ai-badge-${row.msgId}`} />
+            <AgentBadge label={AGENT_TAG.badge} testID={`ai-badge-${row.msgId}`} />
           ) : null}
         </View>
       ) : null}
@@ -8129,9 +7259,7 @@ function MessageRowInner({
                     ? quoted.deletedAt
                       ? COPY.quoteMissing
                       : previewFor(quoted.body, mentionLabelFor)
-                    : quotedApproval
-                      ? APPROVAL_KIND_COPY[quotedApproval.kind]
-                      : COPY.quoteMissing}
+                    : COPY.quoteMissing}
                 </Text>
               </Pressable>
             ) : null}
@@ -8196,31 +7324,12 @@ function MessageRowInner({
                       </Text>
                     ),
                   )
-                : overlay
-                  ? // The stream overlay: the reply as of its latest
-                    // sealed snapshot, with a live cursor standing where
-                    // the next words will land. Memory painted over the
-                    // durable row — reverts on fade/close, and the store's
-                    // schema already refused any snapshot that could smuggle
-                    // structure into this Text. Only while fresh: `overlay`
-                    // is derived through the store's expiry, so a bubble is
-                    // never frozen mid-sentence longer than the fade.
-                    [
-                      overlay.text,
-                      <Text
-                        key="cursor"
-                        testID={`stream-cursor-${row.msgId}`}
-                        style={{ color: t.color.inkMuted }}
-                      >
-                        {'▍'}
-                      </Text>,
-                    ]
-                  : linkedText(
-                      displayText(row.body),
-                      out ? t.color.onBubbleOut : t.color.pine,
-                      `l-${row.msgId}`,
-                      t,
-                    )}
+                : linkedText(
+                    displayText(row.body),
+                    out ? t.color.onBubbleOut : t.color.pine,
+                    `l-${row.msgId}`,
+                    t,
+                  )}
             </Text>
             {row.editedAt ? (
               // Never silent: an edit that leaves no trace is a rewrite of
@@ -8244,18 +7353,24 @@ function MessageRowInner({
               </Text>
             ) : null}
             {detail !== null ? (
-              // THE FULL ANSWER, inside the bubble and UNDER the words
-              // : the brief and the detail are one message
-              // written by one model under one sender, so the disclosure
-              // belongs to the bubble rather than beside it. Visible by
-              // default is the BRIEF; only the detail is collapsed.
-              <DetailDisclosure
-                detail={detail}
-                expanded={expanded}
-                onToggle={() => onToggleDetail(row)}
-                out={out}
-                msgId={row.msgId}
-              />
+              // THE FULL ANSWER, inside the bubble and UNDER the words: the
+              // words and the detail are one message from one sender, so the
+              // detail belongs to the bubble rather than beside it. Shown in
+              // full and selectable, exactly as it arrived — never trimmed
+              // or re-wrapped here.
+              <Text
+                testID={`detail-body-${row.msgId}`}
+                selectable
+                style={[
+                  t.type.compactBody,
+                  {
+                    marginTop: t.space.s3,
+                    color: out ? t.color.onBubbleOut : t.color.inkBody,
+                  },
+                ]}
+              >
+                {detail}
+              </Text>
             ) : null}
           </View>
         )}
@@ -8359,11 +7474,15 @@ function MessageRowInner({
             return (
               <Pressable
                 key={group.emoji}
-                onPress={interactionsOff ? undefined : () => onOpenReaction(row, group.emoji)}
-                disabled={interactionsOff}
+                onPress={
+                  interactionsOff || sendsNothing
+                    ? undefined
+                    : () => onOpenReaction(row, group.emoji)
+                }
+                disabled={interactionsOff || sendsNothing}
                 accessibilityRole="button"
                 accessibilityLabel={label}
-                accessibilityState={{ disabled: interactionsOff }}
+                accessibilityState={{ disabled: interactionsOff || sendsNothing }}
                 testID={`reaction-group-${row.msgId}-${group.emoji}`}
                 style={[
                   styles.reactionChip,
@@ -8389,6 +7508,7 @@ function MessageRowInner({
           {/* The same rail in a room as in a 1:1: the
               reaction fans through room-aware sendReaction, addressed by
               this row's own key. */}
+          {sendsNothing ? null : (
           <View
             style={[
               styles.rail,
@@ -8426,6 +7546,7 @@ function MessageRowInner({
               );
             })}
           </View>
+          )}
           {/* Attached below the rail, sharing its bottom hairline, so the two
               read as one block rather than two floating slabs. */}
           <MessageActions
@@ -8436,6 +7557,7 @@ function MessageRowInner({
             isMention={mentionEnvelope !== null}
             copyText={spokenWords}
             startConfirm={railIntent === 'delete'}
+            sendsNothing={sendsNothing}
             onRemove={() => onRemove(row)}
             onRemoveEverywhere={() => onRemoveEverywhere(row)}
             onReply={() => onReply(row)}
@@ -8473,6 +7595,7 @@ function MessageActions({
   isMention,
   copyText,
   startConfirm,
+  sendsNothing,
   onRemove,
   onRemoveEverywhere,
   onReply,
@@ -8496,6 +7619,9 @@ function MessageActions({
    * underneath — the control cannot take the wrong path because there is
    * only one path. */
   startConfirm: boolean;
+  /** Nothing is sent in this conversation: Reply, Edit and "For everyone"
+   * are withdrawn; Copy and Delete for me stay. */
+  sendsNothing: boolean;
   onRemove: () => void;
   onRemoveEverywhere: () => void;
   onReply: () => void;
@@ -8571,7 +7697,7 @@ function MessageActions({
           </Pressable>
           {/* Only my own words can be taken off their phone. Theirs are
               theirs — this app cannot reach into someone else's history. */}
-          {mine ? (
+          {mine && !sendsNothing ? (
             <Pressable
               onPress={onRemoveEverywhere}
               accessibilityRole="button"
@@ -8599,17 +7725,19 @@ function MessageActions({
         </View>
       ) : (
         <View style={styles.actionButtons}>
-          <Pressable
-            onPress={onReply}
-            accessibilityRole="button"
-            testID={`reply-${row.msgId}`}
-            hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-            style={styles.actionButton}
-          >
-            <Text style={[t.type.compactStrong, { color: t.color.pine }]}>
-              Reply
-            </Text>
-          </Pressable>
+          {sendsNothing ? null : (
+            <Pressable
+              onPress={onReply}
+              accessibilityRole="button"
+              testID={`reply-${row.msgId}`}
+              hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+              style={styles.actionButton}
+            >
+              <Text style={[t.type.compactStrong, { color: t.color.pine }]}>
+                Reply
+              </Text>
+            </Pressable>
+          )}
           {isStructured ? null : (
             <Pressable
               onPress={() => {
@@ -8631,7 +7759,7 @@ function MessageActions({
               would replace the whole structured envelope with typed text on
               both phones, orphaning the attachment row behind it. A mention
               is words but withheld too — see the isMention prop. */}
-          {mine && !isStructured && !isMention ? (
+          {mine && !isStructured && !isMention && !sendsNothing ? (
             <Pressable
               onPress={onEdit}
               accessibilityRole="button"

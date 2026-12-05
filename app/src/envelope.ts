@@ -1,7 +1,5 @@
 import {
   AgentTextEnvelope,
-  ApprovalAnswerEnvelope,
-  ApprovalRequestEnvelope,
   CallAnswerEnvelope,
   CallEndEnvelope,
   CallIceEnvelope,
@@ -10,11 +8,8 @@ import {
   CallRestartEnvelope,
   CallRingingEnvelope,
   DeviceClassSchema,
-  StreamEditEnvelope,
   Ulid,
   aiOrigin,
-  aiNotifyPreference,
-  aiWorkMetadata,
   claimsAiOrigin,
 } from '@tacendum/shared';
 // Room envelopes, canonical in @tacendum/shared for the
@@ -49,6 +44,27 @@ const ENVELOPE_SENTINEL = '{"tcm":';
  * useless, and silently dropping the row would hide that anything was sent.
  */
 export const UNSUPPORTED_TEXT = 'Unsupported message — update Tacendum';
+
+/**
+ * What a message reads as when it declares a kind that builds up to 34
+ * accepted from AI agents but this one cannot parse. A malformed one is shown
+ * as retired rather than as needing an update, because no update will read
+ * it.
+ */
+export const RETIRED_TEXT = 'This message came from a feature Tacendum no longer has.';
+/**
+ * The kinds whose unreadable bodies read as retired. Only AI agent clients
+ * ever composed `msg`, so the line is true for every body that declares it.
+ * That stays true only while no person-facing composer uses the kind: a
+ * later feature must take a new kind, never `msg`, or a person on a newer
+ * build would be told their message came from a feature that is gone.
+ */
+const RETIRED_CONVERSATION_KINDS = new Set(['msg']);
+
+/** The fallback line for a body that declares `declared` but does not parse. */
+function unreadableText(declared: string): string {
+  return RETIRED_CONVERSATION_KINDS.has(declared) ? RETIRED_TEXT : UNSUPPORTED_TEXT;
+}
 
 /**
  * The `tcm` a body CLAIMS, read without requiring the whole body to parse —
@@ -104,6 +120,118 @@ const CALL_NAMESPACE = 'call.';
  * shape this build has never seen.
  */
 const RESERVED_CARRIER_NAMESPACE = 'x.';
+
+/** JSON's whitespace (RFC 8259): space, tab, line feed and carriage return,
+ * and nothing else — a no-break space is not JSON whitespace. */
+const JSON_WHITESPACE = ' \t\n\r';
+
+/**
+ * How many wrappers — a room message (`grp.msg`) or a device leg
+ * (`dev.msg`), each carrying a whole body in `b` — a body may sit inside.
+ * Nothing any build composes nests a wrapper inside another (the schemas
+ * refuse the compact form outright), so a wrapper found inside a wrapper, in
+ * whatever spacing, is not conversation, and the reserved-carrier rule
+ * treats it as a carrier.
+ */
+export const RESERVED_CARRIER_MAX_WRAPPERS = 1;
+
+/** The wrapper kinds whose `b` holds another whole body. */
+const BODY_WRAPPERS = new Set(['grp.msg', 'dev.msg']);
+
+/**
+ * The kind a structured body declares, read the way builds up to 34 decide
+ * that a body is structure at all: it starts with the exact, case-sensitive
+ * sentinel `{"tcm":`, and the kind's string may follow any JSON whitespace.
+ *
+ *  - When the whole body is a JSON object, the kind is its `tcm` exactly as
+ *    a JSON parser reads it, escapes decoded: that is what those builds'
+ *    parser acted on. A `tcm` that is not a string declares no kind.
+ *  - When the body is not JSON (cut short, or malformed after the kind), the
+ *    kind is whatever arrived of it: the characters after its opening quote
+ *    up to the closing quote, a backslash, or the end of the body.
+ *
+ * Null when the body does not start that way. `json` is the parsed object,
+ * or null when the body did not parse.
+ */
+export function readDeclaredKind(
+  body: string,
+): { kind: string; json: Record<string, unknown> | null } | null {
+  if (!body.startsWith(ENVELOPE_SENTINEL)) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    parsed = undefined;
+  }
+  if (parsed !== undefined) {
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const json = parsed as Record<string, unknown>;
+    return typeof json.tcm === 'string' ? { kind: json.tcm, json } : null;
+  }
+  let i = ENVELOPE_SENTINEL.length;
+  while (i < body.length && JSON_WHITESPACE.includes(body[i]!)) i += 1;
+  if (body[i] !== '"') return null;
+  i += 1;
+  let end = i;
+  while (end < body.length && body[end] !== '"' && body[end] !== '\\') end += 1;
+  return { kind: body.slice(i, end), json: null };
+}
+
+/**
+ * THE RESERVED-CARRIER RULE: whether a body is a control signal in the
+ * reserved `x.` namespace, or wraps one. Such a body is never stored as a
+ * message, never previewed and never relayed as history, on every path that
+ * receives a body: a one-to-one message, a room message, a device leg, a
+ * relayed history entry and a linked device's sent transcript — and on the
+ * notification previews, which carry the same rule natively.
+ *
+ *  - The kind is read by readDeclaredKind: the exact sentinel, JSON
+ *    whitespace allowed after its colon (builds up to 34 parsed such a
+ *    body), and the kind does not have to arrive whole — a body cut off
+ *    inside `"x.appr` still declares the namespace.
+ *  - Case-sensitive throughout: `{"TCM":…` and `"X.…"` are not structure to
+ *    any build, so text written that way is ordinary text.
+ *  - Through wrappers: a room message or device leg whose `b` is a
+ *    reserved carrier is one, and a wrapper found inside a wrapper is one
+ *    (RESERVED_CARRIER_MAX_WRAPPERS). A wrapper whose JSON does not parse
+ *    cannot be looked into, and is decided by its own kind.
+ *
+ * `enclosingWrappers` is how many wrappers the body was already found
+ * inside: 0 for a whole frame or a body composed here, 1 for what a room
+ * message or device leg carried, and 1 for a relayed history entry, a linked
+ * device's transcript and a stored room message — each of those is a
+ * message's own body, never a wrapper.
+ *
+ * The test vectors in app/__tests__/fixtures/reserved-carrier-vectors.json
+ * are shared with the notification code on both platforms (whole bodies,
+ * so `enclosingWrappers` 0).
+ */
+export function isReservedCarrierBody(body: string, enclosingWrappers = 0): boolean {
+  return reservedThroughWrappers(body, enclosingWrappers);
+}
+
+function reservedThroughWrappers(body: string, wrappers: number): boolean {
+  const declared = readDeclaredKind(body);
+  if (declared === null) return false;
+  if (declared.kind.startsWith(RESERVED_CARRIER_NAMESPACE)) return true;
+  if (!BODY_WRAPPERS.has(declared.kind)) return false;
+  const inner = declared.json?.b;
+  if (typeof inner !== 'string') return false;
+  if (wrappers + 1 > RESERVED_CARRIER_MAX_WRAPPERS) return true;
+  return reservedThroughWrappers(inner, wrappers + 1);
+}
+
+/**
+ * The same rule for the body's own kind only, without looking into a
+ * wrapper: for the one place a wrapper must reach its own handler before its
+ * contents are judged (the top-level receive path, where a room message
+ * still counts as room traffic before what it wraps is dropped).
+ */
+export function declaresReservedCarrier(body: string): boolean {
+  return readDeclaredKind(body)?.kind.startsWith(RESERVED_CARRIER_NAMESPACE) === true;
+}
 
 /**
  * Ids per read receipt.
@@ -253,13 +381,9 @@ export const ProfileEnvelope = z.object({
   key: z.string().min(1).optional(),
   /** Monotonic version (sender's clock ms) — a late card can't undo a newer one. */
   v: z.number().int().nonnegative(),
-  /** Optional structured integration facts. Malformed/future metadata costs
-   * only itself so the peer's profile card still applies. */
-  work: aiWorkMetadata,
-  /** Owner preference and the agent's exact acknowledgement share the same
-   * bounded pair. Direction plus the authenticated peer gives it meaning. */
-  notifyPref: aiNotifyPreference,
-  notifyPrefAck: aiNotifyPreference,
+  // Builds up to 34 and their agent command-line clients may add `work`,
+  // `notifyPref` or `notifyPrefAck` fields to a card. They are not part of
+  // this schema, so the parse strips them and the card itself still applies.
 });
 export type ProfileEnvelope = z.infer<typeof ProfileEnvelope>;
 
@@ -460,9 +584,8 @@ export const EditEnvelope = z.object({
    * it composes; a human's edit never carries it, and a malformed value
    * collapses to unmarked rather than costing the revision. */
   ai: aiOrigin,
-  /** A durable terminal stream edit may carry its one canonical work event.
-   * Intermediate edits omit it; malformed metadata costs only itself. */
-  work: aiWorkMetadata,
+  // An older agent client may add a `work` field; the parse strips it and
+  // the edit still applies.
 });
 export type EditEnvelope = z.infer<typeof EditEnvelope>;
 
@@ -560,8 +683,8 @@ export const ReplyEnvelope = z.object({
    *    count in `encodeEnvelope`, which holds the same argument verbatim.
    */
   d: roundDetail,
-  /** Structured work facts use the same fail-soft receive fragment as msg. */
-  work: aiWorkMetadata,
+  // An older agent client may add a `work` field; the parse strips it and
+  // the reply still lands.
 });
 export type ReplyEnvelope = z.infer<typeof ReplyEnvelope>;
 
@@ -759,23 +882,6 @@ const Envelope = z.discriminatedUnion('tcm', [
   // member's sharing stance toward one agent. Sealed inside the room
   // ciphertext, the relay blind to it.
   GroupConsentEnvelope,
-  // The approval pair, canonical in @tacendum/shared.
-  // Carriers by NAMESPACE, like x.typing: isCarrierEnvelope routes the `x.`
-  // prefix before parsing, so previewFor/displayText already yield '' with
-  // NO branch here — never renderable, in the union so encodeEnvelope's
-  // cannot-parse⇒cannot-encode invariant covers what this build composes.
-  ApprovalRequestEnvelope,
-  ApprovalAnswerEnvelope,
-  // The stream-edit intermediate, canonical in
-  // @tacendum/shared on the approval pair's exact terms: a carrier by
-  // NAMESPACE (isCarrierEnvelope routes `x.` before parsing, so
-  // previewFor/displayText already yield '' with NO branch here — never
-  // renderable), in the union so the typing lane's x.edit arm can read it
-  // through THIS parse and so encodeEnvelope's cannot-parse⇒cannot-encode
-  // invariant covers it. Durable copies never apply: the 1:1 stored case
-  // takes the x.* namespace floor, the room-wrapped case takes
-  // applyContent's ignore-ack arm.
-  StreamEditEnvelope,
   // Device fan-out: the grp.msg-shaped wrapper a
   // grouped peer's legs wear, and the two `x.`-namespace account carriers
   // (sibling sync; the signed peer-facing roster notice) — carriers by
@@ -919,8 +1025,9 @@ export function parseEnvelope(body: string): Envelope | null {
 
 /**
  * Whether a parsed envelope CLAIMS AI origin —
- * the `ai: true` field on the kinds the agent lane composes (`msg`, `edit`,
- * `x.edit`, `x.typing`, `x.approval`, and `grp.msg`'s wrapper). ONE reader,
+ * the `ai: true` field on the kinds older agent clients composed that this
+ * build still parses (`msg`, `edit`, `x.typing`, and the `grp.msg` and
+ * `dev.msg` wrappers). ONE reader,
  * used by the receive path to stamp the row's arrival record (`messages.ai`,
  * `outsider`'s pattern) — render then reads the COLUMN, never this, so a
  * body that merely LOOKS marked cannot badge a row that arrived unmarked.
@@ -937,11 +1044,12 @@ export function aiOriginOf(envelope: Envelope | null): boolean {
  * as a message row and never allowed to change a chat's preview line. */
 export function isCarrierEnvelope(body: string): boolean {
   // Routed on the declared namespace, before parsing: call signalling stays
-  // silent even when it is a shape this build has never seen. `x.` is
-  // reserved on identical terms.
+  // silent even when it is a shape this build has never seen. The reserved
+  // `x.` namespace is decided by its own rule, which also reads a spaced,
+  // cut-off or wrapped control (isReservedCarrierBody).
   const declared = declaredTcm(body);
   if (declared?.startsWith(CALL_NAMESPACE)) return true;
-  if (declared?.startsWith(RESERVED_CARRIER_NAMESPACE)) return true;
+  if (isReservedCarrierBody(body)) return true;
   const envelope = parseEnvelope(body);
   // A room message INHERITS its wrapped body's classification. That is what
   // keeps a reaction sent into a room as invisible as one sent 1:1 — the
@@ -1076,6 +1184,8 @@ export function displayText(
   body: string,
   resolveMentionName?: MentionNameResolver,
 ): string {
+  // A control signal, however it is spaced, cut off or wrapped, has no words.
+  if (isReservedCarrierBody(body)) return '';
   const envelope = parseEnvelope(body);
   if (envelope?.tcm === 'reply') return envelope.text;
   // Marked bare text: the words ARE the message — the wrapper
@@ -1106,8 +1216,9 @@ export function displayText(
   if (envelope) return '';
   // Claims to be structure but this build cannot read it: silent if it is
   // transport, otherwise a plain notice — never the raw JSON.
-  if (declaredTcm(body)) {
-    return isCarrierEnvelope(body) ? '' : UNSUPPORTED_TEXT;
+  const declared = declaredTcm(body);
+  if (declared) {
+    return isCarrierEnvelope(body) ? '' : unreadableText(declared);
   }
   return body;
 }
@@ -1187,6 +1298,9 @@ export function previewFor(
   body: string,
   resolveMentionName?: MentionNameResolver,
 ): string {
+  // A control signal, however it is spaced, cut off or wrapped, never moves a
+  // chat's line or reaches a lock screen.
+  if (isReservedCarrierBody(body)) return '';
   const envelope = parseEnvelope(body);
   if (envelope?.tcm === 'image') return 'Photo';
   if (envelope?.tcm === 'voice') return 'Voice message';
@@ -1309,6 +1423,7 @@ export function previewFor(
   if (isCarrierEnvelope(body)) return '';
   // Parsed as a known kind we simply do not preview, or unreadable structure.
   if (envelope) return '';
-  if (declaredTcm(body)) return UNSUPPORTED_TEXT;
+  const declared = declaredTcm(body);
+  if (declared) return unreadableText(declared);
   return body;
 }

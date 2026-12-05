@@ -34,8 +34,8 @@ import type { Handler, HttpEvent, HttpResult } from '../src/handlers/http.js';
 import { makeMemoryDb, makeTestDeps, type TestDeps } from './helpers.js';
 
 /**
- * THE FOUNDER REPORT'S SERVER RULES, IN THE PROJECT CI RUNS (the 2026-10-08
- * gate pass; vitest.config.ts' own rule, TOOLCHAIN-CORRECTNESS-1): every
+ * THE SIBLING-DEVICE SERVER RULES, IN THE PROJECT CI RUNS (vitest.config.ts'
+ * own rule): every
  * pin below also stands in accounts-username-routes.test.ts,
  * accounts-discovery-budget.test.ts and accounts-link.test.ts — all three
  * on the `heavy` list, which runs on a developer's machine and nowhere

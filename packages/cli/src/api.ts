@@ -99,6 +99,35 @@ const REQUEST_TIMEOUT_MS = 10_000;
  */
 const SERVER_MESSAGE_MAX = 200;
 
+/**
+ * WHERE A REQUEST MAY GO, and why no redirect is ever followed.
+ *
+ * This client sends HTTP to two kinds of address and no others: the
+ * configured API (`API_BASE`, from TACENDUM_API or TACENDUM_ENV), and the
+ * object-storage URLs that API hands out for one attachment — the storage
+ * exception, the only destination this client did not configure itself. It
+ * reaches storage only through `uploadBlob` and `downloadBlob`, with the URL
+ * the API issued for that one blob and never with the API's bearer. (The
+ * WebSocket is the third destination and is dialled by wsclient.ts, not
+ * here.)
+ *
+ * `fetch` follows redirects by default, up to twenty hops and to any origin,
+ * re-sending a PUT's body on a 307 or 308. Under that default a redirect from
+ * either destination — a hostile or misconfigured proxy, a captive portal, a
+ * storage answer that names another host — would carry a request, an
+ * attachment's bytes, or a credential to an address nobody configured or
+ * issued. So every request this module makes says `redirect: 'manual'`: the
+ * 3xx is handed back as the answer, nothing is sent to the address it names,
+ * and the caller is told plainly. The API and the storage URLs it issues
+ * answer directly, so a redirect from either is never something this client
+ * needs.
+ */
+const NO_REDIRECTS = 'manual' as const;
+
+function isRedirect(res: Response): boolean {
+  return res.status >= 300 && res.status < 400;
+}
+
 async function request(
   method: string,
   path: string,
@@ -123,7 +152,7 @@ async function request(
 
   // ONE retry, not a loop. A second 401 after a freshly signed challenge is a
   // real failure — revoked, deleted, or clock skew — and looping on it turns a
-  // dead integration into a self-inflicted DoS on our own auth route.
+  // dead account into a self-inflicted DoS on our own auth route.
   for (let attempt = 0; ; attempt++) {
     let res: Response;
     // An AbortController driven by our own `setTimeout`, rather than
@@ -150,6 +179,7 @@ async function request(
           ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
         },
         ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+        redirect: NO_REDIRECTS,
         signal: controller.signal,
       });
       // `fetch` settles at HEADERS, not at the end of the body. Drain every
@@ -196,7 +226,7 @@ async function request(
       // `LEGACY_SECRET\nTAIL`; Node refused the header, quoted it, and this
       // line printed `Headers.append: "Bearer LEGACY_SECRET TAIL" is an
       // invalid header value.` to stderr and into the `--json` error object —
-      // that is, into CI logs and Claude Code hook logs — and called it
+      // that is, into CI and cron logs — and called it
       // `network`, exit 4, which invites the retry loop that reproduces it on
       // every run. Reproduced end to end through the real binary
       // (test/gate.stored-token-leak.test.ts).
@@ -231,6 +261,19 @@ async function request(
       throw new CliError(EXIT.NETWORK, `${method} ${path} failed: ${foreign}`);
     } finally {
       clearTimeout(budget);
+    }
+
+    // A redirect is an answer, not a forwarding address (see NO_REDIRECTS).
+    // Its Location is the server's text and is not repeated.
+    if (isRedirect(res)) {
+      throw new CliError(
+        EXIT.ERROR,
+        `${method} ${path} was answered with a redirect (HTTP ${res.status}), which this client ` +
+          'does not follow: it sends requests only to the configured API. Check TACENDUM_API.',
+        undefined,
+        undefined,
+        res.status,
+      );
     }
 
     if (res.ok) return res;
@@ -410,76 +453,51 @@ export async function apiAuth(
   identityKey: string,
   challenge: string,
   signature: string,
-  accountClass?: 'integration',
+  opts: { expectedUserId?: string } = {},
 ): Promise<AuthResponse> {
   const parsed = AuthResponse.parse(
     await requestJson('POST', '/v1/auth', {
-      // The class is set AT BIRTH and never again: the
-      // server reads it only when it creates the account, so a later sign-in
-      // cannot promote a human account to an integration or demote one. Sending
-      // it on every auth is therefore harmless and sending it late is useless —
-      // which is exactly the property that makes "this account is restricted to
-      // its owner" something a stolen credential cannot undo.
-      body: { identityKey, challenge, signature, ...(accountClass ? { accountClass } : {}) },
+      // No class is ever asked for: an account this client creates is an
+      // ordinary one. The server reports the class of an existing account on
+      // every sign-in, and that answer is what an integration is refused on.
+      //
+      // `expectedUserId` names the account a sign-in means to reach. The server
+      // then reads exactly that row and never creates one: an account that was
+      // deleted, revoked or re-keyed answers 409 `account_gone` instead of being
+      // minted again under the same identity key.
+      body: {
+        identityKey,
+        challenge,
+        signature,
+        ...(opts.expectedUserId ? { expectedUserId: opts.expectedUserId } : {}),
+      },
     }),
   );
   // The zod schema says "a string"; `checkedSessionToken` says "a string this
   // client can present". Every mint site reaches the server through here —
-  // `cmdRegister`, `runSetup` and `AuthSession.mint` all call this function —
-  // so this is the single boundary the token crosses.
+  // `cmdRegister` and `AuthSession`'s sign-in both call this function — so
+  // this is the single boundary the token crosses.
   return { ...parsed, authToken: checkedSessionToken(parsed.authToken) };
-}
-
-/**
- * Bind this integration to its owner — `POST /v1/integrations/bind`.
- *
- * Called by the INTEGRATION, not by the owner, and the asymmetry is the design
- * (see `handlers/integrations.ts`): only the integration knows when the human
- * has handed over their id. It is WRITE-ONCE, because an integration that could
- * re-point itself at a new owner would turn a stolen CI credential into a
- * redirection primitive — the attacker would simply bind to themselves.
- *
- * After this, the server refuses any frame from this account addressed anywhere
- * but the owner. That refusal is the entire reason an agent may be handed a
- * send capability at all.
- */
-export async function apiIntegrationBind(token: Credential, owner: string): Promise<void> {
-  await request('POST', '/v1/integrations/bind', { body: { owner }, token });
-}
-
-/**
- * Adopt a paired integration into the caller's crew — `POST /v1/crew/adopt`.
- *
- * Called by the OWNER, and the asymmetry with `apiIntegrationBind` above is
- * the design (handlers/crew.ts): bind is the integration's call because only
- * it knows when the human handed over their id; adoption is an ADMISSION
- * decision, and the parent of an integration is a language model — an
- * injectable node can never be an admission authority, however prompted.
- *
- * 204 covers both "adopted" and "already adopted"; the server deliberately
- * does not distinguish, and neither does the CLI. Refusals arrive as coded
- * CliErrors for the command to translate; `crew_contended` is the one
- * RETRYABLE outcome (a concurrent adopt moved the crew's scope row) and the
- * server sends `retry-after: 1` with it.
- */
-export async function apiCrewAdopt(token: Credential, member: string): Promise<void> {
-  await request('POST', '/v1/crew/adopt', { body: { member }, token });
-}
-
-/**
- * Write the directed consent edge (caller -> agent). The server answers a UNIFORM 204 for any well-formed ULID — a 204
- * proves the request was accepted, never that the id names an agent, that an
- * edge was stored (over-cap is silently lossy by design), or anything else
- * about the target. The CLI's output must not claim more.
- */
-export async function apiConsentWrite(token: Credential, agent: string): Promise<void> {
-  await request('POST', '/v1/consent', { body: { agent }, token });
 }
 
 /** Delete the edge — revocation IS deletion, the next send is refused.
  * Same uniform 204 whether or not an edge existed. */
 export async function apiConsentDelete(token: Credential, agent: string): Promise<void> {
   await request('DELETE', `/v1/consent/${agent}`, { token });
+}
+
+/**
+ * Delete the account the credential belongs to — `DELETE /v1/account`.
+ *
+ * Irreversible. For an integration account the server tombstones its identity
+ * key, so the same key can never sign in again, and releases its place in its
+ * owner's crew. `teardown` is the only caller, and it calls this only after a
+ * fresh sign-in in which the server itself reported the account as an
+ * integration; it passes that sign-in's token as a plain string, so this
+ * request never renews into a second sign-in.
+ */
+export async function apiDeleteAccount(token: Credential): Promise<void> {
+  await request('DELETE', '/v1/account', { token });
 }
 
 /**
@@ -553,6 +571,11 @@ function blobAbort(): { signal: AbortSignal; done: () => void; timedOut: () => b
  * URL itself is the credential, exactly the app's shape in app/src/api.ts).
  * The object content is the base64 TEXT of the encrypted blob: the RN client can only carry strings losslessly, and parity
  * with what the app wrote is the entire point.
+ *
+ * These two are the storage exception NO_REDIRECTS describes: the one URL
+ * the API issued for this blob, asked once, and a redirect from it is
+ * refused rather than followed — so the encrypted bytes and the URL's own
+ * capability go to that address and to no other.
  */
 export async function uploadBlob(uploadUrl: string, blobB64: string): Promise<void> {
   const t = blobAbort();
@@ -561,8 +584,16 @@ export async function uploadBlob(uploadUrl: string, blobB64: string): Promise<vo
       method: 'PUT',
       headers: { 'content-type': 'application/octet-stream' },
       body: blobB64,
+      redirect: NO_REDIRECTS,
       signal: t.signal,
     });
+    if (isRedirect(res)) {
+      throw new CliError(
+        EXIT.ERROR,
+        `attachment upload was answered with a redirect (HTTP ${res.status}), which this ` +
+          'client does not follow — the file was sent to no other address',
+      );
+    }
     if (!res.ok) {
       throw new CliError(EXIT.ERROR, `attachment upload was refused (${res.status})`);
     }
@@ -581,7 +612,14 @@ export async function uploadBlob(uploadUrl: string, blobB64: string): Promise<vo
 export async function downloadBlob(downloadUrl: string): Promise<string> {
   const t = blobAbort();
   try {
-    const res = await fetch(downloadUrl, { signal: t.signal });
+    const res = await fetch(downloadUrl, { redirect: NO_REDIRECTS, signal: t.signal });
+    if (isRedirect(res)) {
+      throw new CliError(
+        EXIT.ERROR,
+        `attachment download was answered with a redirect (HTTP ${res.status}), which this ` +
+          'client does not follow',
+      );
+    }
     if (!res.ok) {
       throw new CliError(EXIT.ERROR, `attachment download was refused (${res.status})`);
     }

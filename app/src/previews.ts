@@ -1,4 +1,6 @@
 import { deleteSharedState, readSharedState, writeSharedState } from 'tacendum-crypto';
+import { status as lockStatus, type LockStatus } from './lock';
+import { removePrivateNotices } from './notificationCleanup';
 import { session } from './session';
 
 /**
@@ -34,15 +36,14 @@ export const PREVIEW_LEVEL_FILE = 'preview-level';
 /**
  * The file whose EXISTENCE says previews may be rendered at all.
  *
- * Written on a real unlock, deleted on relock and on duress. The polarity is
+ * Written only in a real session with App Lock off. The polarity is
  * deliberate and it is the opposite of the obvious one: a "duress" flag that
  * must be SET to suppress previews fails open — an app killed mid-duress, a
  * write that did not land, a file lost to a restore, and the decoy session's
  * notifications start showing the real owner's messages.
  *
- * Absence is the safe state, and absence is also the state after a crash,
- * after a reinstall, after a restore, and before the app has ever run. Every
- * way this can go wrong ends in "no preview".
+ * Absence is the safe state. A previous run can leave a lease behind, so a
+ * locked launch withdraws it before showing the lock screen.
  */
 export const PREVIEWS_ARMED_FILE = 'previews-armed';
 
@@ -56,24 +57,39 @@ export const PREVIEWS_ARMED_FILE = 'previews-armed';
  * decoy must open — and every future notification then renders real previews
  * inside the decoy session. Two changes close that:
  *
- *  - the marker carries a DEADLINE the app renews (at unlock, and on
- *    backgrounding from a real session). Files that cannot be written stop
+ *  - the marker carries a DEADLINE the app renews while App Lock is off.
+ *    Files that cannot be written stop
  *    being renewed, so they expire on their own — no write required at
  *    duress time.
  *  - the extension must prove the file is WRITABLE before showing a preview
- *    (it atomically rewrites the marker and reads it back). The unwritable
+ *    (it writes and reads back a separate witness file). The unwritable
  *    state fails that gate immediately, not in seven days.
  *
- * Seven days rather than the auto-lock interval, deliberately: a messenger
- * whose previews die minutes after the phone is pocketed has no previews.
+ * The lease is not tied to the auto-lock interval. Turning on App Lock
+ * revokes it, regardless of when the workspace itself locks.
  * The deadline is the backstop for the exotic asymmetry (app cannot write,
  * extension can); the write gate is the fix for the common one.
  */
 export const PREVIEW_LEASE_MS = 7 * 24 * 60 * 60 * 1000;
 
+export const PREVIEW_LEASE_VERSION = 2;
+
 /** The marker's shape. Anything that does not parse to this is disarmed. */
-export function armedMarker(now: number): string {
-  return JSON.stringify({ v: 1, deadline: now + PREVIEW_LEASE_MS });
+export function armedMarker(now: number, generation?: number): string {
+  return JSON.stringify({ v: PREVIEW_LEASE_VERSION, deadline: now + PREVIEW_LEASE_MS, generation });
+}
+
+/** Reject stale, malformed and clock-rollback leases in every JS reader. */
+export function isLivePreviewLease(raw: string | null, now: number): boolean {
+  if (!raw) return false;
+  try {
+    const lease = JSON.parse(raw) as { v?: unknown; deadline?: unknown } | null;
+    return lease?.v === PREVIEW_LEASE_VERSION &&
+      typeof lease.deadline === 'number' &&
+      now < lease.deadline && lease.deadline < now + PREVIEW_LEASE_MS + 24 * 60 * 60 * 1000;
+  } catch {
+    return false;
+  }
 }
 
 const LEVELS: readonly PreviewLevel[] = ['full', 'sender', 'none'];
@@ -117,41 +133,119 @@ export async function loadPreviewLevel(): Promise<void> {
 }
 
 /**
- * A COERCED TAP MOVES THE ROW AND WRITES NOTHING — the `setReadReceipts`
- * rule, and the file makes it sharper than its Keychain siblings: the
- * notification extension reads this value directly, so a coerced write would
- * change what a banner shows on the owner's own phone long after the session
- * ended, in the direction of disclosing more. The in-memory value still
- * follows the tap (rule 16) and `loadPreviewLevel` re-reads the file on every
- * REAL unlock.
+ * In duress the choice moves only the in-memory Settings row. The persisted
+ * preference still belongs to the real workspace and is loaded on real unlock.
  */
-export async function setPreviewLevel(next: PreviewLevel): Promise<void> {
+export async function setPreviewLevel(
+  next: PreviewLevel,
+  sweepPrivate = false,
+): Promise<void> {
   level = next;
-  if (session.mode === 'duress') return;
-  await writeSharedState(PREVIEW_LEVEL_FILE, next);
+  if (session.mode !== 'real') return;
+  const rearm = await updateLease(async () => {
+    if (session.mode !== 'real') return false;
+    // An unreadable preference may have allowed both names and message text.
+    const stored = await readSharedState(PREVIEW_LEVEL_FILE).catch(() => null);
+    const previous = LEVELS.find(candidate => candidate === stored) ?? 'full';
+    if (session.mode !== 'real') return false;
+    await writeSharedState(PREVIEW_LEVEL_FILE, next);
+    if (session.mode !== 'real') return false;
+    if (sweepPrivate || LEVELS.indexOf(next) > LEVELS.indexOf(previous)) {
+      // This requests best-effort removal. Saving the setting is not
+      // confirmation that the system removed every notice.
+      await removePrivateNotices();
+    }
+    return (previous === 'full' && next === 'sender') ||
+      (previous === 'none' && next !== 'none');
+  });
+  // A sweep can withdraw the old lease. Restore a name-capable level only
+  // after it settles and outside the queue that armPreviews itself uses.
+  if (rearm && level === next) await armPreviews().catch(() => undefined);
+}
+
+// Keep the permission read and lease write in the same sequence as lock
+// setup and revocation. A renewal already in flight cannot land after a
+// revocation, and a queued renewal cannot read the old lock setting.
+let leaseTask: Promise<void> = Promise.resolve();
+let leaseGeneration = 0;
+let witnessSequence = 0;
+
+function updateLease<T>(task: () => Promise<T>): Promise<T> {
+  const next = leaseTask.then(task);
+  leaseTask = next.then(() => undefined, () => undefined);
+  return next;
 }
 
 /**
- * Say that a REAL session is open, so previews may be rendered.
- *
- * Called after a real unlock and after a launch with no lock configured —
- * never from a duress session, and never speculatively.
+ * Read the persisted banner policy, not the Settings display fallback.
+ * Field Mode sets the preview level to 'none', so it cannot allow a name.
+ * Serialize the post itself with lock setup and revocation.
  */
-export async function armPreviews(): Promise<void> {
-  await writeSharedState(PREVIEWS_ARMED_FILE, armedMarker(Date.now()));
+export function withSenderPreviewPermission(
+  post: (allowName: boolean) => Promise<void>,
+): Promise<void> {
+  return updateLease(async () => {
+    if (session.mode !== 'real') return;
+    let allowName = false;
+    try {
+      const [status, preference, lease] = await Promise.all([
+        lockStatus(),
+        readSharedState(PREVIEW_LEVEL_FILE),
+        readSharedState(PREVIEWS_ARMED_FILE),
+      ]);
+      if (status.enabled === false && session.mode === 'real' &&
+          (preference === 'sender' || preference === 'full') &&
+          isLivePreviewLease(lease, Date.now())) {
+        // Like the message renderers, prove the container is writable without
+        // touching the lease. A simultaneous native check may win the witness
+        // write, which only makes this notice generic.
+        const witness = `missed-${++witnessSequence}`;
+        await writeSharedState('previews-witness', witness);
+        const [echo, currentLease] = await Promise.all([
+          readSharedState('previews-witness'),
+          readSharedState(PREVIEWS_ARMED_FILE),
+        ]);
+        allowName = echo === witness &&
+          currentLease === lease && isLivePreviewLease(currentLease, Date.now());
+      }
+    } catch {
+      // A failed preference or permission read may only make the notice generic.
+    }
+    if (session.mode === 'real') await post(allowName && level !== 'none');
+  });
 }
 
-/**
- * Push the lease's deadline out again.
- *
- * Called from the AppState listener on BACKGROUNDING, and only from a real
- * session — never on foregrounding, where it would race the relock decision:
- * relock's disarm is async, and a fire-and-forget renewal issued just before
- * it could land just after and re-arm a locked app. Backgrounding has no such
- * race; the session that is backgrounding is the session the lease describes.
- */
-export async function renewPreviews(): Promise<void> {
-  await armPreviews();
+/** A cold launch can supply its lock verdict before Settings is reachable. */
+export function armPreviews(bootStatus?: LockStatus): Promise<void> {
+  if (session.mode !== 'real') return Promise.resolve();
+  return updateLease(async () => {
+    const status = bootStatus ?? await lockStatus().catch(() => null);
+    if (status?.enabled !== false || session.mode !== 'real') {
+      await removeLease();
+      return;
+    }
+    // Native compares the lease bytes against the withdrawn lease. An arm
+    // in the same millisecond must still issue a different grant.
+    await writeSharedState(PREVIEWS_ARMED_FILE, armedMarker(Date.now(), ++leaseGeneration));
+  });
+}
+
+/** The same policy applies on backgrounding as on opening the workspace. */
+export function renewPreviews(): Promise<void> {
+  return armPreviews();
+}
+
+/** Withdraw previews before saving App Lock. A decoy change stays local. */
+export function withPreviewsDisarmed(change: () => Promise<void>): Promise<void> {
+  if (session.mode !== 'real') return change();
+  return updateLease(async () => {
+    if (session.mode === 'real') await removeLease();
+    try {
+      await change();
+    } finally {
+      if (session.mode === 'real') await removePrivateNotices();
+    }
+  });
 }
 
 /**
@@ -169,7 +263,11 @@ export async function renewPreviews(): Promise<void> {
  * must reach the decoy whatever happens, because somebody is standing over the
  * phone and an unusual outcome is itself the disclosure.
  */
-export async function disarmPreviews(): Promise<void> {
+export function disarmPreviews(): Promise<void> {
+  return updateLease(removeLease);
+}
+
+async function removeLease(): Promise<void> {
   try {
     await deleteSharedState(PREVIEWS_ARMED_FILE);
   } catch (err) {

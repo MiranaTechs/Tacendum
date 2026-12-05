@@ -1,4 +1,4 @@
-import { apiConsentDelete, apiConsentWrite } from './api.js';
+import { apiConsentDelete } from './api.js';
 import { CliError, EXIT } from './exit.js';
 import { isUserId, loadProfile, normalizeUserId } from './profile.js';
 import { type Reporter } from './output.js';
@@ -7,37 +7,41 @@ import { AuthSession } from './session.js';
 import { FileStores } from './stores.js';
 
 /**
- * `tacendum consent grant|revoke <account> <agent-id>` — the human's side of
- * the pairwise consent edge: grant writes the
- * directed (you -> agent) edge the server's send/inbox/typing predicates
- * enforce; revoke deletes it, and the next frame in either direction is
- * refused.
+ * `tacendum consent revoke <account> <agent-id>` and `tacendum consent list
+ * <account>` — the human's side of a pairwise consent edge. This command
+ * withdraws a consent edge this machine granted with an earlier build;
+ * granting is no longer offered. A revoke deletes the directed
+ * (you -> agent) edge the server's send, inbox and typing predicates
+ * enforce, so the frames that only the edge admitted are refused from then
+ * on. A frame the server admits on another ground — the agent's owner, or an
+ * account linked with that owner — still passes.
  *
  * The command PRESERVES the route's deliberate silence rather than
- * flattening it (the cmdCrewAdopt discipline):
+ * flattening it:
  *
- *  - 204 means ACCEPTED, indistinguishably: stored, already stored, aimed at
- *    an id that names nothing, or silently dropped over the cap (a
- *    uniformity whose over-cap lossiness is deliberate and disclosed in
- *    shared/src/consent.ts). So our output says "recorded" and states
- *    exactly that ambiguity — a sentence claiming "the agent can now reach
- *    you" would assert what the wire deliberately does not answer.
+ *  - 204 means ACCEPTED, indistinguishably: an edge was deleted, or there was
+ *    none to delete. So the output states that ambiguity instead of claiming
+ *    an edge existed.
  *  - There is deliberately no SERVER `consent list`: the server refuses
  *    consent enumeration to EVERYONE, the edge's own writer included
  *    — and the CLI never asks it to. What `consent list` prints is
  *    the CLIENT'S OWN MEMORY of the grants THIS CLIENT made
- *    (FileStores.loadConsentGrants — the machine_peers pattern the server
- *    route's header names as the intended shape), kept so a human can find
- *    a stale edge to revoke; without it, a full cap is unrecoverable
- *    except from ULIDs remembered by hand.
- *    No-enumeration is untouched: no route is asked, nothing is verified, and the
- *    copy says exactly whose record it is.
- *
- * In v1 this surface exists for CLI-account humans sharing rooms with
- * agents (and for the e2e gate that proves the predicate on the real wire);
- * the app's group-visible consent UX writes the same edges in a later
- * slice.
+ *    (`FileStores.loadConsentGrants`), kept so a human can find a stale edge
+ *    to revoke. No-enumeration is untouched: no route is asked, nothing is
+ *    verified, and the copy says exactly whose record it is.
  */
+
+/** What `consent grant` answers: nothing is read, written or sent. */
+export const CONSENT_GRANT_REMOVED =
+  'consent grant was removed; consent revoke and consent list remain';
+
+/**
+ * `tacendum consent grant …`, refused before any account, credential or
+ * network is touched. The arguments are not read, so none can be echoed.
+ */
+export function refuseConsentGrant(): never {
+  throw new CliError(EXIT.USAGE, CONSENT_GRANT_REMOVED);
+}
 
 export function cmdConsentList(name: string, report: Reporter): void {
   loadProfile(name);
@@ -67,32 +71,22 @@ export function cmdConsentList(name: string, report: Reporter): void {
 }
 
 export async function cmdConsent(
-  action: 'grant' | 'revoke',
+  action: 'revoke',
   name: string,
   rawAgent: string,
   report: Reporter,
 ): Promise<void> {
+  // An integration account is refused here, before any request
+  // (profile.ts, `RetiredIntegrationError`).
   const profile = loadProfile(name);
 
-  if (profile.accountClass === 'integration') {
-    // The server would refuse too (403 integration_forbidden) — an
-    // injectable node never writes authorization state — but the fixable
-    // mistake is HERE: consent is the human's own act, made from the human
-    // account.
-    throw new CliError(
-      EXIT.USAGE,
-      `${name} is an integration, and an integration can never write consent edges — ` +
-        'run this from the HUMAN account that is choosing to share',
-    );
-  }
   if (!isUserId(rawAgent)) {
-    // The VALUE is not echoed (the cmdCrewAdopt rule): a
-    // misconfigured variable puts a secret in this argument, and this error
-    // reaches stderr and --json.
+    // The VALUE is not echoed: a misconfigured variable puts a secret in
+    // this argument, and this error reaches stderr and --json.
     throw new CliError(
       EXIT.USAGE,
-      'that is not a user id — an agent id is 26 characters of Crockford base32, ' +
-        'printed by `tacendum whoami <name>` on the agent account',
+      'that is not a user id — an agent id is the 26 characters of Crockford base32 ' +
+        '`tacendum consent list` shows',
     );
   }
   const agent = normalizeUserId(rawAgent);
@@ -102,41 +96,28 @@ export async function cmdConsent(
 
   const stores = new FileStores(name);
   const auth = new AuthSession(name, stores);
-  if (action === 'grant') {
-    report.status('recording consent…');
-    await apiConsentWrite(auth, agent);
-    // The CLIENT's own memory of its own act (the header's list paragraph):
-    // recorded AFTER the 204 so a refused write records nothing, best-effort
-    // so a full disk cannot un-grant what the server just accepted.
-    try {
-      stores.recordConsentGrant(agent, Date.now());
-    } catch {
-      /* the grant stands; only the local list is poorer */
-    }
-    // The honest sentence for a deliberately uniform answer — see the
-    // header. `agent` is shape-locked above; the sanitizer is belt.
-    report.emit(
-      { ok: true, action: 'consented', account: name, agent: sanitizeServerField(agent) },
-      `${name}: consent recorded for ${sanitizeServerField(agent)} — if that id is an AI agent, ` +
-        'it may now exchange messages with you. The server answers the same for any id ' +
-        '(deliberate — the route teaches nothing about who exists), and quietly stores ' +
-        'nothing beyond your edge cap. Revoke any time: `tacendum consent revoke`; ' +
-        'this machine remembers its own grants: `tacendum consent list`.',
-    );
-    return;
-  }
   report.status('revoking consent…');
   await apiConsentDelete(auth, agent);
+  // The revoke stands on the server either way. A record this machine could
+  // not remove keeps this CLI refusing to send to that account, so the output
+  // says so rather than leaving the next refusal unexplained.
+  let recordKept = false;
   try {
     stores.removeConsentGrant(agent);
   } catch {
-    /* the revoke stands; the local list may keep a stale row to re-revoke */
+    recordKept = true;
   }
+  const shown = sanitizeServerField(agent);
   report.emit(
-    { ok: true, action: 'revoked', account: name, agent: sanitizeServerField(agent) },
-    `${name}: consent revoked for ${sanitizeServerField(agent)} — the server refuses its next ` +
-      'message to you and your next message to it (a revoke of an id you never consented ' +
-      'to answers the same). Messages already queued before the revoke can still drain ' +
-      'for up to their 30-day life.',
+    { ok: true, action: 'revoked', account: name, agent: shown, ...(recordKept ? { recordKept } : {}) },
+    `${name}: consent revoked for ${shown} — the server refuses new messages between you and it ` +
+      "that only this consent allowed; if you own it, or your account is linked with its owner's, " +
+      'those messages still go through (a revoke of an id you never consented to answers the ' +
+      'same). Messages already queued before the revoke can still arrive until the ' +
+      "queue's 30-day expiry setting lets them go." +
+      (recordKept
+        ? " This machine's record of the consent could not be removed, so this CLI still does " +
+          'not send to that account: run the revoke again.'
+        : ''),
   );
 }

@@ -60,9 +60,8 @@ Changes must preserve these security properties:
 ## Practicalities
 
 Run the full workspace suite only in an isolated local development
-environment. Some Vitest files use DynamoDB Local, the active Docker context,
-and installed or credentialed coding-agent binaries. Do not point the suite at
-shared or hosted services.
+environment. Some Vitest files use DynamoDB Local and the active Docker
+context. Do not point the suite at shared or hosted services.
 
 ```bash
 pnpm install

@@ -262,6 +262,7 @@ beforeEach(async () => {
   await messaging.start(ME);
   await flush();
   db.putAttachment!.mockClear();
+  db.putAttachment!.mockResolvedValue(true);
   api.downloadBlob!.mockClear();
   api.apiGetAttachmentUrl!.mockClear();
 });
@@ -484,6 +485,60 @@ describe('the STORAGE ceiling: the rate bounds cannot bound the SUM', () => {
     await deliverImage(1);
     expect(attachmentStates(msgIdFor(1))).toContain('failed');
     expect(attachmentStates(msgIdFor(1))).not.toContain('ready');
+  });
+
+  test('a relock while an avatar address is pending prevents the blob request', async () => {
+    let finish!: (address: { downloadUrl: string }) => void;
+    api.apiGetAttachmentUrl!.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await deliverAvatarCard(1);
+    expect(api.apiGetAttachmentUrl).toHaveBeenCalledWith('tok', 'att-avatar-1');
+
+    session.advanceEpoch();
+    finish({ downloadUrl: 'https://blobs/get' });
+    await flush();
+
+    expect(api.downloadBlob).not.toHaveBeenCalled();
+  });
+
+  test('a relock after the avatar downloads prevents the write and leaves storage available', async () => {
+    await restartWithStoredBytes(CEILING - STORED);
+    db.setPeerAvatar!.mockResolvedValue(STORED);
+    let finish!: (avatar: string) => void;
+    crypto.blobDecrypt!.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await deliverAvatarCard(1);
+    expect(api.downloadBlob).toHaveBeenCalledTimes(1);
+    expect(crypto.blobDecrypt).toHaveBeenCalledTimes(1);
+
+    session.advanceEpoch();
+    finish('cGxhaW4=');
+    await flush();
+
+    expect(db.setPeerAvatar).not.toHaveBeenCalled();
+    await deliverImage(1);
+    expect(attachmentStates(msgIdFor(1))).toContain('ready');
+  });
+
+  test('an avatar write resolving after relock neither notifies nor charges the ledger', async () => {
+    await restartWithStoredBytes(CEILING - STORED);
+    const notify = jest.fn();
+    const unsubscribe = messaging.subscribe(notify);
+    let finish!: (delta: number) => void;
+    db.setPeerAvatar!.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    try {
+      await deliverAvatarCard(1);
+      expect(db.setPeerAvatar).toHaveBeenCalledTimes(1);
+      notify.mockClear();
+
+      session.advanceEpoch();
+      finish(STORED);
+      await flush();
+
+      expect(notify).not.toHaveBeenCalled();
+      await deliverImage(1);
+      expect(attachmentStates(msgIdFor(1))).toContain('ready');
+    } finally {
+      unsubscribe();
+    }
   });
 });
 

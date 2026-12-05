@@ -4,8 +4,8 @@
  *
  * linking.ts drew every offer nonce from the `ulid` package's default
  * generator, which hunts for `globalThis.crypto` at first use. Hermes has
- * none and the app installs no polyfill (PLAN §7 rule 1 forbids a JS-side
- * RNG), so on a real device every unlink, every "Lost or stolen — revoke"
+ * none and the app installs no polyfill (the app's crypto rules forbid a
+ * JS-side RNG), so on a real device every unlink, every "Lost or stolen — revoke"
  * and the downgrade's dissolve threw `ULIDError: Failed to find a reliable
  * PRNG (PRNG_DETECT)` BEFORE any request left — the roster screen rendered
  * the LINK refusal over an unlink, a lost tablet's slot could never be

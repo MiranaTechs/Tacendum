@@ -92,6 +92,8 @@ jest.mock('../src/db', () => ({
   setDisappearTimer: jest.fn(async () => true),
   armExpiry: jest.fn(),
   sweepExpired: jest.fn(async () => 0),
+  nextExpiryAt: jest.fn(async () => null),
+  getGroup: jest.fn(async () => null),
   getChat: jest.fn(async () => undefined),
   // reads
   hasSeen: jest.fn(),
@@ -138,8 +140,10 @@ jest.mock('../src/db', () => ({
   unblockPeer: jest.fn(),
 }));
 
+import { AppState } from 'react-native';
 import type { ProfileRow } from '../src/db';
 import { BlockedPeerError, messaging } from '../src/messaging';
+import { clearFocusedConversation, setFocusedConversation } from '../src/messageSound';
 import { session } from '../src/session';
 
 type Mocks = Record<string, jest.Mock>;
@@ -578,6 +582,16 @@ describe('sending while a timer is set', () => {
 });
 
 describe('the sweep', () => {
+  const initialAppState = AppState.currentState;
+  beforeEach(() => {
+    AppState.currentState = 'active';
+    setFocusedConversation(FRIEND);
+  });
+  afterEach(() => {
+    clearFocusedConversation(FRIEND);
+    AppState.currentState = initialAppState;
+  });
+
   it('arms what is visible, then removes what is past its time', async () => {
     await start();
     db.getChat!.mockResolvedValue({ peerId: FRIEND, disappearSec: 90 });

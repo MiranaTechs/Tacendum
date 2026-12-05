@@ -19,3 +19,13 @@ export function currentLocation(timeoutMs: number): Promise<PickedLocation> {
 export function previewFile(dataB64: string, name: string): Promise<void> {
   return NativeAttach.previewFile(dataB64, name);
 }
+
+/** Close only the owned preview, including a presentation still in flight. */
+export async function dismissPreview(): Promise<void> {
+  await NativeAttach.dismissPreview?.();
+}
+
+/** Release the photo picker's copy after JS has taken its bytes. */
+export async function releasePickedPhoto(uri: string): Promise<void> {
+  await NativeAttach.releasePickedPhoto?.(uri);
+}

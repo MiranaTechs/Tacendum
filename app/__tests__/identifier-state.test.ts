@@ -18,9 +18,9 @@
  *     `request()` against a scripted fetch, the api.serverahead discipline:
  *     the route, the bearer, no body; the strict parse (a rider field is a
  *     ServerAheadError, never stripped); and the FOUR resolutions — 'state'
- *     on 200, 'absent' on 404 (TODAY'S production server, fef7a0dc, has no
- *     such route and the app must keep working against it until the
- *     new server deploys), 'refused' on every other http answer, 'failed' on
+ *     on 200, 'absent' on 404 (a server that has no such route answers
+ *     404, and the app must keep working against a server like that),
+ *     'refused' on every other http answer, 'failed' on
  *     a transport failure (no network, the deadline, a duress session).
  *
  *  2. THE MODULE (accountsUsername.getIdentifierState), deps-injected like
@@ -412,7 +412,7 @@ describe('getIdentifierState: the state route first, the legacy read as the fall
 
 describe('the 60 s cache and invalidateIdentifierState()', () => {
   test('a landed answer is served from memory for IDENTIFIER_STATE_CACHE_MS and re-read at the boundary', async () => {
-    // RE-CUT 2026-10-08 (the gate pass): 60 s → 2 s. A minute-long app-wide
+    // The cache lives 2 s, not 60 s: a minute-long app-wide
     // memory replayed the reported symptoms (the claim form, the attach
     // form, the false "verify an email first" door) for up to a minute after
     // a sibling's change, a link completion or a revocation; what remains

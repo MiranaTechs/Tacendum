@@ -12,11 +12,16 @@ import {
 import { dirname, join } from 'node:path';
 import { ErrorCode, LibSignalErrorBase } from '@signalapp/libsignal-client';
 import { apiGetAttachmentUrl, downloadBlob, type Credential } from './api.js';
-import { applyOwnerNotifyPreference, composeNotifyPreferenceAck } from './ai-notify-preference.js';
 import { BlobCipherError, decryptBlob } from './attachments.js';
 import { b64ToBytes } from './bytes.js';
 import { decryptEnvelope, isIdentityChange } from './messaging.js';
-import { RETAIN_MS, UNDELIVERED_FILE, type MessageLog, type MessageRecord } from './msglog.js';
+import {
+  RETAIN_MS,
+  UNDELIVERED_FILE,
+  inboundRecord,
+  type MessageLog,
+  type MessageRecord,
+} from './msglog.js';
 import type { Reporter } from './output.js';
 import { maySpool, prefixLines, renderBody, sanitizeServerField } from './render.js';
 import { groupBodyRenderer, mentionNames } from './room-render.js';
@@ -25,8 +30,6 @@ import { CliError } from './exit.js';
 import { writeFileAtomic, type FileStores } from './stores.js';
 import { stateDir } from './config.js';
 import { withFileLock, withFileLockAsync } from './lock.js';
-import { readProfile } from './profile.js';
-import { AuthSession } from './session.js';
 import type { WsClient } from './wsclient.js';
 
 /**
@@ -60,21 +63,6 @@ export interface InboundOptions {
    * in this phase.
    */
   attachments?: { token: Credential; saveDir: string } | undefined;
-  /**
-   * `listen --detail` (§3.7): print a message's DETAIL after its
-   * brief, and carry it in the `--json` record. OFF by default, in both
-   * modes, and the default is the decision — `listen` is a stream people
-   * grep, and a 3 000-character finding wrapping between two `[peer] …` lines
-   * would end that. Brief-first everywhere; the rest on request.
-   *
-   * `sync` and `send --drain` never set it: they are not reading surfaces,
-   * and `tacendum inbox --detail` is where a spooled detail is read.
-   */
-  detail?: boolean | undefined;
-  /** Test seam for the owner preference acknowledgement. Production routes
-   * through send.ts's connect-before-ratchet transport below. */
-  notifyPreferenceAck?:
-    ((message: { to: string; body: string; notify: false }) => Promise<void>) | undefined;
 }
 
 export interface Inbound {
@@ -578,7 +566,7 @@ function rewriteUndelivered(
  *     ratchet refuses the same ciphertext twice, so a decrypted-and-lost
  *     message is lost for good.
  *   - Not acking costs re-downloading a backlog that, for a send-only
- *     integration account, is approximately empty — and it is self-limiting,
+ *     account, is approximately empty — and it is self-limiting,
  *     because the queue TTL is 30 days.
  *
  * So the default is: observe, do not decrypt, do not ack, and SAY SO. Making
@@ -684,36 +672,8 @@ async function saveInboundAttachment(
   }
 }
 
-/**
- * Return a durable owner preference acknowledgement through send.ts's
- * one-shot authenticated transport. The inbound decrypt proved this pair has
- * a session; the transport still connects before touching the ratchet and
- * seals under the shared account lock. The carrier is deliberately quiet so
- * changing notification delivery cannot itself create a notification.
- */
-async function sendNotifyPreferenceAck(args: {
-  account: string;
-  stores: FileStores;
-  to: string;
-  body: string;
-}): Promise<void> {
-  // Dynamic to keep send.ts's command-time inbound attachment from forming
-  // a module-initialization cycle. The runtime operation itself is still the
-  // one authorized send implementation: it dials before bootstrap/encrypt,
-  // takes the ratchet lock, sends, and waits for the receipt.
-  const { sendEncryptedAll } = await import('./send.js');
-  await sendEncryptedAll({
-    stores: args.stores,
-    auth: new AuthSession(args.account, args.stores),
-    to: args.to,
-    messages: [{ body: args.body, notify: false }],
-  });
-}
-
 export function attachInbound(opts: InboundOptions): Inbound {
   const { name, userId, stores, ws, report, log, consume } = opts;
-  const profileRead = readProfile(name);
-  const ownerUserId = profileRead.kind === 'ok' ? profileRead.profile.ownerUserId : undefined;
   const probe = probeStorePersistence(stores);
   // Retention parity for the quarantine: `applyRetention` runs on every
   // consuming command, so its sibling file must too — a preserved row must
@@ -803,98 +763,50 @@ export function attachInbound(opts: InboundOptions): Inbound {
           // decided their content does not belong on a surface with a long
           // memory, and a spool remembers longer than any terminal.
           if (maySpool(rendered) && !blocked) {
-            // WHAT IS PERSISTED IS DATED BY THE LOCAL CLOCK'S CEILING.
-            // `frame.ts` is server-controlled and unbounded (MsgFrame.ts in
-            // packages/shared is a bare z.number()), and both retention
-            // predicates trust the stored value: a future-dated ts makes the
-            // row immortal in the spool (`applyRetention`'s
-            // `now - ts >= RETAIN_MS` stays false until the claimed date —
-            // verified by execution 2026-07-30) and would have done the same
-            // in the quarantine. Capping at Date.now() means the server can
-            // backdate a record into earlier expiry — a power it already has
-            // by withholding delivery — but can no longer date plaintext into
-            // a future it wants it to outlive the 30-day ceiling for. Display
-            // (`report.line` below) still shows the frame's own ts; only what
-            // reaches disk is capped.
-            const persistedTs = Math.min(frame.ts, Date.now());
-            // The room trigger metadata rides grp.msg rows ONLY: a bare 1:1 mention's `men` is dropped
-            // here on purpose — the trigger surface is rooms, and metadata
-            // persisted "just in case" is the store-less rule eroding.
-            const roomMeta =
-              rendered.tcm === 'grp.msg'
-                ? {
-                    ...(rendered.grp ? { grp: rendered.grp } : {}),
-                    //the room message id, the second half
-                    // of the §5.3 row key a rounds answer replies to. It
-                    // rides in `roomMeta` so BOTH literals below — the spool
-                    // append AND the quarantine — carry it: a field present
-                    // in one and missing from the other is silently lost on
-                    // exactly the recovery path nobody exercises.
-                    ...(rendered.rm ? { rm: rendered.rm } : {}),
-                    ...(rendered.men ? { men: true } : {}),
-                    // The wrapper's AI-origin marker, recorded per
-                    // author so the room send path can drop an unmentioned
-                    // agent's leg — the CLI's marker-record agent signal.
-                    ...(rendered.ai ? { ai: true } : {}),
-                  }
-                : {};
-            //the DETAIL, which is BODY and not room routing
-            // — so it rides its own object rather than `roomMeta`'s, and is
-            // not gated on `grp.msg`: a 1:1 attend answer stays a `msg` and
-            // may carry one (R3). Extracted into a shared object for
-            // `roomMeta`'s exact reason: BOTH literals below — the spool
-            // append AND the quarantine — must carry it, and a field present
-            // in one and missing from the other is silently lost on exactly
-            // the recovery path nobody exercises. Empty is no field: the
-            // renderer already collapsed an absent, non-string or
-            // control-only `d` to '' (render.ts `detailOf`).
-            const bodyMeta = rendered.detail ? { detail: rendered.detail } : {};
+            // ONE RECORD, built once by `inboundRecord` (msglog.ts) — the same
+            // construction `listen --calls` uses — and written to the spool,
+            // or, if that write fails, to the quarantine exactly as it is.
+            // What the construction settles:
+            //  - WHAT IS PERSISTED IS DATED BY THE LOCAL CLOCK'S CEILING
+            //    (`receiptTs`). `frame.ts` is server-controlled and unbounded
+            //    (MsgFrame.ts in packages/shared is a bare z.number()), and
+            //    both retention predicates trust the stored value: a
+            //    future-dated ts would keep the row, plaintext and all, in the
+            //    spool or the quarantine until the claimed date. Capped, the
+            //    server can backdate a record into earlier expiry — a power it
+            //    already has by withholding delivery — but cannot date
+            //    plaintext into a future past the 30-day ceiling. Display
+            //    (`report.line` below) still shows the frame's own ts; only
+            //    what reaches disk is capped.
+            //  - The room metadata rides grp.msg rows ONLY: the room id, the
+            //    mentions-self flag and the wrapper's AI-origin marker,
+            //    recorded per author so the room send path leaves an agent
+            //    out. A bare 1:1 mention's `men` is not kept: metadata
+            //    persisted "just in case" is the store-less rule eroding.
+            const record = inboundRecord(frame, rendered);
             try {
-              log.append({
-                id: frame.msgId,
-                dir: 'in',
-                peer: frame.from,
-                ts: persistedTs,
-                tcm: rendered.tcm,
-                text: rendered.text,
-                read: false,
-                ...(rendered.ref ? { ref: rendered.ref } : {}),
-                ...(rendered.ofs ? { ofs: rendered.ofs } : {}),
-                ...bodyMeta,
-                ...roomMeta,
-              });
+              log.append(record);
             } catch (err) {
-              // PRESERVE, THEN FAIL CLOSED (an earlier review). Leaving the row
-              // queued cannot recover it: the ratchet durably advanced when
-              // the decrypt succeeded, so the redelivered ciphertext is
-              // refused as a duplicate and purged as poison on the next
-              // connect. This process holds the last decryptable copy, so it
+              // PRESERVE, THEN FAIL CLOSED. Leaving the row queued cannot
+              // recover it: the ratchet durably advanced when the decrypt
+              // succeeded, so the redelivered ciphertext is refused as a
+              // duplicate and purged on the next connect that consumes the
+              // queue. This process holds the last decryptable copy, so it
               // goes to the undelivered quarantine (0600, retention-covered)
               // where the operator can recover it. Still no ack and no
               // markSeen: the ack's only power is to delete the server row,
-              // and nothing is bought by spending it on a write that failed —
-              // the unacked row is what keeps the failure loud on every
-              // reconnect. Residual, stated honestly: if the quarantine write
-              // ALSO failed (a full disk fails both), the rendered line below
-              // is the last time this message exists anywhere.
-              const preserved = quarantineUndelivered(name, {
-                id: frame.msgId,
-                dir: 'in',
-                peer: frame.from,
-                ts: persistedTs,
-                tcm: rendered.tcm,
-                text: rendered.text,
-                read: false,
-                ...(rendered.ref ? { ref: rendered.ref } : {}),
-                ...(rendered.ofs ? { ofs: rendered.ofs } : {}),
-                // The quarantine is the same record, preserved whole — a
-                // recovered row must trigger exactly as the lost one would,
-                // and must READ as the lost one would: this file holds the
-                // last copy of the plaintext, and half a message recovered is
-                // a finding whose evidence is gone.
-                ...bodyMeta,
-                ...roomMeta,
-              });
+              // and nothing is bought by spending it on a write that failed;
+              // the next connect that consumes the queue gets the row again
+              // and discards it as a duplicate. If the quarantine write also
+              // fails (a full disk fails both), the line printed below, when
+              // the message has text, may be the only copy of the plaintext
+              // this client has left.
+              //
+              // The quarantine holds the same record, whole — a recovered row
+              // must trigger exactly as the lost one would, and must READ as
+              // the lost one would: this file may hold this client's only
+              // copy of the plaintext.
+              const preserved = quarantineUndelivered(name, record);
               // `localErrno`, never `err.message`: an fs error's message
               // quotes the spool path, and the path carries the account name.
               // The `preserved` path below DOES still travel — it, too,
@@ -916,18 +828,6 @@ export function attachInbound(opts: InboundOptions): Inbound {
                 // the plaintext AND the one an attacker most wants to forge
                 // on. Losing a line here is unacceptable, which is why the
                 // rule prefixes rather than flattens (render.ts, round 14).
-                //
-                // THE DETAIL RIDES ALONG UNGATED BY `--detail`, which is the
-                // one place on this path the flag has no business. Everywhere
-                // else `--detail` chooses how much of a message a reader is
-                // shown, and the rest stays on disk. Here there IS no disk:
-                // both writes failed, so this line is the whole custody of
-                // the message, and a flag nobody passed would silently
-                // destroy the half the quarantine literal argues hardest to
-                // keep ("half a message recovered is a finding whose evidence
-                // is gone"). Same indentation as the reading surface, through
-                // the same `prefixLines`, so a recovered line reads the way
-                // the delivered one would have.
                 report.line(
                   {
                     from: shownFrom,
@@ -935,12 +835,8 @@ export function attachInbound(opts: InboundOptions): Inbound {
                     ts: frame.ts,
                     unlogged: true,
                     text: rendered.text,
-                    ...(rendered.detail ? { detail: rendered.detail } : {}),
                   },
-                  rendered.detail
-                    ? `${prefixLines(`[${shownFrom}] `, rendered.text)}\n` +
-                        prefixLines(`[${shownFrom}]     `, rendered.detail)
-                    : prefixLines(`[${shownFrom}] `, rendered.text),
+                  prefixLines(`[${shownFrom}] `, rendered.text),
                 );
               }
               return;
@@ -954,9 +850,8 @@ export function attachInbound(opts: InboundOptions): Inbound {
           // used to say, and it was false: CallSession opens the same
           // envelopes, recorded nothing, and ACKED the card — which destroys
           // the server's only copy and leaves the ratchet refusing redelivery,
-          // so a calls-only bot could never learn any peer's name and the
-          // pairing confirmation the card exists for could never complete.
-          // Both paths record it now (an earlier review).
+          // so a calls-only client could never learn any peer's name. Both
+          // paths record it.
           if (!blocked && rendered.tcm === 'profile' && rendered.peerName) {
             try {
               stores.setPeerName(frame.from, rendered.peerName);
@@ -965,49 +860,9 @@ export function attachInbound(opts: InboundOptions): Inbound {
             }
           }
 
-          // The preference rides an ordinary encrypted profile frame so old
-          // clients keep their existing carrier behaviour. Authority comes
-          // from the authenticated frame sender matching this integration's
-          // immutable owner binding; profile prose and displayed names never
-          // participate. Persist before deleting the relay copy. If the
-          // preference file cannot be written, the owner sees no application
-          // ack and can retry in a fresh encrypted frame; redelivering this
-          // ciphertext cannot help because the receive ratchet has advanced.
-          let notifyPreferenceAck: string | undefined;
-          if (!blocked) {
-            try {
-              const applied = applyOwnerNotifyPreference(name, frame.from, ownerUserId, text);
-              if (applied !== null) notifyPreferenceAck = composeNotifyPreferenceAck(applied);
-            } catch {
-              report.note(
-                '!! notification preference could not be saved — request not applied; retry from phone',
-              );
-            }
-          }
-
           stores.markSeen(frame.msgId);
           ws.send({ type: 'ack', msgId: frame.msgId });
           consumed += 1;
-
-          // Application acknowledgement is separate from the relay ack. A
-          // lost receipt does not roll back the durable setting and must not
-          // re-enter the decrypt classifier below. Retrying the same q causes
-          // `applyOwnerNotifyPreference` to return the stored pair and sends
-          // this acknowledgement again without rebinding anything.
-          if (notifyPreferenceAck !== undefined) {
-            try {
-              const message = { to: frame.from, body: notifyPreferenceAck, notify: false as const };
-              if (opts.notifyPreferenceAck !== undefined) {
-                await opts.notifyPreferenceAck(message);
-              } else {
-                await sendNotifyPreferenceAck({ account: name, stores, ...message });
-              }
-            } catch {
-              report.note(
-                '!! notification preference applied; acknowledgement could not be sent — retry from phone',
-              );
-            }
-          }
 
           // THE ACK IS THE END OF THE DECRYPT. Everything below is rendering,
           // and it gets its own catch because the one below is a DECRYPT
@@ -1055,13 +910,6 @@ export function attachInbound(opts: InboundOptions): Inbound {
               await saveInboundAttachment(opts.attachments, text, report);
             }
 
-            // §3.7: `text` is the BRIEF on every surface, and the
-            // detail is a second thing this line may or may not be asked for.
-            // Gated on the flag in `--json` too, so the two modes agree about
-            // what `--detail` means — a machine consumer that wants the whole
-            // answer asks for it exactly as a human does, and a stream nobody
-            // asked to widen stays the width it was.
-            const showDetail = opts.detail === true && rendered.detail !== undefined;
             const record = {
               from: shownFrom,
               msgId: frame.msgId,
@@ -1069,7 +917,6 @@ export function attachInbound(opts: InboundOptions): Inbound {
               tcm: rendered.tcm,
               carrier: rendered.carrier,
               text: rendered.text,
-              ...(showDetail ? { detail: rendered.detail } : {}),
             };
             // A machine consumer gets everything, tagged. A human gets the same
             // split the phone makes: carriers are state changes, not lines of
@@ -1104,19 +951,7 @@ export function attachInbound(opts: InboundOptions): Inbound {
               report.note(prefixLines(`[${shownFrom}] (${rendered.tcm}) `, rendered.text));
               return;
             }
-            report.line(
-              record,
-              showDetail
-                ? // Brief first, then the detail INDENTED under it, through
-                  // the same `prefixLines` the brief uses — every line of it,
-                  // for that helper's whole reason: this is peer plaintext
-                  // and its newlines are the peer's, so a line of it must
-                  // never start at column zero where a `GCALL …` it wrote
-                  // would read as something this program said.
-                  `${prefixLines(`[${shownFrom}] `, rendered.text)}\n` +
-                    prefixLines(`[${shownFrom}]     `, rendered.detail as string)
-                : prefixLines(`[${shownFrom}] `, rendered.text),
-            );
+            report.line(record, prefixLines(`[${shownFrom}] `, rendered.text));
           } catch (renderErr) {
             // Named, never re-acked, and never rule-4-unsafe: only the id,
             // the already-public peer address and a shape-checked errno —

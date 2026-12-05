@@ -1,21 +1,20 @@
 /**
- * TOML key identity, shared by the two TOML mergers (mcp-install.ts's
- * `[mcp_servers.tacendum]` table, hostconfig.ts's top-level `notify` key).
+ * TOML key identity, for `teardown`'s edits of the Codex configuration file
+ * (teardown-hosts.ts: the `[mcp_servers.tacendum]` table and its sub-tables,
+ * and the top-level `notify` key).
  *
  * TOML lets the SAME key be spelled many ways: `[mcp_servers.tacendum]`,
  * `[mcp_servers."tacendum"]`, `['mcp_servers'.'tacendum']`,
  * `[ mcp_servers . tacendum ]`, even `["mcp_servers"."tacendum"]` —
- * every one of them names the one table `mcp_servers.tacendum`. Both mergers
- * used to compare header TEXT, so any spelling but the bare one went
- * unrecognised and the merge appended a second definition of a key the file
- * already had — invalid TOML, in a config file OTHER tools own. Key identity
- * is a property of the PARSED path, and this module is the one place that
- * parsing lives.
+ * every one of them names the one table `mcp_servers.tacendum`. Comparing
+ * header TEXT would recognise only the bare spelling and miss the others,
+ * in a config file OTHER tools own. Key identity is a property of the PARSED
+ * path, and this module is the one place that parsing lives.
  *
  * Scope, on purpose: key paths and LEXICAL LINE STRUCTURE — never value
- * semantics. The mergers are line-based precisely so the operator's
- * formatting and comments survive untouched, and a line-based merge needs
- * one more fact this module now owns: WHICH lines are syntax at all. TOML
+ * semantics. The edits are line-based precisely so the operator's
+ * formatting and comments survive untouched, and a line-based edit needs
+ * one more fact this module owns: WHICH lines are syntax at all. TOML
  * values span lines — multiline basic strings ("""…"""), multiline literal
  * strings ('''…'''), reflowed arrays — and a scanner that reads every line
  * as potential syntax treats a `[mcp_servers.tacendum]` INSIDE a string as
@@ -174,7 +173,7 @@ export interface TomlStructureScan {
   structural: boolean[];
   /** Index of the first line that cannot be lexed as TOML (an unterminated
    * single-line string, a close bracket with nothing open); null when the
-   * file lexes clean. A merger must refuse such a file, not guess at it. */
+   * file lexes clean. An editor must refuse such a file, not guess at it. */
   malformedAt: number | null;
   /** The file ends inside an unterminated multiline string or bracket —
    * there IS no top-level position at EOF to append to. */
@@ -283,7 +282,7 @@ function lexValueLine(line: string, start: number, st: LexState): boolean {
  * level? A line inside a multiline string or a reflowed array is value
  * content — `[mcp_servers.tacendum]` there is seven characters of prose,
  * not a header, and choosing it as a section boundary or an insertion point
- * is how a line-based merge corrupts a valid file while reporting success.
+ * is how a line-based edit corrupts a valid file while reporting success.
  *
  * Structural lines that are not assignments (headers, comments, blanks,
  * opaque garbage) never open a continuation; an assignment's value is lexed
@@ -327,7 +326,7 @@ export function scanTomlStructure(lines: readonly string[]): TomlStructureScan {
  * avoid emitting mixed endings, so the caller must refuse rather than pick.
  *
  * A uniformly-CRLF file round-trips exactly: every \r sits in a \r\n pair,
- * so normalize-then-restore touches no byte that was not edited — the merge
+ * so normalize-then-restore touches no byte that was not edited — an edit
  * must never hand the operator a whole-file line-ending diff.
  */
 export function splitTomlLines(text: string): { lines: string[]; eol: '\n' | '\r\n' } | null {

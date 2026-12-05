@@ -1,0 +1,12 @@
+[Unit]
+Description=Tacendum listen (fixture-human) — listen — end-to-end encrypted message intake
+
+[Service]
+ExecStart=@@HOME@@/node/bin/node @@ENTRY@@ listen fixture-human --plain
+Restart=always
+RestartSec=60
+StandardOutput=null
+StandardError=append:@@HOME@@/.tacendum/state/fixture-human/service.err.log
+
+[Install]
+WantedBy=default.target

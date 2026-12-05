@@ -78,7 +78,7 @@ describe('unknown-option errors do not echo the rejected text', () => {
   });
 
   it('still names a near-miss of a real flag, which is what the error is for', () => {
-    for (const [typo, real] of [['--titel', 'titel'], ['--jsn', 'jsn'], ['--acount', 'acount']]) {
+    for (const [typo, real] of [['--titel', 'titel'], ['--jsn', 'jsn'], ['--unred', 'unred']]) {
       try {
         parseArgs([typo]);
       } catch (err) {
@@ -97,13 +97,18 @@ describe('unknown-option errors do not echo the rejected text', () => {
   });
 });
 
-describe('register accepts the flag its help documents', () => {
-  it('parses --integration instead of rejecting it as unknown', () => {
-    // The register dispatch reads flagBool(args, '--integration'), but the
-    // parser threw first: the documented safe path was unreachable, so every
-    // account the product created was human-class.
-    const args = parseArgs(['ci', '--integration'], { boolean: ['--integration'] });
-    expect(args.flags.get('--integration')).toBe(true);
-    expect(args.positionals).toEqual(['ci']);
+describe('register takes no class flag', () => {
+  it('register --integration is an unknown option', () => {
+    // `register` parses with no flags of its own: an account this client
+    // creates is an ordinary one, and the flag is refused like any typo.
+    let err: unknown;
+    try {
+      parseArgs(['ci', '--integration']);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(CliError);
+    expect((err as CliError).exitCode).toBe(EXIT.USAGE);
+    expect((err as CliError).message).toContain('unknown option');
   });
 });

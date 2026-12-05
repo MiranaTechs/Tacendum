@@ -11,12 +11,11 @@ import { CliError, EXIT } from './exit.js';
  * the directory's inherited ACL says" is strictly worse than not running:
  * every honest sentence in the README about credential-at-rest would be
  * false on exactly the machine that read it. The same POSIX assumption
- * recurs across the package (0600 backups in hostconfig.ts, lock files,
- * spawn of `security`/`secret-tool`), so the refusal is whole-CLI, not
- * per-backend.
+ * recurs across the package (0600 backups and lock files, spawn of
+ * `security`/`secret-tool`), so the refusal is whole-CLI, not per-backend.
  *
  * WHY REFUSE RATHER THAN CARVE OUT: a Windows carve-out ("file backend at
- * your own risk") is a support claim wearing a flag, and B6 pins the line —
+ * your own risk") is a support claim wearing a flag, so the line is pinned:
  * no Windows support sentence anywhere until a DPAPI/wincred credential
  * backend exists WITH a CI matrix row. When that backend lands, this guard
  * is deleted in the same commit that adds the CI row, not loosened first.

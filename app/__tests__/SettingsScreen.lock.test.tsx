@@ -14,12 +14,16 @@ import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import * as decoy from '../src/decoy';
 import * as lock from '../src/lock';
+import { armPreviews, PREVIEW_LEVEL_FILE, PREVIEWS_ARMED_FILE, setPreviewLevel } from '../src/previews';
 import { SettingsScreen } from '../src/screens/SettingsScreen';
 import { session } from '../src/session';
 
 const keychain = (
   jest.requireMock('tacendum-crypto') as { __keychain: Map<string, string> }
 ).__keychain;
+const shared = (jest.requireMock('tacendum-crypto') as {
+  __sharedState: Map<string, string>;
+}).__sharedState;
 
 async function render(): Promise<ReactTestRenderer.ReactTestRenderer> {
   let tree!: ReactTestRenderer.ReactTestRenderer;
@@ -67,7 +71,37 @@ async function doubleTap(
 
 beforeEach(() => {
   keychain.clear();
+  shared.clear();
   session.setMode('real');
+});
+
+test('turning App Lock on withdraws previews and turning it off restores the chosen level', async () => {
+  jest.spyOn(decoy, 'setupDecoy').mockResolvedValue(undefined);
+  await setPreviewLevel('full');
+  await armPreviews();
+  expect(shared.has(PREVIEWS_ARMED_FILE)).toBe(true);
+  const tree = await render();
+  try {
+    await press(tree, 'settings-lock-enable');
+    await typeDigits(tree, '111222');
+    await press(tree, 'pin-submit');
+    await typeDigits(tree, '111222');
+    await press(tree, 'pin-submit');
+    await press(tree, 'settings-lock-commit');
+    expect(keychain.get('lock.enabled')).toBe('1');
+    expect(shared.has(PREVIEWS_ARMED_FILE)).toBe(false);
+    expect(shared.get(PREVIEW_LEVEL_FILE)).toBe('full');
+
+    await press(tree, 'settings-lock-disable');
+    await typeDigits(tree, '111222');
+    await press(tree, 'pin-submit');
+    expect(keychain.has('lock.enabled')).toBe(false);
+    expect(shared.has(PREVIEWS_ARMED_FILE)).toBe(true);
+    expect(shared.get(PREVIEW_LEVEL_FILE)).toBe('full');
+  } finally {
+    await ReactTestRenderer.act(() => tree.unmount());
+    jest.restoreAllMocks();
+  }
 });
 
 test('a double-tap on the PIN submit runs exactly one verify', async () => {

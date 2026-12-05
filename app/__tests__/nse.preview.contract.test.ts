@@ -1,10 +1,12 @@
 import {
   MENTION_MARK,
+  RESERVED_CARRIER_MAX_WRAPPERS,
   displayText,
   encodeEnvelope,
   isCarrierEnvelope,
   previewFor,
   parseEnvelope,
+  RETIRED_TEXT,
   UNSUPPORTED_TEXT,
 } from '../src/envelope';
 import * as crypto from 'tacendum-crypto';
@@ -37,11 +39,12 @@ const artifact = (rel: string) => readFileSync(join(__dirname, rel), 'utf8');
  * the carrier set, a schema loosened under the Swift guard) fails here and
  * names the Swift file, instead of shipping as a silent disagreement.
  *
- * WHAT THIS DOES AND DOES NOT PROVE, plainly: it proves `envelope.ts` still
- * honours every claim the Swift switch was written against. It cannot prove
- * the Swift still matches its own transcript — that half needs a device (the row "Group banner attribution from a real push"). Keeping the table
- * literal is what makes the device check a comparison rather than an
- * investigation.
+ * This suite checks the TypeScript side of the preview contract. The Swift
+ * host test in app/ios/TacendumNSE/tests/main.swift replays the same bodies
+ * through `classify`, checks every shared reserved-carrier vector against the
+ * extension's reserved-carrier rule, and runs the vectors marked reserved
+ * through `classify` too. Verify group banner attribution separately on a
+ * device receiving a real push.
  *
  * The Swift's five outcomes:
  *   silent    transport — no banner may carry it (delivered as the untouched
@@ -152,6 +155,28 @@ const TABLE: readonly Row[] = [
   ['call signalling, truncated', '{"tcm":"call.offer","sdp":"x', { outcome: 'silent' }],
   ['x., a shape no build has seen', '{"tcm":"x.handoff","p":{"deep', { outcome: 'silent' }],
   ['x., well-formed', '{"tcm":"x.ack"}', { outcome: 'silent' }],
+  // -- the reserved namespace however it is written (the shared vectors in
+  // fixtures/reserved-carrier-vectors.json hold every shape the rule tells
+  // apart; these rows pin what each shape becomes in this table) ----------
+  ['x., spaced after the colon', '{"tcm": "x.approval","id":"01REQ"}', { outcome: 'silent' }],
+  ['x., cut off inside its kind after a line feed', '{"tcm":\n"x.edi', { outcome: 'silent' }],
+  [
+    'x., spaced, inside a device leg',
+    JSON.stringify({ tcm: 'dev.msg', m: M, b: '{"tcm": "x.ack"}' }),
+    { outcome: 'silent' },
+  ],
+  // A wrapper inside a wrapper is no build's conversation: the app treats it
+  // as a carrier, and the extension names neither the room nor the sender.
+  ['a room message inside a room message', grpMsg(grpMsg('inner')), { outcome: 'silent' }],
+  // Text that only resembles a control is not structure to any build, and
+  // keeps its words on both surfaces.
+  ['upper-case TCM is text', '{"TCM":"x.approval","id":"01REQ"}', { outcome: 'text' }],
+  ['a space before the colon is text', '{"tcm" :"x.approval"}', { outcome: 'text' }],
+  [
+    'a control quoted after other words is text',
+    'it said {"tcm":"x.approval"} and stopped',
+    { outcome: 'text' },
+  ],
   // -- rooms: a grp.msg previews as what it wraps ------------------------
   ['a photo in a room', grpMsg(image), { outcome: 'constant', shown: 'Photo' }],
   ['a document in a room', grpMsg(file), { outcome: 'constant', shown: 'Document' }],
@@ -279,16 +304,21 @@ describe('the transcript agrees with envelope.ts, row by row', () => {
 
 describe('the strict half of the wire schema, as the Swift guard mirrors it', () => {
   // Each of these is refused WHOLE by the app's parser, so the Swift guard
-  // refuses it a room title: the thread will say "Unsupported message" and a
-  // lock screen that had said "Photo" — or shown the room's name — would
-  // have said more than the app. One row per clause of the guard.
+  // refuses it a room title: the thread shows the fallback line (the retired
+  // line for a `msg` body, "Unsupported message" for the rest) and a lock
+  // screen that had said "Photo" — or shown the room's name — would have
+  // said more than the app. One row per clause of the guard.
   const refused: ReadonlyArray<[string, string]> = [
     ['a short g', grpMsg(image, { g: '01SHORT' })],
     ['a short m', grpMsg(image, { m: '01SHORT' })],
     ['a missing m', grpMsg(image, { m: undefined })],
     ['an empty body', grpMsg('')],
     ['an oversized body', grpMsg('a'.repeat(20_001))],
-    ['a nested room envelope', grpMsg(grpMsg('inner'))],
+    // (A room message inside a room message is a carrier, in the table above.)
+    [
+      'another room envelope inside a room message',
+      grpMsg(JSON.stringify({ tcm: 'grp.new', g: G, nm: 'Kitchen', ms: [M], n: 1 })),
+    ],
     ['a negative sq', grpMsg(image, { sq: -1 })],
     ['a fractional sq', grpMsg(image, { sq: 1.5 })],
     ['a boolean sq', grpMsg(image, { sq: true })],
@@ -322,8 +352,9 @@ describe('the strict half of the wire schema, as the Swift guard mirrors it', ()
       JSON.stringify({ tcm: 'mention', text: '{"tcm":"shot"}', who: [SELF] }),
     ],
     // The msg guard's clauses (mirroring AgentTextEnvelope's strict
-    // half), one row each — refused WHOLE by the app's parser, so the Swift
-    // guard must show the generic body, never the words.
+    // half), one row each — refused WHOLE by the app's parser, so the thread
+    // shows the retired line and the Swift guard must show the generic body,
+    // never the words.
     ['a msg with no words', JSON.stringify({ tcm: 'msg', text: '', ai: true })],
     [
       'a msg whose words are an envelope',
@@ -337,7 +368,12 @@ describe('the strict half of the wire schema, as the Swift guard mirrors it', ()
 
   it.each(refused)('%s refuses the whole envelope on both sides', (_name, body) => {
     expect(parseEnvelope(body)).toBeNull();
-    expect(previewFor(body)).toBe(UNSUPPORTED_TEXT);
+    // A refused agent-text body reads as retired rather than as needing an
+    // update: builds up to 34 accepted that kind from AI agents, and no
+    // update reads a malformed one. Either way the words never show.
+    expect(previewFor(body)).toBe(
+      body.startsWith('{"tcm":"msg"') ? RETIRED_TEXT : UNSUPPORTED_TEXT,
+    );
   });
 
   it('rd never refuses — the clamp the Swift guard must NOT tighten', () => {
@@ -666,234 +702,62 @@ describe('the coalesced banner: the counter-reset lifecycle', () => {
 });
 
 /**
- * THE APPROVAL BANNER.
+ * AN APPROVAL REQUEST IS SILENT LIKE EVERY OTHER CONTROL MESSAGE.
  *
- * An `x.approval` push renders the fixed constant "Approval requested" at
- * preview level `.full` and NOTHING anywhere else: `.sender` and every
- * degraded level keep the silence every x.* got yesterday, byte for byte —
- * a pending command ask is a fact about what is happening on the owner's
- * machine, exactly the class of fact the degraded levels promise to
- * withhold. The rules these pins hold in place:
- *
- *   - The .full jail discipline, reused per line: the approval render restates
- *     `level == .full` on its own condition line, so the pin reads the jail,
- *     not the context.
- *   - The one-directional rule, by the emptiest signature yet: where
- *     `continuationBody` takes an Int, `approvalBody()` takes NOTHING.
- *   - An approval never takes the coalesced continuation body even when the burst
- *     coalesced — the branch returns before both jails and never consults
- *     the counter. An approval deserves its own words.
- *   - The banner-action VERDICT (the adopted design): NO answer actions,
- *     ever — device unlock cannot distinguish the duress passcode, because
- *     that comparison exists only inside lock.ts. The category scan lives in
- *     push.tapnav.test.ts beside the tap plumbing it protects.
- *   - The who-never-what floor: the constant is earned only by an envelope
- *     the app will actually card. The app drops a malformed `x.approval`
- *     invisibly (messaging.ts routes the declared tcm above the generic x.
- *     drop only when the union parses), so a banner announcing one would say
- *     MORE than the thread. The Swift guard approximates the schema's
- *     refusing half; its transcript below runs against the committed
- *     cross-client vectors, the same bytes the shared, app and CLI suites
- *     parse.
+ * The extension checks for reserved `x.` controls, including approval
+ * requests, before the general envelope parser runs. Recognized controls
+ * leave the server fallback untouched, including supported spaced,
+ * truncated, or wrapped forms.
  */
-describe('the approval banner: the fixed constant at .full only', () => {
+describe('an approval request is silent like every other control message', () => {
   let swift = '';
   beforeAll(() => {
     swift = artifact('../ios/TacendumNSE/NotificationService.swift');
   });
 
-  it('the approval body is a fixed constant from an EMPTY signature — not even a number can ride the line', () => {
+  it('the reserved-carrier check silences x. controls before general envelope parsing', () => {
+    const at = swift.indexOf('if Self.isReservedCarrier(body) {');
+    expect(at).toBeGreaterThan(-1);
+    const branch = swift.slice(at, swift.indexOf('\n    }', at) + '\n    }'.length);
+    expect(branch).toContain('return Rendered(roomId: nil, shown: nil, silent: true)');
+    // One statement and nothing that could tell one x. kind from another.
+    expect(branch.match(/return /g)).toHaveLength(1);
+    expect(branch).not.toMatch(/approval|plausible|depth|map\[/);
+    // Before the general envelope parser that feeds the switch.
+    expect(at).toBeLessThan(swift.indexOf('JSONSerialization.jsonObject(with: data)'));
+    // The rule names the namespace and the two wrappers, and no kind of its
+    // own, and looks through as many wrappers as the app's does.
+    const rule = swift.slice(
+      swift.indexOf('static func isReservedCarrier('),
+      swift.indexOf('/// What `readDeclaredKind` found'),
+    );
+    expect(rule).toContain('reservedThroughWrappers(');
+    expect(rule).not.toMatch(/approval|typing|acct|edit/);
+    expect(swift).toContain('private static let reservedNamespaceUnits = Array("x.".utf16)');
     expect(swift).toContain(
-      'static func approvalBody() -> String { "Approval requested" }',
+      `static let reservedCarrierMaxWrappers = ${RESERVED_CARRIER_MAX_WRAPPERS}`,
     );
-  });
-
-  it('the approval render is jailed to .full on its own line and delivers the untouched fallback everywhere else', () => {
-    // The whole branch, byte for byte (the `.sender` byte-identity
-    // technique): every content mutation sits under the restated
-    // `level == .full`, the degraded levels reach `deliver(content)` with
-    // the fallback untouched — the exact silence every x.* rendered
-    // yesterday — and the branch returns before the room and 1:1 arms so
-    // neither can restyle it. Mutation (i) — the approval body rendered at
-    // `.sender` — cannot be written without breaking this text.
-    expect(swift).toContain(
-      '    if rendered.approval {\n' +
-        '      if level == .full {\n' +
-        '        content.title = Self.senderTitle(push.from)\n' +
-        '        content.body = Self.approvalBody()\n' +
-        '        content.threadIdentifier = push.from\n' +
-        '      }\n' +
-        '      deliver(content)\n' +
-        '      return\n' +
-        '    }',
-    );
-  });
-
-  it('the approval branch returns before both continuation jails and never consults the counter — an approval keeps its own words', () => {
-    // Mutation (iii) — an approval push taking the coalesced continuation body —
-    // needs either the branch moved past a jail or the counter consulted
-    // inside it; both land here.
-    const approvalAt = swift.indexOf('if rendered.approval {');
-    const firstJailAt = swift.indexOf('if level == .full, let n = coalesced');
-    expect(approvalAt).toBeGreaterThan(-1);
-    expect(firstJailAt).toBeGreaterThan(-1);
-    expect(approvalAt).toBeLessThan(firstJailAt);
-
-    const branch = swift.slice(
-      approvalAt,
-      swift.indexOf('\n    }', approvalAt) + '\n    }'.length,
-    );
-    expect(branch).not.toMatch(/coalesced/);
-    expect(branch).not.toMatch(/continuationBody/);
-    // No decrypted text and no string literal inside the branch: the title
-    // is the mirror's name for the authenticated sender, the body is the
-    // typed helper, and nothing else may be composed here.
-    expect(branch).not.toMatch(/shown/);
-    expect(branch).not.toContain('"');
-    expect(branch).not.toMatch(/content\.sound/);
-  });
-
-  it('the carve-out is by EXACT discriminator at depth 0; the rest of the namespace keeps today\'s pre-parse silence', () => {
-    // Depth 0 only, stated in the condition itself: inside a room the app
-    // has no approval consumer, so a room banner naming one would announce
-    // a card no thread will render.
-    expect(swift).toContain('if depth == 0, Self.plausibleApproval(body) {');
-    // The prefix routing survives for everything else — `call.` and the
-    // `x.` namespace still fall silent before parsing.
+    // `call.` keeps its own prefix routing beside it.
     expect(swift).toContain('if body.hasPrefix("{\\"tcm\\":\\"call.") {');
-    expect(swift).toContain('if body.hasPrefix("{\\"tcm\\":\\"x.") {');
-    // The discriminator is the exact JSON member, never a lexical prefix.
-    expect(swift).toContain('map["tcm"] as? String == "x.approval"');
   });
 
-  it('the Swift guard restates the schema\'s refusing half, literal by literal', () => {
-    // Each bound that refuses the WHOLE envelope at the app's parser
-    // (@tacendum/shared approval-envelope.ts), held by the same literals so
-    // the transcript below and the Swift cannot drift silently. `k` is
-    // deliberately unchecked — the schema `.catch`es it to 'other'.
-    expect(swift).toContain('let q = map["q"] as? String, q.count == 26');
-    expect(swift).toContain('p.utf16.count <= 16_384');
-    expect(swift).toContain('Self.plausibleInt(map["x"], min: 30, max: 3_600)');
-    expect(swift).toContain('(1...8).contains(verbs.count)');
-    expect(swift).toContain('verbs.allSatisfy({ (1...16).contains($0.count) })');
-    expect(swift).toContain('tag.count == 6, tag.hasPrefix("s-")');
-    expect(swift).toContain('Self.plausibleInt(n, min: 1, max: 64)');
-  });
-});
-
-describe('the approval banner: the guard transcript against the committed vectors', () => {
-  /**
-   * `plausibleApproval`, transcribed (the TABLE discipline): the same
-   * refusals in TypeScript, run against `approvalvectors.json` — the bytes
-   * the shared, app and CLI suites already agree on. JS `.length` counts
-   * UTF-16 code units, the unit Swift's `p.utf16.count` counts and the unit
-   * zod's `.max()` counts, so the three agree on the one bound where the
-   * unit matters. (Swift's `q.count`/verb `.count` are grapheme counts —
-   * identical for the ASCII these fields carry; the residual is the guards'
-   * own, stated at the Swift.)
-   */
-  const plausibleInt = (v: unknown, min: number, max: number): boolean =>
-    typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
-  const plausibleApproval = (body: string): boolean => {
-    let map: Record<string, unknown>;
-    try {
-      map = JSON.parse(body) as Record<string, unknown>;
-    } catch {
-      return false;
-    }
-    if (typeof map !== 'object' || map === null || Array.isArray(map)) {
-      return false;
-    }
-    if (map.tcm !== 'x.approval') return false;
-    const q = map.q;
-    if (typeof q !== 'string' || q.length !== 26) return false;
-    const p = map.p;
-    if (typeof p !== 'string' || p.length === 0 || p.length > 16_384) {
-      return false;
-    }
-    if (!plausibleInt(map.x, 30, 3_600)) return false;
-    const verbs = map.a;
-    if (!Array.isArray(verbs) || verbs.length < 1 || verbs.length > 8) {
-      return false;
-    }
-    if (
-      !verbs.every(
-        v => typeof v === 'string' && v.length >= 1 && v.length <= 16,
-      )
-    ) {
-      return false;
-    }
-    if (map.s !== undefined) {
-      const s = map.s;
-      if (typeof s !== 'string' || s.length !== 6 || !s.startsWith('s-')) {
-        return false;
-      }
-    }
-    if (map.n !== undefined && !plausibleInt(map.n, 1, 64)) return false;
-    return true;
-  };
-
-  interface VectorCase {
-    name: string;
-    kind: string;
-    valid: boolean;
-    body: string;
-  }
-  // By relative path exactly as envelope.approval.test.ts reads it: the
-  // shared package's exports map has no subpath for the fixture, and the
-  // bytes are the point.
-  const vectors = require('../../packages/shared/approvalvectors.json') as {
-    cases: VectorCase[];
-  };
-  const requests = vectors.cases.filter(c => c.kind === 'x.approval');
-
-  it('the committed request vector earns the constant — the carve-out is not vacuously dead', () => {
-    const req = vectors.cases.find(c => c.name === 'request');
-    expect(req).toBeDefined();
-    expect(plausibleApproval(req!.body)).toBe(true);
-    // And a future verb still cards (a verb costs the answer, never the
-    // frame): the unknown-verb vector is schema-valid and guard-plausible.
-    const unknownVerb = vectors.cases.find(c => c.name === 'request-unknown-verb');
-    expect(unknownVerb).toBeDefined();
-    expect(plausibleApproval(unknownVerb!.body)).toBe(true);
+  it('no banner text, render branch or guard for an approval request is left in the extension', () => {
+    expect(swift).not.toContain('Approval requested');
+    expect(swift).not.toMatch(/approvalBody|rendered\.approval|plausibleApproval/);
+    expect(swift).not.toMatch(/\bapproval:/);
   });
 
-  it('whatever the guard accepts, the app cards: transcript-accepted implies schema-accepted, on every committed vector', () => {
-    // The one-directional floor: a banner may announce ONLY what the thread
-    // will render. The inverse is permitted (the guard may refuse what the
-    // schema takes — showing less), so only this direction is asserted.
-    const { ApprovalRequestEnvelope } = require('@tacendum/shared') as {
-      ApprovalRequestEnvelope: {
-        safeParse: (v: unknown) => { success: boolean };
-      };
-    };
-    expect(requests.length).toBeGreaterThan(0);
-    for (const c of requests) {
-      if (plausibleApproval(c.body)) {
-        expect(
-          ApprovalRequestEnvelope.safeParse(JSON.parse(c.body)).success,
-        ).toBe(true);
-      }
+  it('the app agrees: an approval request, malformed or not, and its answer are carriers with an empty preview', () => {
+    const bodies = [
+      '{"tcm":"x.approval","q":"01ARZ3NDEKTSV4RRFFQ69G5FAV","k":"exec","p":"example command","x":300,"a":["approve","deny"]}',
+      '{"tcm":"x.approval","q":"too-short","p":"","x":1,"a":[]}',
+      '{"tcm":"x.approval","q":"01ARZ3NDEKTSV4RRFFQ69G5FAV","k":"file","p":"example/path.txt","x":300,"a":["approve","deny"],"s":"s-ab12","n":1}',
+      '{"tcm":"x.approval.answer","q":"01ARZ3NDEKTSV4RRFFQ69G5FAV","v":"approve"}',
+      '{"tcm":"x.approval","q":"01ARZ3NDEKTSV4RRFF',
+    ];
+    for (const body of bodies) {
+      expect(isCarrierEnvelope(body)).toBe(true);
+      expect(previewFor(body)).toBe('');
     }
-  });
-
-  it('what the schema refuses stays today\'s silence: no broken vector earns the constant', () => {
-    const broken = requests.filter(c => !c.valid);
-    expect(broken.length).toBeGreaterThan(0);
-    for (const c of broken) {
-      expect(plausibleApproval(c.body)).toBe(false);
-    }
-  });
-
-  it('the rest of the namespace keeps today\'s silence: the answer, typing, near-miss discriminators', () => {
-    const answer = vectors.cases.find(c => c.name === 'answer');
-    expect(answer).toBeDefined();
-    expect(plausibleApproval(answer!.body)).toBe(false);
-    expect(plausibleApproval('{"tcm":"x.typing","on":true}')).toBe(false);
-    // The discriminator is exact: a namespace neighbour and a prefix
-    // extension both stay silent.
-    expect(plausibleApproval('{"tcm":"x.approval.close","q":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}')).toBe(false);
-    const req = vectors.cases.find(c => c.name === 'request')!;
-    expect(plausibleApproval(req.body.replace('"x.approval"', '"x.approvalx"'))).toBe(false);
   });
 });

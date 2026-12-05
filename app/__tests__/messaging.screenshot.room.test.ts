@@ -399,7 +399,7 @@ describe('a screenshot in a room', () => {
     expect(sentFrames()).toEqual([]);
   });
 
-  test('duress: one decoy row in the room thread, ZERO frames, and the anchor is never read', async () => {
+  test('duress: the screenshot notice reads local Room settings and writes only a local row', async () => {
     const { groupId } = await createMyRoom([BEN]);
     const instance = sqlite.__sqlite.instances.get('tacendum.sqlite')!;
     session.setMode('duress');
@@ -414,9 +414,7 @@ describe('a screenshot in a room', () => {
     ).resolves.toBeUndefined();
     await flush();
 
-    // The seam sits ABOVE the anchor read (fanOut's own duress argument): a
-    // duress session must not read room state to decide how to fake a send.
-    expect(anchorReads()).toBe(before);
+    expect(anchorReads()).toBe(before + 1);
     expect(crypto.encryptText).not.toHaveBeenCalled();
     expect(sentFrames()).toEqual([]);
     expect(q(`SELECT msgId FROM outbox`)).toEqual([]);

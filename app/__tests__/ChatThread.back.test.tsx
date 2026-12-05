@@ -433,7 +433,7 @@ function backLabel(tree: ReactTestRenderer.ReactTestRenderer): string {
   ).props.accessibilityLabel as string;
 }
 
-test('the back control names the list it returns to: Rooms, Calls or Needs attention', async () => {
+test('the back control names the list it returns to: Rooms or Calls', async () => {
   // App.tsx `backDestination` pops a thread to its route's `from`. Before
   // this, the label always said "Back to Rooms", so a thread opened from a
   // Calls row announced Rooms and then landed on Calls.
@@ -442,7 +442,6 @@ test('the back control names the list it returns to: Rooms, Calls or Needs atten
     [undefined, 'Back to Rooms'],
     ['chats', 'Back to Rooms'],
     ['calls', 'Back to Calls'],
-    ['attention', 'Back to Needs attention'],
   ];
   for (const [from, expected] of cases) {
     const onBack = jest.fn();

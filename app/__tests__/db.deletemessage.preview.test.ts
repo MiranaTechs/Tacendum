@@ -14,8 +14,11 @@
  * On Node's real SQLite engine bound under the recorded op-sqlite mock (the
  * db.history.share.test.ts harness), because "what does the chats row say
  * now" is SQL behaviour the recording mock cannot see. */
+import { NativeModules } from 'react-native';
 import * as db from '../src/db';
-import { DELETED_PREVIEW } from '../src/envelope';
+import { DELETED_PREVIEW, PREVIEW_SCAN } from '../src/envelope';
+import { subscribePhotoParentDeletion } from '../src/photoParentDeletion';
+import { session } from '../src/session';
 
 // --- the real engine, bound under the recorded mock -------------------------
 
@@ -42,9 +45,9 @@ const sqlite = jest.requireMock('@op-engineering/op-sqlite') as {
 let engine: Engine;
 let instance: FakeDb;
 
-function bindRealEngine(): void {
+function bindRealEngine(name = 'tacendum.sqlite'): void {
   engine = new DatabaseSync(':memory:');
-  instance = sqlite.open({ name: 'tacendum.sqlite' });
+  instance = sqlite.open({ name });
   instance.execute.mockImplementation(
     async (sql: unknown, params?: unknown[]) => {
       const s = String(sql);
@@ -98,6 +101,78 @@ beforeEach(async () => {
 afterEach(async () => {
   await db.close();
   engine.close();
+  session.setMode('real');
+});
+
+const removals = [
+  ['retraction', async () => {
+    await db.tombstoneMessage(PEER, FIRST, 'in', 2_000);
+    await db.tombstoneMessage(PEER, FIRST, 'out', 2_000);
+  }],
+  ['deletion', async () => {
+    await db.deleteMessage(FIRST, 'in');
+    await db.deleteMessage(FIRST, 'out');
+  }],
+  ['expiry', async () => { await db.sweepExpired(2_000); }],
+] as const;
+
+async function seedBothDirections(): Promise<void> {
+  for (const direction of ['in', 'out'] as const) {
+    await db.insertMessage({
+      msgId: FIRST, peerId: PEER, direction, body: 'photo', ts: 1_000,
+      status: direction === 'in' ? 'received' : 'sent', expiresAt: 2_000,
+    });
+  }
+}
+
+describe.each(removals)('photo parent %s', (_name, remove) => {
+  test.each(['real', 'decoy'] as const)('notifies both directions only after commit in %s', async workspace => {
+    if (workspace === 'decoy') {
+      await db.close();
+      engine.close();
+      db.setWorkspace('decoy');
+      session.setMode('duress');
+      bindRealEngine('tacendum-decoy.sqlite');
+      await db.initDb();
+      await db.upsertChat(PEER);
+    }
+    await seedBothDirections();
+    let committed = false;
+    const execute = instance.execute.getMockImplementation()!;
+    instance.execute.mockImplementation(async (sql, params) => {
+      if (sql === 'BEGIN IMMEDIATE') committed = false;
+      const result = await execute(sql, params);
+      if (sql === 'COMMIT') committed = true;
+      return result;
+    });
+    const observed = jest.fn();
+    const off = subscribePhotoParentDeletion((id, direction) => observed(id, direction, committed));
+    try {
+      await remove();
+      expect(observed.mock.calls).toEqual([[FIRST, 'in', true], [FIRST, 'out', true]]);
+    } finally {
+      off();
+    }
+  });
+
+  test('does not notify on rollback', async () => {
+    await seedBothDirections();
+    const execute = instance.execute.getMockImplementation()!;
+    instance.execute.mockImplementation(async (sql, params) => {
+      if (sql === 'COMMIT') throw new Error('commit failed');
+      return execute(sql, params);
+    });
+    const observed = jest.fn();
+    const off = subscribePhotoParentDeletion(observed);
+    try {
+      await expect(remove()).rejects.toThrow('commit failed');
+      expect(instance.execute.mock.calls.map(([sql]) => sql)).toContain('ROLLBACK');
+      expect(await db.getMessage(FIRST, 'in')).toMatchObject({ body: 'photo', deletedAt: null });
+      expect(observed).not.toHaveBeenCalled();
+    } finally {
+      off();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -122,6 +197,50 @@ test('deleting the last message clears BOTH columns — "No messages yet", never
   await db.deleteMessage(SECOND, 'in');
   await db.deleteMessage(FIRST, 'in');
   expect(await line()).toEqual({ at: null, text: null });
+});
+
+test('expiry hands the preview to the preceding eligible message, then clears the preview', async () => {
+  await seedTwoLined();
+  for (const [msgId, extra] of [[RELAY, { sharedBy: CARA }], [OUTSIDE, { outsider: 1 }]] as const) {
+    await db.insertMessage({
+      msgId, peerId: PEER, direction: 'in', body: 'Other words', ts: 1500,
+      status: 'received', ...extra,
+    });
+  }
+  engine.prepare('UPDATE messages SET expiresAt = ? WHERE msgId = ?').all(4000, FIRST);
+  engine.prepare('UPDATE messages SET expiresAt = ? WHERE msgId = ?').all(3000, SECOND);
+
+  await db.sweepExpired(3000);
+  expect(await line()).toEqual({ at: 1000, text: 'first' });
+  await db.sweepExpired(4000);
+  expect(await line()).toEqual({ at: null, text: null });
+});
+
+test('expiry repair scans past full pages of newer carriers with the same timestamp', async () => {
+  await seedTwoLined();
+  const carrier = JSON.stringify({ tcm: 'call.future' });
+  for (let n = 0; n < PREVIEW_SCAN * 2; n++) {
+    await seed(pad('Z' + String(n).padStart(4, '0')), carrier, 1700);
+  }
+  engine.prepare('UPDATE messages SET expiresAt = ? WHERE msgId = ?').all(3000, SECOND);
+
+  await db.sweepExpired(3000);
+
+  expect(await line()).toEqual({ at: 1000, text: 'first' });
+});
+
+test('opening an older store repairs preview words whose message was already removed', async () => {
+  await seedTwoLined();
+  engine.prepare('DELETE FROM messages WHERE msgId = ?').all(SECOND);
+  const empty = pad('EMPTY');
+  await db.touchChat(empty, 'Already gone', 2000);
+  engine.exec('PRAGMA user_version = 0');
+  await db.close();
+
+  await db.initDb();
+
+  expect(await line()).toEqual({ at: 1000, text: 'first' });
+  expect(await db.getChat(empty)).toMatchObject({ lastMessageAt: null, lastMessageText: null });
 });
 
 test('deleting an OLDER message leaves the line untouched', async () => {
@@ -265,4 +384,43 @@ test('a row from OUTSIDE the room never becomes the line', async () => {
 
   await db.deleteMessage(SECOND, 'in');
   expect(await line()).toEqual({ at: 1000, text: 'first' });
+});
+
+
+test('retraction, expiry and deletion dismiss only their committed notices', async () => {
+  await seedTwoLined();
+  const otherPeer = pad('OTHER');
+  const other = pad('C4');
+  await db.insertMessage({
+    msgId: other, peerId: otherPeer, direction: 'in', body: 'Other words',
+    ts: 1500, status: 'received', expiresAt: 5000,
+  });
+  const stillVisible: boolean[] = [];
+  const removeMessageNotice = jest.fn(async (_conversationId: string, msgId: string) => {
+    const [row] = engine.prepare('SELECT deletedAt FROM messages WHERE msgId = ?').all(msgId);
+    stillVisible.push(row !== undefined && row.deletedAt === null);
+  });
+  const removeConversationNotices = jest.fn();
+  const removeAllMessageAndMissedCallNotices = jest.fn();
+  NativeModules.TacendumMessaging = {
+    removeMessageNotice, removeConversationNotices, removeAllMessageAndMissedCallNotices,
+  };
+  try {
+    await db.tombstoneMessage(PEER, FIRST, 'in', 2200);
+    await db.tombstoneMessage(PEER, FIRST, 'in', 2300);
+    engine.prepare('UPDATE messages SET expiresAt = ? WHERE msgId = ?').all(3000, SECOND);
+    await db.sweepExpired(3000);
+    expect(removeMessageNotice.mock.calls).toEqual([[PEER, FIRST], [PEER, SECOND]]);
+    expect(stillVisible).toEqual([false, false]);
+    expect(engine.prepare('SELECT msgId FROM messages WHERE msgId = ?').all(other)).toHaveLength(1);
+
+    await db.deleteChat(PEER);
+    await db.deleteGroup(pad('ROOM'));
+    expect(removeConversationNotices.mock.calls).toEqual([[PEER], [pad('ROOM')]]);
+    expect(removeAllMessageAndMissedCallNotices).not.toHaveBeenCalled();
+    await db.clearLocalState();
+    expect(removeAllMessageAndMissedCallNotices).toHaveBeenCalledTimes(1);
+  } finally {
+    delete NativeModules.TacendumMessaging;
+  }
 });

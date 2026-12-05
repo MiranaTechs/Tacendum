@@ -87,8 +87,12 @@ describe('the owner\'s preference in the extension', () => {
     // subtract) and after the copy guard (`content` must exist to mute),
     // before the badge and every preview decision: the sound is not a
     // preview and does not wait on the lease.
-    expect(swift.indexOf('PreviewPolicy.blocked()')).toBeLessThan(at);
-    expect(swift.indexOf('guard let content = mutable')).toBeLessThan(at);
+    // Each earlier line must exist: a missing one would read as position -1,
+    // which is "before" anything.
+    for (const earlier of ['PreviewPolicy.blocked()', 'guard let content = mutable']) {
+      expect(swift.indexOf(earlier)).toBeGreaterThan(-1);
+      expect(swift.indexOf(earlier)).toBeLessThan(at);
+    }
     expect(at).toBeLessThan(swift.indexOf('BadgeCounter.incrementedBadge()'));
     expect(at).toBeLessThan(swift.indexOf('PreviewPolicy.armedAndWritable()'));
   });

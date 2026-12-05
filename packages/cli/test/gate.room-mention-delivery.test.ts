@@ -1,55 +1,58 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-const home = mkdtempSync(join(tmpdir(), 'tacendum-p5b3-'));
+const home = mkdtempSync(join(tmpdir(), 'tacendum-room-delivery-'));
 process.env.TACENDUM_HOME = home;
 
-const {
-  cmdRoom,
-  sendRoomMessage,
-  mentionWhoOf,
-  roomAgentAuthorIds,
-  roomContentRecipients,
-  roomRefAuthor,
-} = await import('../src/room-commands.js');
+const { sendRoomMessage, roomAgentAuthorIds } = await import('../src/room-commands.js');
 type RoomDelivery = import('../src/room-commands.js').RoomDelivery;
 type FanoutLeg = import('../src/send.js').FanoutLeg;
-const { listRooms } = await import('../src/rooms.js');
+const { FileGroupStore } = await import('../src/rooms.js');
+const { FileStores } = await import('../src/stores.js');
 const { saveProfile } = await import('../src/profile.js');
 const { MessageLog } = await import('../src/msglog.js');
-const { Reporter } = await import('../src/output.js');
+const { applyGroupNew, ownerOnlyPolicy } = await import('@tacendum/shared/group-fold');
 
 /**
- * A room CONTENT message reaches an AGENT member only when it
- * @mentions that agent. The CLI mirror of the app rule:
- * `sendRoomMessage` drops the leg of any agent the message does not name — a
- * clean non-send, never a failed/refused leg — while humans always send. The
- * agent set is the CLI's marker-record (`roomAgentAuthorIds`, from the inbound
- * `ai` marker), the only agent-class signal the CLI holds. `realSendRoomReply`
- * funnels through `sendRoomMessage`, so an agent's own bare reply inherits the
- * same exclusion: it reaches the humans and any mentioned agent, never OTHER
- * unmentioned agents.
+ * A room message reaches no AI agent member — whatever the message is.
+ *
+ * Builds up to 34 left an agent out of chatter but sent it a message that
+ * addressed it: a mention naming it, a reply to its row, an edit or a
+ * reaction to a row it owned. This client sends none of those to an agent.
+ * The agents of a room are the members its owner's roster classes as
+ * integrations, the members this client has heard post AI-marked messages
+ * there, and the agents this machine itself records. People always get
+ * their leg.
+ *
+ * The one exception is a RETRACTION (`{"tcm":"del","ref":…}`): its tombstone
+ * carries an id and no words, and it goes exactly where builds up to 34 sent
+ * it. Every case is checked against those builds' rule, written out below, so
+ * no message reaches anyone they would not have sent it to.
  */
 
 const OWNER = '01HHHHHHHHHHHHHHHHHHHHHHHH';
 const HUMAN = '01BBBBBBBBBBBBBBBBBBBBBBBB';
-const AGENT = '01CCCCCCCCCCCCCCCCCCCCCCCC';
-const AGENT2 = '01DDDDDDDDDDDDDDDDDDDDDDDD';
+const CLASSED = '01CCCCCCCCCCCCCCCCCCCCCCCC';
+const MARKED = '01DDDDDDDDDDDDDDDDDDDDDDDD';
+const RECORDED = '01EEEEEEEEEEEEEEEEEEEEEEEE';
+const M = '01MMMMMMMMMMMMMMMMMMMMMMMM';
 
-for (const [name, userId] of [
-  ['owner', OWNER],
-  ['int-claude', AGENT], // an agent account, for the realSendRoomReply shape
-] as const) {
-  saveProfile({
-    name,
-    identityKey: 'test-key',
-    userId,
-    authToken: 'test-token',
-    registrationId: 1,
-    deviceId: 1,
-  });
+saveProfile({
+  name: 'owner',
+  identityKey: 'test-key',
+  userId: OWNER,
+  authToken: 'test-token',
+  registrationId: 1,
+  deviceId: 1,
+});
+// A machine the owner adopted with an earlier build: this client reads the
+// record it left.
+{
+  const stores = new FileStores('owner');
+  mkdirSync(stores.root, { recursive: true });
+  writeFileSync(join(stores.root, 'machine-peers.json'), JSON.stringify({ [RECORDED]: 1 }));
 }
 
 function recordingDeliver(captured: FanoutLeg[][]): RoomDelivery {
@@ -59,26 +62,33 @@ function recordingDeliver(captured: FanoutLeg[][]): RoomDelivery {
   }) as RoomDelivery;
 }
 
-async function runRoom(argv: string[], deliver: RoomDelivery): Promise<number> {
-  return cmdRoom(argv, new Reporter({ json: true, plain: true }), deliver);
-}
+let roomCount = 0;
 
-/** Create a room {owner, HUMAN, ...agents} owned by `owner`. */
-async function makeRoom(...members: string[]): Promise<string> {
-  const captured: FanoutLeg[][] = [];
-  const code = await runRoom(['create', 'owner', 'Kitchen', ...members], recordingDeliver(captured));
-  expect(code).toBe(0);
-  const gid = listRooms('owner')[0]!.groupId;
-  return gid;
-}
-
-/** Record that `author` spoke AI-marked in `gid` on `account`'s spool — what
- *  inbound.ts writes when an agent's marked wrapper arrives. */
-function hearAgent(account: string, gid: string, author: string, n = 1): void {
-  new MessageLog(account).append({
-    id: `01AGENTROW${String(n).padStart(16, '0')}`,
+/** A room the owner holds with a person and three agents: one the roster
+ * classes, one only heard AI-marked, one only this machine records. With
+ * `classes: false` nothing is classed at all. */
+function makeRoom(opts: { classes?: boolean } = {}): string {
+  roomCount += 1;
+  const gid = `01RRRRRRRRRRRRRRRRRRRRRR${String(roomCount).padStart(2, '0')}`;
+  const store = FileGroupStore.load('owner', gid);
+  applyGroupNew(
+    store,
+    OWNER,
+    {
+      writerId: OWNER,
+      members: [OWNER, HUMAN, CLASSED, MARKED, RECORDED],
+      seq: 1,
+      ...(opts.classes === false ? {} : { integrations: [CLASSED] }),
+    },
+    ownerOnlyPolicy,
+  );
+  store.setName('Kitchen');
+  store.persist();
+  // What inbound.ts writes when an AI-marked room message arrives.
+  new MessageLog('owner').append({
+    id: `01AGENTROW00000000000000${String(roomCount).padStart(2, '0')}`,
     dir: 'in',
-    peer: author,
+    peer: MARKED,
     ts: Date.now(),
     tcm: 'grp.msg',
     text: 'hi',
@@ -86,197 +96,199 @@ function hearAgent(account: string, gid: string, author: string, n = 1): void {
     grp: gid,
     ai: true,
   });
+  return gid;
 }
 
-/** A structured mention body: one U+FFFC mark per named id. */
-function mention(words: string, ids: string[]): string {
-  return JSON.stringify({ tcm: 'mention', text: '￼'.repeat(ids.length) + ' ' + words, who: ids });
+async function legsFor(gid: string, body: string): Promise<string[]> {
+  const captured: FanoutLeg[][] = [];
+  await sendRoomMessage('owner', gid, body, recordingDeliver(captured));
+  return (captured[0] ?? []).map(l => l.to).sort();
 }
 
-describe('roomContentRecipients — addressed-or-owned (design ruling)', () => {
-  const agents = new Set([AGENT, AGENT2]);
-  const M = '01MMMMMMMMMMMMMMMMMMMMMMMM';
-  const AGENT_ROW = `${AGENT}.${M}`;
-  const HUMAN_ROW = `${HUMAN}.${M}`;
-  const OWNER_ROW = `${OWNER}.${M}`;
-  const reply = (ref: string): string => JSON.stringify({ tcm: 'reply', ref, text: 'go on', ofs: false });
-  const edit = (ref: string): string => JSON.stringify({ tcm: 'edit', ref, text: 'new words' });
-  const del = (ref: string): string => JSON.stringify({ tcm: 'del', ref });
-  const react = (ref: string): string => JSON.stringify({ tcm: 'react', ref, emoji: '❤️', ofs: false });
+const row = (author: string): string => `${author}.${M}`;
+const mention = (ids: string[]): string =>
+  JSON.stringify({ tcm: 'mention', text: `${'￼'.repeat(ids.length)} ping`, who: ids });
+const reply = (ref: string): string =>
+  JSON.stringify({ tcm: 'reply', ref, text: 'go on', ofs: false });
+const edit = (ref: string): string => JSON.stringify({ tcm: 'edit', ref, text: 'new words' });
+const react = (ref: string): string =>
+  JSON.stringify({ tcm: 'react', ref, emoji: '❤️', ofs: false });
+const del = (ref: string): string => JSON.stringify({ tcm: 'del', ref });
 
-  it('drops every unaddressed agent on bare chatter, keeps humans', () => {
-    expect(roomContentRecipients('rcr', [HUMAN, AGENT, AGENT2], 'anyone around?', agents))
-      .toEqual([HUMAN]);
-  });
+/**
+ * The audience builds up to 34 gave a room message, written out: every member
+ * but the sender, minus the room's agents (roster classes ∪ AI-marked
+ * authors) that the message did not address — a mention naming one, a reply
+ * to its row, a reaction to its row, or a retraction whose target is no
+ * longer held.
+ */
+function audienceUpTo34(gid: string, body: string): string[] {
+  const agents = roomAgentAuthorIds('owner', gid);
+  const keep = new Set<string>();
+  let env: Record<string, unknown> = {};
+  try {
+    env = body.startsWith('{"tcm":') ? (JSON.parse(body) as Record<string, unknown>) : {};
+  } catch {
+    env = {};
+  }
+  const refAuthor =
+    typeof env.ref === 'string' ? (/^([0-9A-HJKMNP-TV-Z]{26})\./.exec(env.ref)?.[1] ?? null) : null;
+  if (env.tcm === 'mention' && Array.isArray(env.who)) {
+    for (const id of env.who) if (typeof id === 'string' && agents.has(id)) keep.add(id);
+  }
+  if ((env.tcm === 'reply' || env.tcm === 'react') && refAuthor !== null && agents.has(refAuthor)) {
+    keep.add(refAuthor);
+  }
+  if (env.tcm === 'del' && typeof env.ref === 'string') {
+    const held = new MessageLog('owner').read().some(r => r.id === env.ref);
+    if (!held) for (const a of agents) keep.add(a);
+  }
+  return [HUMAN, CLASSED, MARKED, RECORDED]
+    .filter(id => !(agents.has(id) && !keep.has(id)))
+    .sort();
+}
 
-  it('keeps an agent the message @mentions, still drops the other', () => {
-    expect(roomContentRecipients('rcr', [HUMAN, AGENT, AGENT2], mention('ping', [AGENT]), agents))
-      .toEqual([HUMAN, AGENT]);
-  });
-
-  it('a human is never dropped even if (wrongly) unnamed', () => {
-    expect(roomContentRecipients('rcr', [HUMAN], 'hi', agents)).toEqual([HUMAN]);
-  });
-
-  it('no known agents ⇒ nothing pruned', () => {
-    expect(roomContentRecipients('rcr', [HUMAN, AGENT], 'hi', new Set())).toEqual([HUMAN, AGENT]);
-  });
-
-  // -- Ruled: reply-to-continue (shares the trigger's roomRefAuthor) --------
-  it('reply-to-continue: a reply to the AGENT’s own row keeps that agent, with NO @mention', () => {
-    expect(roomContentRecipients('rcr', [HUMAN, AGENT, AGENT2], reply(AGENT_ROW), agents))
-      .toEqual([HUMAN, AGENT]);
-  });
-
-  it('reply-to-continue to a HUMAN’s row keeps NO agent', () => {
-    expect(roomContentRecipients('rcr', [HUMAN, AGENT, AGENT2], reply(HUMAN_ROW), agents))
-      .toEqual([HUMAN]);
-  });
-
-  // -- Ruled: lifecycle carriers --------------------------------------------
-  it('an EDIT excludes every unaddressed agent — a NEW body never leaks', () => {
-    expect(roomContentRecipients('rcr', [HUMAN, AGENT, AGENT2], edit(OWNER_ROW), agents))
-      .toEqual([HUMAN]);
-  });
-
-  it('a DELETE of an aged-out target INCLUDES the agents — a tombstone carries no body', () => {
-    // 'empty-spool' holds no such row, so the target is not found (harmless).
-    expect(roomContentRecipients('empty-spool', [HUMAN, AGENT, AGENT2], del(OWNER_ROW), agents))
-      .toEqual([HUMAN, AGENT, AGENT2]);
-  });
-
-  it('a DELETE of a target STILL HELD excludes the agents (the CLI’s own row named none)', () => {
-    const acct = 'del-held';
-    new MessageLog(acct).append({
-      id: OWNER_ROW, dir: 'out', peer: OWNER, ts: Date.now(),
-      tcm: 'grp.msg', text: '', read: true, grp: '01GRP0000000000000000000GG',
+describe('no agent gets a leg of a room message, whatever addresses it', () => {
+  for (const [what, body] of [
+    ['bare chatter', () => 'anyone around?'],
+    ['a mention naming every agent', () => mention([CLASSED, MARKED, RECORDED])],
+    ['a reply to the classed agent’s row', () => reply(row(CLASSED))],
+    ['a reply to the marked agent’s row', () => reply(row(MARKED))],
+    ['an edit', () => edit(row(OWNER))],
+    ['a reaction to the classed agent’s own row', () => react(row(CLASSED))],
+    ['a reaction to the marked agent’s own row', () => react(row(MARKED))],
+    ['a retraction without a ref', () => JSON.stringify({ tcm: 'del' })],
+  ] as const) {
+    it(`${what}: the person only`, async () => {
+      const gid = makeRoom();
+      expect(await legsFor(gid, body())).toEqual([HUMAN]);
     });
-    expect(roomContentRecipients(acct, [HUMAN, AGENT, AGENT2], del(OWNER_ROW), agents))
-      .toEqual([HUMAN]);
+  }
+
+  it('an agent heard AI-marked is left out even when the room holds no class at all', async () => {
+    const gid = makeRoom({ classes: false });
+    // With no class written, CLASSED is just a member like HUMAN here.
+    expect(await legsFor(gid, mention([MARKED]))).toEqual([CLASSED, HUMAN].sort());
   });
 
-  it('a REACTION to the AGENT’s OWN row reaches it (owned-by); to a HUMAN’s row it reaches no agent', () => {
-    expect(roomContentRecipients('rcr', [HUMAN, AGENT, AGENT2], react(AGENT_ROW), agents))
-      .toEqual([HUMAN, AGENT]);
-    expect(roomContentRecipients('rcr', [HUMAN, AGENT, AGENT2], react(HUMAN_ROW), agents))
-      .toEqual([HUMAN]);
-  });
-});
-
-describe('roomRefAuthor — the shared reply-to-continue parser (no drift with the trigger)', () => {
-  it('returns the 26-char author component of a room content ref', () => {
-    expect(roomRefAuthor(`${AGENT}.01MMMMMMMMMMMMMMMMMMMMMMMM`)).toBe(AGENT);
-  });
-  it('rejects a malformed ref: a bare id, a short half, or an extra dot', () => {
-    expect(roomRefAuthor(AGENT)).toBeNull();
-    expect(roomRefAuthor(`${AGENT}.short`)).toBeNull();
-    expect(roomRefAuthor(`${AGENT}.${AGENT}.${AGENT}`)).toBeNull();
-  });
-});
-
-describe('mentionWhoOf', () => {
-  it('names the who[] of a structured mention', () => {
-    expect(mentionWhoOf(mention('ping', [AGENT, HUMAN]))).toEqual([AGENT, HUMAN]);
-  });
-  it('bare text names nobody', () => {
-    expect(mentionWhoOf('anyone around?')).toEqual([]);
-  });
-  it('a non-mention envelope names nobody', () => {
-    expect(mentionWhoOf('{"tcm":"reply","text":"hi","ref":"x"}')).toEqual([]);
-  });
-});
-
-describe('sendRoomMessage excludes an unmentioned agent (the real send path)', () => {
-  it('a NON-mention grp.msg drops the agent leg but keeps the human — and NOT as a failed/skipped leg', async () => {
-    const gid = await makeRoom(HUMAN, AGENT);
-    hearAgent('owner', gid, AGENT);
-
-    // Sanity: the marker-record now names the agent.
-    expect(roomAgentAuthorIds('owner', gid)).toEqual(new Set([AGENT]));
-
-    const captured: FanoutLeg[][] = [];
-    const out = await sendRoomMessage(
-      'owner',
-      gid,
-      'anyone around?',
-      recordingDeliver(captured),
-    );
-
-    const legs = captured[0] ?? [];
-    expect(legs.map(l => l.to)).toEqual([HUMAN]);
-    // Clean exclusion: the agent is not a recipient at all — not delivered,
-    // not skipped, not failed. Distinct from the consent-refused leg, where a
-    // leg is ATTEMPTED and the server refuses.
-    expect(out.failed).toEqual([]);
-    expect(out.preSkipped).toEqual([]);
-    expect(out.delivered).toEqual([HUMAN]);
-    expect(out.recipients).toBe(1);
-  });
-
-  it('a grp.msg that @mentions the agent DELIVERS to it (and to the human)', async () => {
-    const gid = await makeRoom(HUMAN, AGENT);
-    hearAgent('owner', gid, AGENT);
-
-    const captured: FanoutLeg[][] = [];
-    await sendRoomMessage('owner', gid, mention('ping', [AGENT]), recordingDeliver(captured));
-
-    const to = (captured[0] ?? []).map(l => l.to).sort();
-    expect(to).toEqual([AGENT, HUMAN].sort());
-  });
-
-  it('a CLASS-ONLY agent — never heard, fold-classed by the owner’s write — is excluded on bare chatter (ruling)', async () => {
-    // The roster-class OR-half: no spool row exists for the agent (it has
-    // never spoken), but the room store's authority slot classes it, so the
-    // exclusion no longer waits for the agent to have spoken. Mirrors the
-    // app's owner-excludes-before-speech via machine_peers.
-    const gid = '01RRRRRRRRRRRRRRRRRRRRRRRR';
-    const { FileGroupStore } = await import('../src/rooms.js');
-    const { applyGroupNew } = await import('@tacendum/shared/group-fold');
-    const store = FileGroupStore.load('owner', gid);
-    applyGroupNew(store, OWNER, {
-      writerId: OWNER,
-      members: [OWNER, HUMAN, AGENT],
-      seq: 1,
-      integrations: [AGENT],
-    });
-    store.setName('ClassOnly');
-    store.persist();
-    expect(roomAgentAuthorIds('owner', gid)).toEqual(new Set([AGENT]));
-
+  it('a left-out agent is not a recipient at all: not delivered, not skipped, not failed', async () => {
+    const gid = makeRoom();
     const captured: FanoutLeg[][] = [];
     const out = await sendRoomMessage('owner', gid, 'anyone around?', recordingDeliver(captured));
-    expect((captured[0] ?? []).map(l => l.to)).toEqual([HUMAN]);
+    expect(out.delivered).toEqual([HUMAN]);
     expect(out.failed).toEqual([]);
-    // …and an @mention still reaches it: class informs, it never silences.
-    const captured2: FanoutLeg[][] = [];
-    await sendRoomMessage('owner', gid, mention('ping', [AGENT]), recordingDeliver(captured2));
-    expect((captured2[0] ?? []).map(l => l.to).sort()).toEqual([AGENT, HUMAN].sort());
+    expect(out.preSkipped).toEqual([]);
+    expect(out.recipients).toBe(1);
+  });
+});
+
+describe('a retraction goes where builds up to 34 sent it', () => {
+  it('a retraction of a row no longer held reaches every member, agents included', async () => {
+    const gid = makeRoom();
+    // The agents of the room as those builds counted them; the recorded
+    // machine was never one of them, so it always got the tombstone.
+    expect(roomAgentAuthorIds('owner', gid)).toEqual(new Set([CLASSED, MARKED]));
+    expect(await legsFor(gid, del(row(OWNER)))).toEqual(
+      [HUMAN, CLASSED, MARKED, RECORDED].sort(),
+    );
   });
 
-  it('an agent-authored bare reply excludes OTHER unmentioned agents but reaches the human (realSendRoomReply shape)', async () => {
-    // int-claude (an agent) is a member of a room with a human and a SECOND
-    // agent. Its own bare reply (ai:true, as realSendRoomReply sends) must not
-    // fan to the other agent.
-    const captured0: FanoutLeg[][] = [];
-    const code = await runRoom(
-      ['create', 'int-claude', 'Kitchen', HUMAN, AGENT2],
-      recordingDeliver(captured0),
-    );
-    expect(code).toBe(0);
-    const gid = listRooms('int-claude')[0]!.groupId;
-    hearAgent('int-claude', gid, AGENT2);
+  it('a retraction of a row still held reaches none of those builds’ agents', async () => {
+    const gid = makeRoom();
+    const ref = `${OWNER}.01MMMMMMMMMMMMMMMMMMMMMMMH`;
+    new MessageLog('owner').append({
+      id: ref,
+      dir: 'out',
+      peer: OWNER,
+      ts: Date.now(),
+      tcm: 'grp.msg',
+      text: '',
+      read: true,
+      grp: gid,
+    });
+    expect(await legsFor(gid, del(ref))).toEqual([HUMAN, RECORDED].sort());
+  });
+});
 
-    const captured: FanoutLeg[][] = [];
-    await sendRoomMessage(
-      'int-claude',
-      gid,
-      'here is my answer',
-      recordingDeliver(captured),
-      () => {},
-      { ai: true },
-    );
+/**
+ * The retraction's own audience is for a retraction and nothing else: the
+ * sender's own message id, in the one form `{"tcm":"del","ref":…}` takes,
+ * with no other field. A body that only looks like one — words beside the
+ * id, a second `ref` hiding words before the one a parser keeps, another
+ * member's message, or something that is not a message id at all — is
+ * ordinary room content, and ordinary content reaches no agent.
+ */
+describe('only a retraction of the sender’s own message gets the retraction audience', () => {
+  for (const [what, body] of [
+    [
+      'words carried beside the id',
+      () => JSON.stringify({ tcm: 'del', ref: row(OWNER), text: 'the words a retraction must not carry' }),
+    ],
+    [
+      'a second ref holding words before the one a parser keeps',
+      () => `{"tcm":"del","ref":"the words a retraction must not carry","ref":"${row(OWNER)}"}`,
+    ],
+    ['an extra field of any kind', () => JSON.stringify({ tcm: 'del', ref: row(OWNER), ai: true })],
+    ['another member’s message', () => del(row(HUMAN))],
+    ['an agent’s message', () => del(row(CLASSED))],
+    ['a reference that is not a message id', () => del('not-a-message-id')],
+    ['an id in lower case', () => del(row(OWNER).toLowerCase())],
+    ['the same fields, spaced out', () => `{"tcm":"del", "ref":"${row(OWNER)}"}`],
+  ] as const) {
+    it(`${what}: the person only`, async () => {
+      const gid = makeRoom();
+      expect(await legsFor(gid, body())).toEqual([HUMAN]);
+    });
+  }
 
-    const legs = captured[0] ?? [];
-    expect(legs.map(l => l.to)).toEqual([HUMAN]);
+  it('the canonical retraction of the sender’s own message still reaches every member', async () => {
+    const gid = makeRoom();
+    expect(await legsFor(gid, `{"tcm":"del","ref":"${row(OWNER)}"}`)).toEqual(
+      [HUMAN, CLASSED, MARKED, RECORDED].sort(),
+    );
+  });
+});
+
+describe('no body reaches anyone builds up to 34 would not have sent it to', () => {
+  it('for every kind of body, the audience here is within theirs', async () => {
+    const heldRef = `${OWNER}.01MMMMMMMMMMMMMMMMMMMMMMMJ`;
+    for (const body of [
+      'anyone around?',
+      mention([CLASSED]),
+      mention([MARKED, HUMAN]),
+      mention([RECORDED]),
+      reply(row(CLASSED)),
+      reply(row(HUMAN)),
+      edit(row(CLASSED)),
+      react(row(MARKED)),
+      react(row(HUMAN)),
+      del(row(OWNER)),
+      del(heldRef),
+      JSON.stringify({ tcm: 'del', ref: row(OWNER), text: 'words beside the id' }),
+      `{"tcm":"del","ref":"words before the id","ref":"${row(OWNER)}"}`,
+      del(row(HUMAN)),
+      del('not-a-message-id'),
+      JSON.stringify({ tcm: 'del' }),
+      '{"tcm":"future-kind","ref":"x"}',
+      '{"tcm": not json',
+    ]) {
+      const gid = makeRoom();
+      if (body === del(heldRef)) {
+        new MessageLog('owner').append({
+          id: heldRef,
+          dir: 'out',
+          peer: OWNER,
+          ts: Date.now(),
+          tcm: 'grp.msg',
+          text: '',
+          read: true,
+          grp: gid,
+        });
+      }
+      const now = await legsFor(gid, body);
+      const then = audienceUpTo34(gid, body);
+      for (const id of now) expect(then, `${body} reached ${id}`).toContain(id);
+      expect(now, body).toContain(HUMAN);
+    }
   });
 });

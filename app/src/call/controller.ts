@@ -1,4 +1,5 @@
-import { shortId } from '../person';
+import { withIncomingRingName } from './incomingRingName';
+import { captureOutgoingCallAttempt } from './outgoingAttempt';
 import type { CallEnvelope, CallState, IceServer } from '@tacendum/shared';
 import {
   OFFER_EXP_SKEW_MS,
@@ -6,7 +7,7 @@ import {
   offerIsRingable,
   parseCallEnvelope,
 } from '@tacendum/shared';
-import { CallService, type CallLogRow as ServiceLogRow, type CallMetricSink } from './service';
+import { CallService, type CallLogRow as ServiceLogRow, type CallMetricSink, type IncomingRing } from './service';
 // NOTE: no import of ./policy here, deliberately. The ring decision arrives
 // through `mayRing`, so this file stays testable without a database and the
 // policy stays readable without a controller.
@@ -95,6 +96,20 @@ export interface TurnCredentials {
   ttlSeconds: number;
 }
 
+export type AnswerPermission = { ok: boolean; video: boolean; reason?: string };
+
+/** Null means the press lost its ring while the permission dialog was open. */
+export type RequestAnswerPermissions = (
+  video: boolean,
+  stillRinging: () => boolean,
+) => Promise<AnswerPermission | null>;
+
+type CallKitAnswerPress = {
+  epoch: number;
+  state: CallState;
+  ring: IncomingRing | null;
+};
+
 /**
  * The small-group seam.
  *
@@ -128,6 +143,8 @@ export interface GroupRouter {
    * directions, or a person can be in two conversations at once with one
    * microphone. */
   liveSessionBusy(): boolean;
+  /** The system connection for a Room is keyed by its session id. */
+  ownsSystemConnection?(cid: string): boolean;
 }
 
 export interface CallControllerDeps {
@@ -175,6 +192,27 @@ export interface CallControllerDeps {
    * refused later at the transport, which is the pre-V7 behaviour.
    */
   mayCall?(peerId: string): Promise<CallPermission>;
+  /**
+   * Whether a call with this peer may carry media now (`CallEligibility`).
+   *
+   * Asked of an INCOMING call at the moments its media can begin: before an
+   * offer rings (the records can change during the credential fetch above
+   * it), when the person answers (they can change while it rings), and before
+   * a call restored after the app was killed spends a relay credential or
+   * builds an answer. `placeCall` has its own gate, `mayCall`, asked twice.
+   *
+   * `live` asks the set of recorded agents this session holds — the set every
+   * send is refused by. `restore` also reads the workspace's own records: a
+   * call restored after the app was killed is serviced from the store, before
+   * that set may have been loaded at all.
+   *
+   * Optional: absent, every call proceeds exactly as it did before this
+   * existed, which is what the committed traces in `call.trace.test.ts` hold.
+   */
+  callEligibility?(peerId: string, moment: CallEligibilityMoment): Promise<CallEligibility>;
+  /** Absent on platforms whose system call UI handles the answer directly. */
+  requestAnswerPermissions?: RequestAnswerPermissions;
+  inDuress?(): boolean;
   now(): number;
   /** Independently minted from cid, after all outbound preflight. */
   mintReportId(): Promise<string>;
@@ -230,8 +268,25 @@ export interface CallControllerDeps {
   groupRouter?: GroupRouter;
 }
 
-/** Why an outbound call was refused before it began. */
-export type CallRefusalReason = 'blocked' | 'identity_changed';
+/** Why an outbound call was refused before it began. `ai_agent`: the
+ * account is one this user's devices recorded as an AI agent, to which
+ * nothing new is sent. */
+export type CallRefusalReason = 'blocked' | 'identity_changed' | 'ai_agent';
+
+/**
+ * Whether a call with one person may carry media now.
+ *
+ *  - `refused`: the account is one this user's devices recorded as an AI
+ *    agent, to which nothing new is sent — no answer, no ring back.
+ *  - `unknown`: nothing could be read to say either way. A failed read never
+ *    makes anyone an agent, so callers treat this as `allowed`: the account
+ *    is one this device holds no readable record about.
+ *  - `allowed`: everyone else.
+ */
+export type CallEligibility = 'allowed' | 'refused' | 'unknown';
+
+/** Which records a `callEligibility` question is answered from — see the dep. */
+export type CallEligibilityMoment = 'live' | 'restore';
 
 export interface CallPermission {
   allowed: boolean;
@@ -254,7 +309,9 @@ export class CallRefusedError extends Error {
         ? 'safety number changed'
         : reason === 'busy'
           ? 'already in a call'
-          : 'peer is blocked',
+          : reason === 'ai_agent'
+            ? 'peer is an AI agent'
+            : 'peer is blocked',
     );
     this.name = 'CallRefusedError';
   }
@@ -316,6 +373,10 @@ const MAX_END_TOMBSTONES = 64;
  * relay is a better answer than no answer.
  */
 const CREDENTIAL_TIMEOUT_MS = 8_000;
+
+// Wait within the relay setup window when a local-only call cannot dial,
+// so its unavailable refusal does not reveal which workspace is open.
+export const LOCAL_CALL_REFUSAL_DELAY_MS = CREDENTIAL_TIMEOUT_MS * 3 / 4;
 
 /** Reject after `ms` so a hung request cannot hold the envelope queue. The
  * underlying promise is abandoned rather than cancelled — the API client has
@@ -1872,6 +1933,59 @@ export class CallController {
       .catch(() => undefined);
   }
 
+  /**
+   * Whether a call with `peerId` is refused media right now. Only a definite
+   * `refused` refuses: `allowed`, `unknown` and a check that throws all let
+   * the call proceed, because a failed read never makes anyone an agent.
+   *
+   * Callers test `this.deps.callEligibility` before awaiting this, so a
+   * controller built without the dep runs with exactly the awaits it had
+   * before the dep existed.
+   */
+  private async refusedMedia(
+    peerId: string,
+    moment: CallEligibilityMoment = 'live',
+  ): Promise<boolean> {
+    const check = this.deps.callEligibility;
+    if (!check) return false;
+    try {
+      return (await check(peerId, moment)) === 'refused';
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * THE ANSWER-TIME GATE. A call that rang while its caller was an ordinary
+   * account can be from one recorded as an AI agent by the time the person
+   * answers — a linked device's machine list, or a Disconnect, can land while
+   * it rings. Answering would build an answer and start the camera and the
+   * microphone for a call whose answer is then refused at the send.
+   *
+   * So the ringing call is asked about once more, immediately before the
+   * answer is dispatched, and a refused one is ENDED instead: torn down
+   * through the reducer's terminal funnel — peer connection closed, the
+   * matching CallKit call released by its own cid, a row written — WITHOUT
+   * announcing it, because nothing new is sent to such an account (an
+   * announce would be refused at the send anyway). Returns true when the
+   * press must not answer: the call was ended here, or it stopped ringing
+   * while the records were read.
+   */
+  private async refuseRingingAnswer(ring: IncomingRing): Promise<boolean> {
+    const refused = await this.refusedMedia(ring.peerId);
+    // The call moved on while the records were read — the caller hung up, or
+    // another press already answered or declined it. Whatever happened owns
+    // the call now; this press does nothing more.
+    if (this.service.incomingRing !== ring || this.deps.inDuress?.() === true) return true;
+    if (!refused) return false;
+    await this.service.dispatch({ type: 'endReceived', cid: ring.cid, reason: 'decline' });
+    return true;
+  }
+
+  captureIncomingRing(): IncomingRing | null {
+    return this.service.incomingRing;
+  }
+
   get state(): CallState {
     return this.service.current;
   }
@@ -1886,6 +2000,7 @@ export class CallController {
    * hangup settle, forget the deleted account without disposing this process's
    * reusable controller. No old timer may act on a replacement account. */
   clearAccountState(): void {
+    this.answerEpoch += 1;
     for (const peerId of [...this.cancelObligations.keys()]) this.dischargeCancelObligation(peerId);
     for (const timer of this.ringProofFuses.values()) clearTimeout(timer);
     this.ringProofFuses.clear();
@@ -1959,6 +2074,7 @@ export class CallController {
   }
 
   stop(): void {
+    this.answerEpoch += 1;
     this.unsubscribe?.();
     this.unsubscribe = null;
     this.unsubscribeVerdicts?.();
@@ -2194,7 +2310,7 @@ export class CallController {
           this.settleRingProof(peerId);
           return;
         }
-        // EACH OF THE FIVE DISMISSALS BELOW NAMES THE PLACEHOLDER IT IS
+        // EACH OF THE SIX DISMISSALS BELOW NAMES THE PLACEHOLDER IT IS
         // ENDING (`ringCidFor`), read at the moment of the dismissal and
         // always BEFORE that path's `settleRingProof`. This is where the cid
         // tag earns its keep on the 1:1 arm: every one of them sits behind
@@ -2410,6 +2526,34 @@ export class CallController {
         await this.decideRelayFor(peerId);
         await this.ensureCredentials(MAX_CALL_BOUND_MS);
         await this.pushRelayPolicy();
+        // THE CALLER, ASKED ABOUT ONCE MORE BEFORE THE RING. Messaging
+        // declines a call frame from an account recorded as an AI agent on
+        // arrival, but the awaits above — the ring verdict, the stored offer,
+        // a credential fetch of up to eight seconds — leave room for a linked
+        // device's machine list or a Disconnect to record this caller as one.
+        // Such a call is declined the way messaging declines it: no ring, no
+        // row, nothing sent back. The placeholder its push may have rung is
+        // dismissed, unless a live call from this same peer owns it (the
+        // refused-offer rule below), and the stored copy of the offer goes.
+        if (this.deps.callEligibility && (await this.refusedMedia(peerId))) {
+          if (this.deps.saveOffer) {
+            void this.deps.dropOffer?.(call.cid).catch(() => undefined);
+          }
+          const live = this.service.current;
+          if (live.call?.peerId !== peerId || live.name === 'ending') {
+            await this.deps.native
+              .dismissPendingIncomingCall(peerId, 'declined', this.ringCidFor(peerId))
+              .catch(() => undefined);
+          }
+          // A decline the person made against this offer's placeholder while
+          // it was being processed belonged to this call; left standing, it
+          // would decline the peer's next one.
+          this.pushDeclines.delete(peerId);
+          // Ring proof: fate settled — declined, placeholder dismissed above
+          // (`settleRingProof`'s invariant).
+          this.settleRingProof(peerId);
+          return;
+        }
         await this.service.dispatch({
           type: 'offerReceived',
           cid: call.cid,
@@ -2476,18 +2620,13 @@ export class CallController {
         // below, was ORPHANED, and hours stale it burned this peer's next
         // legitimate ring at zero before its offer could decrypt.
         this.settleRingProof(peerId);
-        // The VoIP wake rang under a placeholder because the push carries no
-        // name; now that it has decrypted, say who it is — but ONLY if
-        // the database actually knows. `displayNameFor` falls back to a
-        // shortened ULID, and the ring may already be showing the mirrored
-        // name or the honest placeholder; "correcting" either to a raw id is
-        // a downgrade dressed as an update.
-        const ringName = await this.deps.displayNameFor(peerId);
-        if (ringName !== shortId(peerId)) {
-          await this.deps.native
-            .updateIncomingCallDisplay(call.cid, ringName)
-            .catch(() => undefined);
-        }
+        // A correction may name the caller only if previews still allow it.
+        await withIncomingRingName(
+          peerId,
+          this.deps.displayNameFor,
+          name => this.deps.native.updateIncomingCallDisplay(call.cid, name),
+          true,
+        ).catch(() => undefined);
         // The person may have declined the PLACEHOLDER during the awaits
         // above — after the early tombstone consult, before adoption. That
         // decline was for this call: honour it now, and consume it so it
@@ -2762,6 +2901,13 @@ export class CallController {
     }
   }
 
+  private answerEpoch = 0;
+
+  /** Capture before classifying the system press as direct or Room. */
+  captureCallKitAnswer(): CallKitAnswerPress {
+    return { epoch: this.answerEpoch, state: this.state, ring: this.captureIncomingRing() };
+  }
+
   /**
    * CallKit says the user answered.
    *
@@ -2771,44 +2917,88 @@ export class CallController {
    * that blindly would answer or, worse, END whichever unrelated call happens
    * to be live now.
    */
-  async onCallKitAnswer(cid?: string): Promise<void> {
-    if (!this.addresses(cid)) {
-      // CallKit is answering a call this reducer has never heard of. The
-      // ordinary cause is not an error: the app was killed while ringing and
-      // has just been cold-launched BY this answer, so the machine is idle and
-      // the offer only exists in SQLite.
-      //
-      // Returning here — which is what this did — meant the user answered, the
-      // system showed a connected call, and nothing happened. No audio, no
-      // envelope, no end. They sat listening to silence until one side hung up.
-      if (cid && (await this.rehydrate(cid))) {
-        await this.service.dispatch({ type: 'callKitAnswered' });
-      }
+  async onCallKitAnswer(cid?: string, press = this.captureCallKitAnswer()): Promise<void> {
+    const sameWorkspace = () =>
+      this.answerEpoch === press.epoch && this.deps.inDuress?.() !== true;
+    if (!sameWorkspace()) return;
+
+    // A cold press has only a stored offer. It may adopt the ring it restores,
+    // but must not adopt one installed by another input during the lookup.
+    const ring = cid && press.state.call?.cid !== cid
+      ? await this.rehydrate(cid, () => sameWorkspace() && this.state === press.state)
+      : press.ring;
+    if (!ring) return;
+    const stillRinging = () => sameWorkspace() && this.service.incomingRing === ring;
+    if (!stillRinging()) return;
+
+    const ask = this.deps.requestAnswerPermissions;
+    const permission = ask ? await ask(ring.video, stillRinging) : undefined;
+    if (!stillRinging() || permission === null) return;
+    if (permission?.ok === false) {
+      await this.decline(ring);
       return;
     }
-    await this.service.dispatch({ type: 'callKitAnswered' });
+    if (this.deps.callEligibility && (await this.refuseRingingAnswer(ring))) return;
+    if (!stillRinging()) return;
+    await this.service.dispatch(permission
+      ? { type: 'localAccept', video: permission.video }
+      : { type: 'callKitAnswered' });
   }
 
   /**
    * Rebuild a ringing call from its stored offer so a cold-launch answer has
    * something to answer.
    *
-   * Returns false when there is nothing to rebuild from, in which case the
+   * Returns null when there is nothing to rebuild from, in which case the
    * CallKit call is released rather than left showing a connection that will
    * never carry audio.
    */
-  private async rehydrate(cid: string): Promise<boolean> {
+  private async rehydrate(cid: string, stillCurrent: () => boolean): Promise<IncomingRing | null> {
+    const room = this.deps.groupRouter;
+    const canRestore = () => stillCurrent() &&
+      !(this.deps.requestAnswerPermissions && room?.liveSessionBusy());
+    const releaseUnrestoredCall = async (): Promise<null> => {
+      // A Room may have taken the microphone while the consumed offer was
+      // waiting on relay setup. Release only the connection this press named,
+      // never a replacement direct ring or a Room using the same system id.
+      if (stillCurrent() && !room?.ownsSystemConnection?.(cid)) {
+        await this.deps.native.endCall(cid, 'busy').catch(() => undefined);
+      }
+      return null;
+    };
+    if (!stillCurrent()) return null;
     const stored = await this.deps.takeOffer?.(cid).catch(() => null);
+    if (!stillCurrent()) return null;
     if (!stored) {
       await this.deps.native.endCall(cid, 'failed_media').catch(() => undefined);
-      return false;
+      return null;
     }
     // An offer that expired while the phone was off cannot be answered — the
     // caller gave up long ago — and replaying it would ring a call into a
     // peer that has already torn down.
     if (stored.exp <= this.deps.now()) {
       await this.deps.native.endCall(cid, 'timeout').catch(() => undefined);
-      return false;
+      return null;
+    }
+    // THE CALLER, ASKED ABOUT BEFORE ANYTHING IS SPENT ON THEM. The offer was
+    // stored when it rang, possibly by an earlier build or before this
+    // device recorded its sender as an AI agent, and storing it decided
+    // nothing about who it is from now — so this asks the workspace's own
+    // records, which a process launched by this very press has not loaded
+    // anywhere else yet. A refused caller's call is released — only this
+    // cid's, never whatever else is live — before a relay credential is
+    // fetched or an answer is built: no media, no answer leg, nothing sent to
+    // them. The offer was consumed by `takeOffer` above.
+    const refusedAtRestore = this.deps.callEligibility && await this.refusedMedia(stored.peerId, 'restore');
+    if (!stillCurrent()) return null;
+    if (refusedAtRestore) {
+      await this.deps.native.endCall(cid, 'decline').catch(() => undefined);
+      return null;
+    }
+    // A different live call does not prevent releasing the named sheet,
+    // but a stored press cannot replace that live call.
+    if (this.state.name !== 'idle' || !canRestore()) {
+      return releaseUnrestoredCall();
     }
     // Credentials first, exactly as the live offer path does: an answer built
     // with no relay can only find a direct path. And the verdict with
@@ -2816,9 +3006,21 @@ export class CallController {
     // answer, happens here — so a policy decided only in `onEnvelope` would be
     // missing from every lock-screen answer.
     await this.decideRelayFor(stored.peerId);
+    if (!canRestore()) return releaseUnrestoredCall();
     await this.ensureCredentials(MAX_CALL_BOUND_MS);
+    if (!canRestore()) return releaseUnrestoredCall();
     await this.pushRelayPolicy();
-    await this.service.dispatch({
+    if (!canRestore()) return releaseUnrestoredCall();
+    // …and again once the credential fetch is behind us, which can take
+    // seconds: the records can change inside it, as they can for a call that
+    // is ringing (`refuseRingingAnswer`).
+    const refused = this.deps.callEligibility && await this.refusedMedia(stored.peerId);
+    if (!canRestore()) return releaseUnrestoredCall();
+    if (refused) {
+      await this.deps.native.endCall(cid, 'decline').catch(() => undefined);
+      return null;
+    }
+    const restoring = this.service.dispatch({
       type: 'offerReceived',
       cid: stored.cid,
       peerId: stored.peerId,
@@ -2829,7 +3031,9 @@ export class CallController {
     });
     // `takeOffer` already consumed the row, so nothing is left to drop.
     this.ringingOfferCid = null;
-    return this.service.current.call?.cid === cid;
+    const ring = this.captureIncomingRing();
+    await restoring;
+    return ring?.cid === cid ? ring : null;
   }
 
   async onCallKitEnd(cid?: string): Promise<void> {
@@ -2879,7 +3083,13 @@ export class CallController {
   /** Place a call. Throws if no relay is reachable AND the caller asked for
    * always-relay, because that combination cannot connect and failing here is
    * more honest than ringing a phone that can never answer. */
-  async placeCall(peerId: string, cid: string, video: boolean): Promise<void> {
+  async placeCall(
+    peerId: string,
+    cid: string,
+    video: boolean,
+    current = captureOutgoingCallAttempt(),
+  ): Promise<void> {
+    if (!current()) return;
     // BEFORE anything: The design says a blocked peer and a peer whose safety number
     // changed cannot be called. That was true only at the transport seam, and
     // by the time an envelope is refused the reducer has already emitted
@@ -2913,7 +3123,9 @@ export class CallController {
     // the right policy first time, and before the first effect so the answer
     // is settled by the time anything gathers a candidate.
     await this.decideRelayFor(peerId);
+    if (!current()) return;
     await this.ensureCredentials(MAX_CALL_BOUND_MS);
+    if (!current()) return;
     if (this.deps.relayOnly() && !this.credentials) {
       throw new Error('always-relay is on but no relay is available');
     }
@@ -2923,12 +3135,31 @@ export class CallController {
     // call.
     await this.pushRelayPolicy();
     const reportId = await this.deps.mintReportId();
+    // THE GATE AGAIN, IMMEDIATELY BEFORE THE FIRST EFFECT. The credential
+    // fetch above can take seconds, and the records the gate reads can change
+    // inside it: a linked device's machine list or a Disconnect can make this
+    // person an account recorded as an AI agent, and a block can land. Asked
+    // only once, the call would start the camera and put a call on the lock
+    // screen before the send was refused.
+    if (this.deps.mayCall) {
+      const again = await this.deps.mayCall(peerId);
+      if (!again.allowed) throw new CallRefusedError(again.reason);
+    }
+    if (!current()) return;
     await this.service.dispatch({ type: 'placeCall', cid, peerId, video, reportId });
   }
 
   /** @param opts `{video: false}` is "Answer without video" — it has to reach
    * the reducer, or the camera starts anyway. */
-  async accept(opts: { video?: boolean } = {}): Promise<void> {
+  async accept(
+    opts: { video?: boolean } = {},
+    ring = this.captureIncomingRing(),
+  ): Promise<void> {
+    if (!ring || this.service.incomingRing !== ring || this.deps.inDuress?.() === true) return;
+    if (this.deps.callEligibility && (await this.refuseRingingAnswer(ring))) return;
+    // The reducer input has no call identity. Check in the same turn that
+    // dispatch enters the reducer, after the permission and eligibility reads.
+    if (this.service.incomingRing !== ring || this.deps.inDuress?.() === true) return;
     await this.service.dispatch({ type: 'localAccept', video: opts.video ?? true });
   }
 
@@ -2959,7 +3190,8 @@ export class CallController {
     );
   }
 
-  async decline(): Promise<void> {
+  async decline(ring = this.captureIncomingRing()): Promise<void> {
+    if (!ring || this.service.incomingRing !== ring || this.deps.inDuress?.() === true) return;
     await this.service.dispatch({ type: 'localDecline' });
   }
 

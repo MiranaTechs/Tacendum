@@ -288,6 +288,13 @@ export interface GroupCallOptions {
   /** Answer the SESSION as soon as it rings — once, not once per leg. */
   autoAnswer?: boolean | undefined;
   autoDecline?: boolean | undefined;
+  /**
+   * Asked before an automatic answer, with the ringing session's id and its
+   * authenticated starter. `false` leaves the session ringing, unanswered;
+   * the caller says why on its own output. Absent: every session may be
+   * answered.
+   */
+  mayAutoAnswer?: ((session: { sid: string; starterId: string }) => boolean) | undefined;
   /** Where the state dump is written. Defaults to `groupCallStatePath`. */
   statePath?: string | undefined;
   /**
@@ -1253,7 +1260,12 @@ export class GroupCallRunner {
       await this.decline();
       return;
     }
-    if (this.options.autoAnswer) await this.answer();
+    if (!this.options.autoAnswer) return;
+    // An answer the session's owner would refuse to send is not attempted:
+    // the session keeps ringing, exactly as it would with no auto-answer.
+    const { sid, starterId } = this.state;
+    if (this.options.mayAutoAnswer?.({ sid, starterId }) === false) return;
+    await this.answer();
   }
 
   // --- local actions --------------------------------------------------------

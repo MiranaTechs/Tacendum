@@ -309,18 +309,49 @@ test('a reinstall with orphaned Keychain lock keys boots unlocked and clears the
   expect(crypto.__keychain.has('lock.passcode')).toBe(false);
 });
 
-test('a reinstall clears provider keys even when app lock was disabled', async () => {
+// --- the writing assistant's stored keys from earlier builds ---------------
+// Deleted on every launch, upgrade or not, before the lock verdict is acted
+// on and before any workspace opens.
+
+const LEGACY_WRITING_KEYS = [
+  'aiWriting.openai',
+  'aiWriting.anthropic',
+  'aiWriting.external',
+] as const;
+
+function seedLegacyWritingKeys(): void {
+  for (const key of LEGACY_WRITING_KEYS) {
+    crypto.__keychain.set(key, 'stored-writing-fixture');
+  }
+}
+
+test('an upgrade launch deletes the writing assistant keys', async () => {
   const install = jest.requireMock('../src/install') as {
-    __install: { firstRun: boolean }; markInstalled: jest.Mock;
+    __install: { firstRun: boolean };
   };
-  install.__install.firstRun = true;
-  crypto.__keychain.set('aiWriting.openai', 'orphaned-writing-fixture');
-  crypto.__keychain.set('aiWriting.anthropic', 'orphaned-writing-fixture');
+  install.__install.firstRun = false;
+  seedLegacyWritingKeys();
   const tree = await renderApp();
-  expect(crypto.__keychain.has('aiWriting.openai')).toBe(false);
-  expect(crypto.__keychain.has('aiWriting.anthropic')).toBe(false);
-  expect(install.__install.firstRun).toBe(false);
+  for (const key of LEGACY_WRITING_KEYS) {
+    expect(crypto.__keychain.has(key)).toBe(false);
+  }
   expect(tree.root.findAllByProps({ testID: 'lock-screen' })).toHaveLength(0);
+});
+
+test('with App Lock on, an upgrade launch deletes the keys and still stops at the lock screen with no workspace open', async () => {
+  crypto.__keychain.set('lock.enabled', '1');
+  crypto.__keychain.set('lock.passcode', '123456');
+  seedLegacyWritingKeys();
+  const tree = await renderApp();
+  expect(
+    tree.root.findAllByProps({ testID: 'lock-screen' }).length,
+  ).toBeGreaterThan(0);
+  for (const key of LEGACY_WRITING_KEYS) {
+    expect(crypto.__keychain.has(key)).toBe(false);
+  }
+  expect(crypto.__keychain.get('lock.enabled')).toBe('1');
+  expect(crypto.__keychain.get('lock.passcode')).toBe('123456');
+  expect(sqlite.opened).toHaveLength(0);
 });
 
 test('a reinstall retaining its native identity must retain the lock protecting it', async () => {
@@ -340,26 +371,77 @@ test('a reinstall retaining its native identity must retain the lock protecting 
   }
 });
 
-test('a refused provider-key delete does not invent a lock on a fresh install', async () => {
-  const install = jest.requireMock('../src/install') as { __install: { firstRun: boolean } };
+test('a refused key delete changes no verdict and leaves the key; the next launch removes it', async () => {
   const native = jest.requireMock('tacendum-crypto') as { deleteSecret: jest.Mock };
   const healthy = native.deleteSecret.getMockImplementation()!;
-  install.__install.firstRun = true;
-  crypto.__keychain.set('aiWriting.openai', 'orphaned-writing-fixture');
-  crypto.__keychain.set('aiWriting.anthropic', 'orphaned-writing-fixture');
+  crypto.__keychain.set('lock.enabled', '1');
+  crypto.__keychain.set('lock.passcode', '123456');
+  seedLegacyWritingKeys();
   native.deleteSecret.mockImplementation(async (key: string) => {
     if (key === 'aiWriting.openai') throw new Error('controlled native refusal');
     return healthy(key);
   });
   try {
-    const tree = await renderApp();
+    const first = await renderApp();
+    expect(
+      first.root.findAllByProps({ testID: 'lock-screen' }).length,
+    ).toBeGreaterThan(0);
     expect(crypto.__keychain.has('aiWriting.openai')).toBe(true);
     expect(crypto.__keychain.has('aiWriting.anthropic')).toBe(false);
-    expect(install.__install.firstRun).toBe(false);
-    expect(tree.root.findAllByProps({ testID: 'lock-screen' })).toHaveLength(0);
+    expect(crypto.__keychain.has('aiWriting.external')).toBe(false);
+    expect(crypto.__keychain.get('lock.passcode')).toBe('123456');
+    expect(sqlite.opened).toHaveLength(0);
   } finally {
     native.deleteSecret.mockImplementation(healthy);
-    install.__install.firstRun = false;
+  }
+
+  // The next launch: the same process state a relaunch starts from.
+  await ReactTestRenderer.act(async () => {
+    while (mounted.length) mounted.pop()!.unmount();
+  });
+  const next = await renderApp();
+  expect(
+    next.root.findAllByProps({ testID: 'lock-screen' }).length,
+  ).toBeGreaterThan(0);
+  for (const key of LEGACY_WRITING_KEYS) {
+    expect(crypto.__keychain.has(key)).toBe(false);
+  }
+  expect(sqlite.opened).toHaveLength(0);
+});
+
+test('the three deletes finish before the lock screen is shown', async () => {
+  const native = jest.requireMock('tacendum-crypto') as { deleteSecret: jest.Mock };
+  const healthy = native.deleteSecret.getMockImplementation()!;
+  crypto.__keychain.set('lock.enabled', '1');
+  crypto.__keychain.set('lock.passcode', '123456');
+  seedLegacyWritingKeys();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const deleted: string[] = [];
+  native.deleteSecret.mockImplementation(async (key: string) => {
+    if ((LEGACY_WRITING_KEYS as readonly string[]).includes(key)) await held;
+    await healthy(key);
+    deleted.push(key);
+  });
+  try {
+    const tree = await renderApp();
+    // A delete is still in flight: the verdict has not been acted on.
+    expect(tree.root.findAllByProps({ testID: 'lock-screen' })).toHaveLength(0);
+    expect(deleted).toEqual([]);
+
+    await ReactTestRenderer.act(async () => {
+      release();
+    });
+
+    expect(deleted).toEqual([...LEGACY_WRITING_KEYS]);
+    expect(
+      tree.root.findAllByProps({ testID: 'lock-screen' }).length,
+    ).toBeGreaterThan(0);
+    expect(sqlite.opened).toHaveLength(0);
+  } finally {
+    native.deleteSecret.mockImplementation(healthy);
   }
 });
 

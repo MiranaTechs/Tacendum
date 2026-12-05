@@ -46,20 +46,11 @@ public final class ScreenSecurityImpl: NSObject {
     return screens
   }
 
-  /** Captured means captured ANYWHERE the app is visible: with a second
-   * scene/screen in play, blanking only when every screen is clean is the
-   * fail-open direction.
-   *
-   * With NO scene connected the ANY-over-scenes read has nothing to ask —
-   * and answering false there is its own fail-open: a VoIP/CallKit wake
-   * cold-starts this process UI-less, and a recording that is ALREADY
-   * running fires no change notification (nothing changes; it simply
-   * continues), so a false seed would stand while conversations render
-   * into an active capture (a review found the claimed JS re-ask
-   * compensating for this beat did not
-   * exist). The deprecated main-screen singleton read below is retained
-   * SOLELY as that no-scene fallback; the scenes path owns every
-   * connected-scene beat, where Stage Manager makes "main" ambiguous. */
+  /**
+   * Treat capture on any connected screen as capture of the app. With no
+   * scene connected, read the main screen so a recording already in progress
+   * is detected before the app shows content, even without a change event.
+   */
   @objc public static func isCapturedNow() -> Bool {
     let screens = connectedScreens()
     if screens.isEmpty {
@@ -147,13 +138,47 @@ public final class ScreenSecurityImpl: NSObject {
       forName: UIApplication.willResignActiveNotification,
       object: nil,
       queue: .main
-    ) { _ in showCover() }
+    ) { _ in showCover(on: frontWindow()) }
     center.addObserver(
       forName: UIApplication.didBecomeActiveNotification,
       object: nil,
       queue: .main
     ) { _ in hideCover() }
+    // A scene going to the background is snapshotted for the app switcher.
+    // Its window is covered then as well, synchronously on the posting
+    // thread, whether or not the app resigned active first: a scene can
+    // connect and go to the background without ever becoming active.
+    center.addObserver(
+      forName: UIScene.didEnterBackgroundNotification,
+      object: nil,
+      queue: nil
+    ) { note in showCover(on: (note.object as? UIWindowScene).flatMap(sceneWindow)) }
+    // A scene that disconnects takes its window, and the cover on it, along.
+    center.addObserver(
+      forName: UIScene.didDisconnectNotification,
+      object: nil,
+      queue: nil
+    ) { note in
+      guard let current = cover else { return }
+      if let window = current.window, window.windowScene !== (note.object as? UIScene) {
+        return
+      }
+      hideCover()
+    }
   }
+
+  /** Covers a window a scene delegate has just created, before it is first
+   * shown. The cover stays until the app becomes active, like the one put up
+   * at resignation, so a scene that connects without becoming active is never
+   * snapshotted uncovered. At an ordinary launch the app becomes active at
+   * once and the cover comes off; it is the bare paper ground, the launch
+   * screen's own, so the boot frame's mark still arrives the way it always
+   * has. Main thread only. */
+  @objc public static func coverNewWindow(_ window: UIWindow) {
+    showCover(on: window, mark: false)
+  }
+
+  private static let coverZPosition: CGFloat = 1_000_000
 
   // theme.ts: paperGround #FFFFFF, pine #0E6B45.
   private static let paperGround = UIColor(
@@ -163,8 +188,16 @@ public final class ScreenSecurityImpl: NSObject {
     red: 0x0E / 255.0, green: 0x6B / 255.0, blue: 0x45 / 255.0, alpha: 1
   )
 
-  private static func showCover() {
-    guard cover == nil, let window = frontWindow() else { return }
+  /** Covers `target`. A cover already on that window stays (one covers it);
+   * a cover on another window, or on none (its scene disconnected), no
+   * longer counts and is dropped first. */
+  private static func showCover(on target: UIWindow?, mark withMark: Bool = true) {
+    if let current = cover {
+      if let window = current.window, target == nil || window === target { return }
+      current.removeFromSuperview()
+      cover = nil
+    }
+    guard let window = target else { return }
     // The keyboard lives in its own system window ABOVE this one, and the
     // app-switcher snapshot includes it — with the QuickType bar echoing the
     // words just typed into a private message. Tear it down before the OS
@@ -174,6 +207,9 @@ public final class ScreenSecurityImpl: NSObject {
     let sheet = UIView(frame: window.bounds)
     sheet.backgroundColor = paperGround
     sheet.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    // Drawn above every other view of the window, including a presentation
+    // UIKit adds after the cover went up.
+    sheet.layer.zPosition = coverZPosition
 
     // Two turns of a conversation in the app icon's proportions, bar height
     // 20, the mark's top at the quarter line of the screen: the outlined
@@ -211,7 +247,7 @@ public final class ScreenSecurityImpl: NSObject {
     solid.layer.cornerRadius = size / 2
     mark.addSubview(solid)
 
-    sheet.addSubview(mark)
+    if withMark { sheet.addSubview(mark) }
     window.addSubview(sheet)
     cover = sheet
   }
@@ -224,14 +260,16 @@ public final class ScreenSecurityImpl: NSObject {
   private static func frontWindow() -> UIWindow? {
     for scene in UIApplication.shared.connectedScenes {
       guard let windowScene = scene as? UIWindowScene else { continue }
-      if let key = windowScene.windows.first(where: { $0.isKeyWindow }) {
-        return key
-      }
-      if let any = windowScene.windows.first {
-        return any
-      }
+      if let window = sceneWindow(windowScene) { return window }
     }
-    // No scene manifest in this app; the classic delegate path still exists.
+    // The app delegate's window is the connected scene's window (SceneDelegate
+    // sets it), so with no scene connected this is nil too and there is
+    // nothing on screen to cover.
     return UIApplication.shared.delegate?.window ?? nil
+  }
+
+  /** The window a scene shows: its key window, else its first. */
+  private static func sceneWindow(_ windowScene: UIWindowScene) -> UIWindow? {
+    windowScene.windows.first(where: { $0.isKeyWindow }) ?? windowScene.windows.first
   }
 }

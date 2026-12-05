@@ -102,7 +102,7 @@ describe('the sweep', () => {
     const saved = instances.map(i => i.execute.getMockImplementation());
     for (const inst of instances) {
       inst.execute.mockImplementation(async (sql: string) => {
-        if (String(sql).startsWith('SELECT msgId FROM messages WHERE expiresAt')) {
+        if (String(sql).startsWith('SELECT msgId, peerId, direction FROM messages WHERE expiresAt')) {
           return { rows: [{ msgId: '01GONE' }] };
         }
         return { rows: [] };

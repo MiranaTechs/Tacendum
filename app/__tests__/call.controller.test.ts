@@ -1,3 +1,5 @@
+import { deleteSharedState, readSharedState, writeSharedState } from 'tacendum-crypto';
+import { armedMarker } from '../src/previews';
 import type { CallEnvelope, IceServer } from '@tacendum/shared';
 import {
   CallController,
@@ -41,9 +43,12 @@ const SERVERS: IceServer[] = [
  * of the wall clock. One owner: no test installs or restores timers itself.
  */
 const EPOCH = 1_800_000_000_000;
-beforeEach(() => {
+beforeEach(async () => {
   jest.useFakeTimers();
   jest.setSystemTime(EPOCH);
+  await writeSharedState('self-user-id', 'local-account');
+  await writeSharedState('preview-level', 'sender');
+  await writeSharedState('previews-armed', armedMarker(Date.now()));
 });
 
 interface Harness {
@@ -299,6 +304,49 @@ describe('the ring name is corrected only UPWARD', () => {
     await h.controller.whenIdle();
 
     expect(h.native.updateIncomingCallDisplay).not.toHaveBeenCalled();
+  });
+
+  it.each(['none', 'no lease', 'unreadable', 'no self id', 'sender', 'full'])(
+    '%s controls the direct correction',
+    async policy => {
+      if (policy === 'none' || policy === 'full') {
+        await writeSharedState('preview-level', policy);
+      } else if (policy === 'no lease') {
+        await deleteSharedState('previews-armed');
+      } else if (policy === 'no self id') {
+        await deleteSharedState('self-user-id');
+      }
+      const read = jest.mocked(readSharedState);
+      const original = read.getMockImplementation()!;
+      if (policy === 'unreadable') {
+        read.mockImplementation(async path => {
+          if (path === 'preview-level') throw new Error('unreadable');
+          return original(path);
+        });
+      }
+      try {
+        const h = harness();
+        await h.controller.start();
+        h.deliver('P1', offer(cidFor(91), h.clock + 60_000));
+        await h.controller.whenIdle();
+        const name = policy === 'sender' || policy === 'full' ? 'name:P1' : '';
+        expect(h.native.updateIncomingCallDisplay).toHaveBeenCalledWith(cidFor(91), name);
+      } finally {
+        read.mockImplementation(original);
+      }
+    },
+  );
+
+  it('reads permission again after reporting the ring', async () => {
+    const h = harness();
+    h.native.reportIncomingCall.mockImplementationOnce(async () => {
+      await writeSharedState('preview-level', 'none');
+    });
+    await h.controller.start();
+    h.deliver('P1', offer(cidFor(91), h.clock + 60_000));
+    await h.controller.whenIdle();
+    expect(h.native.reportIncomingCall).toHaveBeenCalledWith(cidFor(91), 'P1', 'name:P1', 'name:P1', false);
+    expect(h.native.updateIncomingCallDisplay).toHaveBeenCalledWith(cidFor(91), '');
   });
 
   it('a real name still lands on the ring', async () => {

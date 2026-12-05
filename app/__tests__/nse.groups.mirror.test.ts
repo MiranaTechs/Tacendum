@@ -3,26 +3,12 @@ import {
   GROUP_NAMES_FILE,
   PEER_NAMES_FILE,
   publishGroupNames,
+  publishPeerNames,
   retractSelfId,
   SELF_ID_FILE,
 } from '../src/nse';
-import { armedMarker, PREVIEWS_ARMED_FILE } from '../src/previews';
+import { armedMarker, PREVIEW_LEASE_MS, PREVIEWS_ARMED_FILE } from '../src/previews';
 import { session } from '../src/session';
-
-/**
- * The room-names mirror — REAL ROOM NAMES ON DISK in the
- * shared container, the same disclosure class as the contact list. Three
- * properties keep it honest:
- *
- *  1. Retraction attempts every file whatever happens to any of them.
- *  2. Publishing refuses outside a real session — a duress entry must not
- *     have a late fire-and-forget rebuild what it just deleted.
- *  3. Publishing refuses without a LIVE armed lease. This is the guard the
- *     peer-names mirror gets from messaging's stop() generation and this
- *     mirror cannot (its publishers live in db.ts): a RELOCK keeps
- *     session.mode 'real', so only the lease — disarmed before the relock
- *     retracts — can refuse a write that was in flight across it.
- */
 
 const shared = (crypto as unknown as { __sharedState: Map<string, string> })
   .__sharedState;
@@ -33,8 +19,12 @@ function armRealSession(): void {
   shared.set(PREVIEWS_ARMED_FILE, armedMarker(Date.now()));
 }
 
+const deleteSharedState = jest.mocked(crypto.deleteSharedState);
+const deleteSharedStateImpl = deleteSharedState.getMockImplementation()!;
+
 beforeEach(() => {
   jest.clearAllMocks();
+  deleteSharedState.mockImplementation(deleteSharedStateImpl);
   shared.clear();
   armRealSession();
 });
@@ -77,6 +67,17 @@ describe('publishGroupNames', () => {
     expect(shared.has(GROUP_NAMES_FILE)).toBe(false);
   });
 
+  it('rejects a still-live lease written by the previous release', async () => {
+    shared.set(
+      PREVIEWS_ARMED_FILE,
+      JSON.stringify({ v: 1, deadline: Date.now() + PREVIEW_LEASE_MS }),
+    );
+    await publishGroupNames([{ groupId: 'G1', name: 'Kitchen' }]);
+    await publishPeerNames([{ peerId: 'P1', name: 'Ana' }]);
+    expect(shared.has(GROUP_NAMES_FILE)).toBe(false);
+    expect(shared.has(PEER_NAMES_FILE)).toBe(false);
+  });
+
   it("REFUSES on the disarm fallback's overwrite and on an expired lease", async () => {
     // disarmPreviews' second route overwrites with '0' when the delete
     // fails; anything that does not parse as a live lease must read as
@@ -87,7 +88,7 @@ describe('publishGroupNames', () => {
 
     shared.set(
       PREVIEWS_ARMED_FILE,
-      JSON.stringify({ v: 1, deadline: Date.now() - 1 }),
+      armedMarker(Date.now() - PREVIEW_LEASE_MS - 1),
     );
     await publishGroupNames([{ groupId: 'G1', name: 'Kitchen' }]);
     expect(shared.has(GROUP_NAMES_FILE)).toBe(false);
@@ -137,5 +138,82 @@ describe('retractSelfId', () => {
 
     expect(shared.has(SELF_ID_FILE)).toBe(false);
     expect(shared.has(PEER_NAMES_FILE)).toBe(false);
+  });
+});
+
+describe.each([
+  { file: PEER_NAMES_FILE, publish: () => publishPeerNames([{ peerId: 'P1', name: 'Avery' }]) },
+  { file: GROUP_NAMES_FILE, publish: () => publishGroupNames([{ groupId: 'G1', name: 'Kitchen' }]) },
+])('withdrawal of $file', ({ file, publish }) => {
+  it('refuses a write if withdrawal began during the lease read', async () => {
+    let release!: (value: string) => void;
+    jest.mocked(crypto.readSharedState).mockImplementationOnce(() =>
+      new Promise(resolve => { release = resolve; }),
+    );
+    const lease = armedMarker(Date.now());
+    const writing = publish();
+    await retractSelfId();
+    release(lease);
+    await writing;
+
+    expect(shared.has(file)).toBe(false);
+  });
+
+  it('removes a write that finishes after withdrawal', async () => {
+    let release!: () => void;
+    let started!: () => void;
+    const writingStarted = new Promise<void>(resolve => { started = resolve; });
+    jest.mocked(crypto.writeSharedState).mockImplementationOnce((name, value) =>
+      new Promise(resolve => {
+        release = () => { shared.set(name, value); resolve(); };
+        started();
+      }),
+    );
+    const writing = publish();
+    await writingStarted;
+    await retractSelfId();
+    release();
+    await writing;
+
+    expect(shared.has(file)).toBe(false);
+  });
+
+  it('overwrites the mirror with an empty value if deletion fails', async () => {
+    shared.set(file, '{"example":"Avery"}');
+    const remove = jest.mocked(crypto.deleteSharedState);
+    const original = remove.getMockImplementation()!;
+    remove.mockImplementation(async name => {
+      if (name === file) throw new Error('cannot unlink mirror');
+      return original(name);
+    });
+    try {
+      await expect(retractSelfId()).resolves.toBeUndefined();
+      expect(shared.get(file)).toBe('');
+    } finally {
+      remove.mockImplementation(original);
+    }
+  });
+
+  it('reports failure when neither deletion nor overwrite can withdraw the mirror', async () => {
+    const remove = jest.mocked(crypto.deleteSharedState);
+    const original = remove.getMockImplementation()!;
+    remove.mockImplementation(async name => {
+      if (name === file) throw new Error('cannot unlink mirror');
+      return original(name);
+    });
+    shared.set(SELF_ID_FILE, 'ME');
+    const write = jest.mocked(crypto.writeSharedState);
+    const originalWrite = write.getMockImplementation()!;
+    write.mockImplementation(async (name, value) => {
+      if (name === file) throw new Error('cannot empty mirror');
+      return originalWrite(name, value);
+    });
+    try {
+      await expect(retractSelfId()).rejects.toThrow('cannot empty mirror');
+      expect(shared.has(SELF_ID_FILE)).toBe(false);
+    } finally {
+      remove.mockImplementation(original);
+      write.mockImplementation(originalWrite);
+    }
   });
 });

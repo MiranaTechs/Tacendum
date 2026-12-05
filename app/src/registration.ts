@@ -13,8 +13,10 @@ import { LOW_PREKEY_THRESHOLD } from '@tacendum/shared';
 import {
   apiAuth,
   apiAuthChallenge,
+  apiConfirmAccount,
   apiDeleteAccount,
   apiUploadKeys,
+  crewCountFromDetail,
 } from './api';
 import {
   bindCallingAccount,
@@ -28,7 +30,7 @@ import * as lock from './lock';
 import { AUTH_TOKEN_KEY, messaging, resumeReauth, suspendReauth } from './messaging';
 import { session } from './session';
 import { API_BASE } from './config';
-import { clearWritingConnections, invalidateWritingSession } from './aiWritingService';
+import { purgeLegacyAiSecrets } from './legacyAiSecrets';
 import { accountGone, reportAccountGone, resetAccountReauth } from './reauth';
 
 /**
@@ -42,7 +44,21 @@ import { accountGone, reportAccountGone, resetAccountReauth } from './reauth';
 
 /** Durable across crashes and iOS reinstalls; never cleared by install healing. */
 export const ACCOUNT_DELETION_KEY = 'accountDeletion';
-type DeletionRecord = { phase: 'requested' | 'confirmed' | 'local-only'; userId: string | null };
+/**
+ * What a stored deletion stands for:
+ *  - `requested`: written before the first delete request goes out, so it
+ *    also stands for a request that reached the server unanswered;
+ *  - `confirmed`: the server deleted the account; only this device's
+ *    clean-up is left;
+ *  - `local-only`: the person chose to erase this device without the
+ *    server's word;
+ *  - `refused`: the server refused because the account still has machines,
+ *    and the request itself could not be erased. Nothing is ever sent for it
+ *    again; erasing it is all that is left to do.
+ */
+type DeletionPhase = 'requested' | 'confirmed' | 'local-only' | 'refused';
+type DeletionRecord = { phase: DeletionPhase; userId: string | null };
+const DELETION_PHASES: readonly string[] = ['requested', 'confirmed', 'local-only', 'refused'];
 
 export class AccountCleanupPendingError extends Error {
   constructor() {
@@ -51,12 +67,71 @@ export class AccountCleanupPendingError extends Error {
   }
 }
 
+/**
+ * The server refused to delete the account because it still has machines
+ * (`409 crew_not_empty`). Nothing was deleted, here or there.
+ *
+ * `disarmed` says whether the stored request is out of the way: erased, or,
+ * when erasing failed, recorded as refused so nothing is sent for it again.
+ * Then the account opens as usual, and the machines have to be disconnected
+ * before a new delete can go through. It is false only when neither write
+ * worked: the request is still armed, so nothing may lead to retiring
+ * machines until `disarmRefusedDeletion` succeeds. `serverCount` is how many
+ * machines the server counted, or null when its answer did not say.
+ */
+export class CrewNotEmptyError extends Error {
+  constructor(
+    readonly serverCount: number | null,
+    readonly disarmed: boolean = true,
+  ) {
+    super('crew_not_empty');
+    this.name = 'CrewNotEmptyError';
+  }
+}
+
+/** Secure storage did not answer when the stored deletion was read. A read
+ * that fails proves nothing either way: nothing was sent or written, and the
+ * next read decides. */
+export class DeletionUnreadableError extends Error {
+  constructor() {
+    super('account_deletion_unreadable');
+    this.name = 'DeletionUnreadableError';
+  }
+}
+
+/**
+ * A stored deletion that names no account, on a device with no bearer the
+ * server accepts. Without the ID the only sign-in left is the one that
+ * creates an account for an unknown key, which deletion never uses, so trying
+ * again cannot finish it. Erasing this device (`clearGoneAccount`) is offered
+ * instead, with the remote deletion unconfirmed.
+ */
+export class DeletionCannotSignInError extends Error {
+  constructor() {
+    super('account_deletion_auth_required');
+    this.name = 'DeletionCannotSignInError';
+  }
+}
+
+/** The stored deletion, or null when none is stored. Rejects with
+ * `DeletionUnreadableError` when secure storage does not answer, and with
+ * `AccountCleanupPendingError` when what it holds is not a deletion record. */
 async function deletionRecord(): Promise<DeletionRecord | null> {
-  const value = await getSecret(ACCOUNT_DELETION_KEY);
+  let value: string | null;
+  try {
+    value = await getSecret(ACCOUNT_DELETION_KEY);
+  } catch {
+    throw new DeletionUnreadableError();
+  }
   if (value === null) return null;
-  const record: unknown = JSON.parse(value);
+  let record: unknown;
+  try {
+    record = JSON.parse(value);
+  } catch {
+    throw new AccountCleanupPendingError();
+  }
   if (typeof record !== 'object' || record === null ||
-      !('phase' in record) || !['requested', 'confirmed', 'local-only'].includes(String(record.phase)) ||
+      !('phase' in record) || !DELETION_PHASES.includes(String(record.phase)) ||
       !('userId' in record) || (record.userId !== null && typeof record.userId !== 'string')) {
     throw new AccountCleanupPendingError();
   }
@@ -67,15 +142,132 @@ export async function hasPendingAccountDeletion(): Promise<boolean> {
   return (await getSecret(ACCOUNT_DELETION_KEY)) !== null;
 }
 
+/** Where a stored deletion stands, or null when none is stored. */
+export async function pendingDeletionPhase(): Promise<DeletionRecord['phase'] | null> {
+  return (await deletionRecord())?.phase ?? null;
+}
+
+/**
+ * Whether the cover may offer to keep the account: the stored intent is a
+ * `requested` one that names its account. See `cancelAccountDeletion` for
+ * why an intent that names no account is never offered.
+ */
+export async function deletionCanBeKept(): Promise<boolean> {
+  const record = await deletionRecord();
+  return record?.phase === 'requested' && record.userId !== null;
+}
+
+/** The outcome of "Keep my account". `kept` means the server confirms the
+ * account is live and the device clears the pending deletion request. `gone`
+ * means a sign-in refusal makes the account unavailable. `unchecked` means
+ * the check is inconclusive or its session has closed. Both keep the request. */
+export type KeepAccountOutcome = 'kept' | 'gone' | 'unchecked';
+
+/**
+ * Keep the account: stop this device from retrying a deletion the server has
+ * not confirmed, but only once the server shows the account is live. It
+ * cannot recall a delete the server already accepted.
+ *
+ * A `requested` record is written before the first delete request goes out,
+ * so it also stands for a request that was sent and whose answer never came
+ * (no network, a timeout, a 5xx). The server may have deleted the account.
+ * So the account is asked for twice. First with the sign-in that names this
+ * user ID and never creates an account (`deletionToken`, the same request
+ * the deletion itself renews with). That sign-in reads the account without
+ * strong consistency, so just after a deletion it can still answer for the
+ * same ID. Then with `GET /v1/me` on the bearer it issued, whose session and
+ * account reads are strongly consistent. Only an answer from both for the
+ * same ID clears the request. Sign-in refusals `account_gone`,
+ * `account_conflict` and `identity_tombstoned` make the account unavailable
+ * without clearing the request. An inconclusive check also keeps the request
+ * but may leave a refreshed bearer from sign-in.
+ *
+ * Refused with `deletion_not_cancelable`, before any request, when there is
+ * nothing to keep: no request, a `confirmed` one (the server already deleted
+ * the account), a `local-only` one (the person chose to erase this device), a
+ * `refused` one (nothing will be sent for it again), a deletion queued or
+ * still in flight, and a `requested` one with no user ID. That last one is
+ * written only when this device had no profile when the delete began.
+ * Without the ID the only sign-in left is the one that creates an account
+ * for an unknown key, which is the thing this flow must never do, so the
+ * account cannot be checked and the cover never offers to keep it.
+ *
+ * `isCurrent` guards the bearer write, the account probe and clearing the
+ * request. A session change does not undo a bearer already refreshed.
+ * A deletion asked for while the check runs waits for it.
+ *
+ * Sign-in stays as a pending deletion leaves it: renewal is held while the
+ * check runs and released on every way out. Never in a duress session.
+ */
+export async function cancelAccountDeletion(
+  opts: { isCurrent?: () => boolean } = {},
+): Promise<KeepAccountOutcome> {
+  refuseInDuress();
+  const queued = accountFlight?.op;
+  if (queued === 'create' || queued === 'resume') throw new Error('deletion_not_cancelable');
+  const isCurrent = opts.isCurrent ?? (() => true);
+  return serialize('keep', () => keepAccount(isCurrent));
+}
+
+async function keepAccount(isCurrent: () => boolean): Promise<KeepAccountOutcome> {
+  refuseInDuress();
+  const record = await deletionRecord();
+  if (record?.phase !== 'requested' || record.userId === null) {
+    throw new Error('deletion_not_cancelable');
+  }
+  const userId = record.userId;
+  // Let a renewal already in flight settle before this one signs in.
+  await suspendReauth();
+  try {
+    let token: string;
+    try {
+      token = await deletionToken(userId, isCurrent);
+    } catch (error) {
+      refuseInDuress();
+      if (
+        authFailure(error, 409, 'account_gone') ||
+        authFailure(error, 409, 'account_conflict') ||
+        authFailure(error, 403, 'identity_tombstoned')
+      ) {
+        return 'gone';
+      }
+      return 'unchecked';
+    }
+    refuseInDuress();
+    if (!isCurrent()) return 'unchecked';
+    let answered: string | null;
+    try {
+      answered = await apiConfirmAccount(token);
+    } catch {
+      refuseInDuress();
+      return 'unchecked';
+    }
+    refuseInDuress();
+    if (!isCurrent() || answered !== userId) return 'unchecked';
+    await deleteSecret(ACCOUNT_DELETION_KEY);
+    return 'kept';
+  } finally {
+    resumeReauth();
+  }
+}
+
 function authFailure(error: unknown, status: number, code?: string): boolean {
   const e = error as { name?: string; status?: number; code?: string } | null;
   return e?.name === 'ApiRequestError' && e.status === status &&
     (code === undefined || e.code === code);
 }
 
-/** Renewal for an explicit deletion only, with get-or-create disabled server-side. */
-async function deletionToken(userId: string | null): Promise<string> {
-  if (!userId) throw new Error('account_deletion_auth_required');
+/**
+ * Renewal for an explicit deletion, or for keeping the account, only, with
+ * get-or-create disabled server-side. `isCurrent` fences the bearer write:
+ * an answer that comes back to a session that has since been locked or
+ * replaced writes nothing.
+ */
+async function deletionToken(
+  userId: string | null,
+  isCurrent: () => boolean = () => true,
+): Promise<string> {
+  if (!userId) throw new DeletionCannotSignInError();
   refuseInDuress();
   const identityKey = await identityPublicKey();
   if (!identityKey) throw new IdentityLostError();
@@ -99,6 +291,7 @@ async function deletionToken(userId: string | null): Promise<string> {
   }
   refuseInDuress();
   if (response.userId !== userId) throw new AccountMismatchError();
+  if (!isCurrent()) throw new Error('account_session_changed');
   await setSecret(AUTH_TOKEN_KEY, response.authToken);
   return response.authToken;
 }
@@ -110,7 +303,7 @@ async function deletionToken(userId: string | null): Promise<string> {
  * (screen sharing and update policy) deliberately survive.
  */
 async function finishAccountDeletion(): Promise<void> {
-  invalidateWritingSession();
+  session.advanceEpoch();
   await endCallOnQuiesce().catch(() => undefined);
   messaging.stop();
   disposeGroupCall();
@@ -129,11 +322,11 @@ async function finishAccountDeletion(): Promise<void> {
   ]) {
     try { refuseInDuress(); await clear(); } catch { incomplete = true; }
   }
-  // Provider cleanup reports refused writes as a value. Owner binding makes
-  // that residue unusable by a future identity; preserve the existing
-  // best-effort contract independently of the essential identity/data wipes.
+  // The writing assistant's keys from earlier builds, best-effort: the purge
+  // reports a refused delete as a value and never throws, and the next
+  // launch tries again.
   refuseInDuress();
-  try { await clearWritingConnections(); } catch { /* owner-bound residue */ }
+  await purgeLegacyAiSecrets();
   // The existing AD-1 contract: refused lock/decoy residues are inert and
   // must not be reported as a server failure after an account was deleted.
   refuseInDuress();
@@ -156,21 +349,105 @@ export async function clearStaleInstallationCredentials(): Promise<boolean> {
   return false;
 }
 
-let deletionFlight: Promise<void> | null = null;
+/**
+ * The account operations, one at a time: a delete asked for in Profile
+ * (`create`), carrying on with a stored one (`resume`), keeping the account
+ * (`keep`), disarming a refusal this device could not record (`disarm`) and
+ * erasing this device without the server (`abandon`). A second call of the
+ * operation queued last joins it; any other waits until everything before it
+ * has settled. Keeping alone refuses to start while a deletion is queued or
+ * running.
+ */
+type AccountOperation = 'create' | 'resume' | 'keep' | 'disarm' | 'abandon';
+let accountFlight: { op: AccountOperation; task: Promise<unknown> } | null = null;
 
-/** Server first, durable intent before the first destructive request. */
-export function deleteAccount(): Promise<void> {
-  if (session.mode === 'duress') return deleteDecoyAccount();
-  if (deletionFlight) return deletionFlight;
-  const task = deleteRealAccount();
-  deletionFlight = task;
-  const settled = () => { if (deletionFlight === task) deletionFlight = null; };
+function serialize<T>(op: AccountOperation, work: () => Promise<T>): Promise<T> {
+  const before = accountFlight;
+  if (before?.op === op) return before.task as Promise<T>;
+  const task = (before ? before.task.then(noop, noop) : Promise.resolve()).then(work);
+  const entry = { op, task };
+  accountFlight = entry;
+  const settled = () => {
+    if (accountFlight === entry) accountFlight = null;
+  };
   void task.then(settled, settled);
   return task;
 }
 
+function noop(): void {}
+
+/** The server's refusal for machines that this process saw and could not
+ * record: the request it refused is still stored as `requested`. Only
+ * `disarmRefusedDeletion` acts on it; any new deletion attempt replaces it. */
+let unsavedRefusal: { userId: string | null } | null = null;
+/** The last attempt to carry on with a stored deletion that names no account
+ * found no bearer the server accepts (`DeletionCannotSignInError`). Any other
+ * outcome clears it. */
+let unnamedDeletionStranded = false;
+
+/**
+ * Delete the account, as asked for in Profile: the only operation that
+ * writes a new deletion request. Server first, durable request before the
+ * first destructive request. A `refused` record left by an earlier refusal is
+ * replaced by the new request.
+ */
+export function deleteAccount(): Promise<void> {
+  if (session.mode === 'duress') return deleteDecoyAccount();
+  return serialize('create', () => deleteRealAccount('create')).then(noop);
+}
+
+/**
+ * Carry on with a deletion this device stored, as an unlock and the cover's
+ * Try again do. It never starts one: a read that finds nothing resolves
+ * `none`, and the account opens as usual. A read that fails rejects with
+ * `DeletionUnreadableError`, having sent and written nothing. A stored
+ * request is carried on without asking again, so once the account's machines
+ * are gone it deletes the account. A `refused` record is only erased, and
+ * rejects as the refusal it records.
+ */
+export async function resumeAccountDeletion(): Promise<'finished' | 'none'> {
+  refuseInDuress();
+  return serialize('resume', () => deleteRealAccount('resume'));
+}
+
+/**
+ * Disarm a refusal for machines that this device could not record
+ * (`CrewNotEmptyError` with `disarmed` false), locally only: erase the
+ * stored request, or else record the refusal. Never sends anything. Rejects
+ * with `nothing_to_disarm` unless this process saw that refusal, and with
+ * `deletion_not_disarmed` while secure storage still refuses both writes.
+ */
+export function disarmRefusedDeletion(): Promise<void> {
+  return serialize('disarm', async () => {
+    refuseInDuress();
+    const refusal = unsavedRefusal;
+    if (!refusal) throw new Error('nothing_to_disarm');
+    if (!(await disarmRefusedRequest(refusal.userId))) {
+      throw new Error('deletion_not_disarmed');
+    }
+    unsavedRefusal = null;
+  });
+}
+
+/** Erase a request the server refused, or, when that fails, record the
+ * refusal so nothing is ever sent for it again. Whether either worked. */
+async function disarmRefusedRequest(userId: string | null): Promise<boolean> {
+  try {
+    await deleteSecret(ACCOUNT_DELETION_KEY);
+    return true;
+  } catch {
+    // Recorded instead, below.
+  }
+  try {
+    await setSecret(ACCOUNT_DELETION_KEY, JSON.stringify({ phase: 'refused', userId }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function deleteDecoyAccount(): Promise<void> {
-  invalidateWritingSession();
+  session.advanceEpoch();
   await endCallOnQuiesce();
   messaging.stop();
   disposeGroupCall();
@@ -178,29 +455,66 @@ async function deleteDecoyAccount(): Promise<void> {
   await db.clearLocalState();
 }
 
-async function deleteRealAccount(): Promise<void> {
+async function deleteRealAccount(mode: 'create' | 'resume'): Promise<'finished' | 'none'> {
+  unsavedRefusal = null;
+  unnamedDeletionStranded = false;
   // Await the renewal already in flight BEFORE reading its final bearer.
   await suspendReauth();
   let confirmed = false;
   try {
     refuseInDuress();
     let record = await deletionRecord();
+    if (record?.phase === 'refused') {
+      if (mode === 'resume') {
+        // The server already refused this request, so nothing is sent for
+        // it again. Erasing it is all that is left; if that fails too, it
+        // stays as inert as it is and the next open tries again.
+        await deleteSecret(ACCOUNT_DELETION_KEY).catch(() => undefined);
+        throw new CrewNotEmptyError(null);
+      }
+      record = null;
+    }
     if (!record) {
+      // Only a delete asked for in Profile writes a new request. An unlock
+      // or the cover carries on with one this device stored, and a read that
+      // finds none leaves nothing to carry on with.
+      if (mode === 'resume') {
+        resumeReauth();
+        return 'none';
+      }
       record = { phase: 'requested', userId: (await db.loadProfile())?.userId ?? null };
       await setSecret(ACCOUNT_DELETION_KEY, JSON.stringify(record));
     }
     confirmed = record.phase !== 'requested';
     if (!confirmed) {
+      const userId = record.userId;
       let token = await getSecret(AUTH_TOKEN_KEY);
-      if (!token) token = await deletionToken(record.userId);
+      if (!token) token = await deletionToken(userId);
       try {
-        refuseInDuress();
-        await apiDeleteAccount(token);
+        try {
+          refuseInDuress();
+          await apiDeleteAccount(token);
+        } catch (error) {
+          if (!authFailure(error, 401)) throw error;
+          token = await deletionToken(userId);
+          refuseInDuress();
+          await apiDeleteAccount(token);
+        }
       } catch (error) {
-        if (!authFailure(error, 401)) throw error;
-        token = await deletionToken(record.userId);
-        refuseInDuress();
-        await apiDeleteAccount(token);
+        // The account still has machines: the server deleted nothing, so the
+        // request is disarmed and the account opens as usual. Erased, or
+        // recorded as refused when erasing fails, so that retiring the
+        // machines can never let this request delete the account later.
+        if (authFailure(error, 409, 'crew_not_empty')) {
+          refuseInDuress();
+          const disarmed = await disarmRefusedRequest(userId);
+          if (!disarmed) unsavedRefusal = { userId };
+          throw new CrewNotEmptyError(
+            crewCountFromDetail((error as Error).message),
+            disarmed,
+          );
+        }
+        throw error;
       }
       confirmed = true;
       // If this write fails, the pre-request intent still records the ID and
@@ -210,7 +524,9 @@ async function deleteRealAccount(): Promise<void> {
     }
     refuseInDuress();
     await finishAccountDeletion();
+    return 'finished';
   } catch (error) {
+    if (error instanceof DeletionCannotSignInError) unnamedDeletionStranded = true;
     if (!confirmed) resumeReauth();
     // A transport failure does not establish whether DELETE reached the
     // server. The caller says it could not confirm deletion, never "nothing
@@ -220,20 +536,38 @@ async function deleteRealAccount(): Promise<void> {
   }
 }
 
-/** An explicit local fresh start for an unusable identity, after unlock. */
-export async function clearGoneAccount(): Promise<void> {
-  refuseInDuress();
-  const gone = accountGone();
-  // Also offers a way out after reinstall removed the identity files but a
-  // deletion intent survived in Keychain. The UI explicitly says the remote
-  // deletion is unconfirmed before consenting to abandon that local proof.
-  if (!gone && await hasIdentity()) throw new Error('account_not_gone');
-  await suspendReauth();
-  refuseInDuress();
-  await setSecret(ACCOUNT_DELETION_KEY, JSON.stringify({
-    phase: 'local-only', userId: null,
-  }));
-  await finishAccountDeletion();
+/**
+ * An explicit local fresh start, after unlock, for an identity that cannot
+ * be used: an account the server says is gone, identity files a reinstall
+ * removed while a deletion request survived in secure storage, or a stored
+ * deletion that names no account on a device with no bearer the server
+ * accepts. The UI says the remote deletion is unconfirmed before consenting
+ * to abandon that local proof. Sends nothing.
+ */
+export function clearGoneAccount(): Promise<void> {
+  return serialize('abandon', async () => {
+    refuseInDuress();
+    const gone = accountGone();
+    if (!gone && await hasIdentity() && !(await unnamedDeletionIsStranded())) {
+      throw new Error('account_not_gone');
+    }
+    unsavedRefusal = null;
+    unnamedDeletionStranded = false;
+    await suspendReauth();
+    refuseInDuress();
+    await setSecret(ACCOUNT_DELETION_KEY, JSON.stringify({
+      phase: 'local-only', userId: null,
+    }));
+    await finishAccountDeletion();
+  });
+}
+
+/** Whether the stored deletion names no account and the last attempt to
+ * carry it on found no bearer the server accepts. */
+async function unnamedDeletionIsStranded(): Promise<boolean> {
+  if (!unnamedDeletionStranded) return false;
+  const record = await deletionRecord().catch(() => null);
+  return record?.phase === 'requested' && record.userId === null;
 }
 
 /** A duress session is network-silent. A coerced
@@ -366,7 +700,17 @@ export async function replenishPrekeys(
 
 export async function createOrRestoreAccount(): Promise<db.ProfileRow> {
   refuseInDuress();
-  if (await hasPendingAccountDeletion()) await deleteAccount();
+  // A stored deletion finishes first; setup never starts one. One the server
+  // refused for machines deleted nothing and is disarmed, so the account
+  // still exists and is signed back in below. A refusal this device could
+  // not record leaves the request armed, and stops setup.
+  if (await hasPendingAccountDeletion()) {
+    try {
+      await resumeAccountDeletion();
+    } catch (error) {
+      if (!(error instanceof CrewNotEmptyError) || !error.disarmed) throw error;
+    }
+  }
   refuseInDuress();
   // An account is about to exist again, so the deletion-time suspension is
   // over. Clearing it HERE rather than at the end of `deleteAccount` is
