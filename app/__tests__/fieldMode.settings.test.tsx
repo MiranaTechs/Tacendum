@@ -22,17 +22,17 @@ import { AUTH_TOKEN_KEY } from '../src/reauth';
 import { screenSecurity } from '../src/screenSecurity';
 import { SettingsScreen } from '../src/screens/SettingsScreen';
 import { session } from '../src/session';
-import { ChoiceRow } from '../src/ui/ChoiceRow';
+import { SwitchRow } from '../src/ui/ChoiceRow';
 
 /**
  * FIELD MODE, the Settings row.
  *
- * One switch, its own section above APP LOCK, and — the property this suite
- * is really for — DERIVED state: the chip is computed from the rows it
+ * One switch, its own section above App Lock, and — the property this suite
+ * is really for — DERIVED state: the switch is computed from the rows it
  * governs on every render, so it cannot claim to be on over settings that are
  * not. Turning it on moves four persisted controls (five with App Lock on);
  * turning it off puts back exactly what was there; changing any one of them
- * by hand flips the chip back with no extra tap.
+ * by hand flips the switch back with no extra tap.
  *
  * Harness copied verbatim from Settings.sound.test.tsx — the calling setup is
  * what lets SettingsScreen render at all under test.
@@ -180,6 +180,26 @@ function selected(
     .selected as boolean;
 }
 
+/** Whether a row's switch reads On. */
+function isOn(
+  tree: ReactTestRenderer.ReactTestRenderer,
+  prefix: string,
+): boolean {
+  return tree.root.findByProps({ testID: `${prefix}-switch` }).props
+    .accessibilityState.checked as boolean;
+}
+
+/** Turn a row's switch to `next` with one press: it reads the other way
+ * first, so the press is that change and nothing else. */
+async function turn(
+  tree: ReactTestRenderer.ReactTestRenderer,
+  prefix: string,
+  next: boolean,
+): Promise<void> {
+  expect(isOn(tree, prefix)).toBe(!next);
+  await press(tree, `${prefix}-switch`);
+}
+
 async function unmount(
   tree: ReactTestRenderer.ReactTestRenderer,
 ): Promise<void> {
@@ -241,7 +261,7 @@ function enterDuress(): void {
  * be used to police this deck's ban list. */
 function fieldModeTexts(tree: ReactTestRenderer.ReactTestRenderer): string[] {
   const row = tree.root
-    .findAllByType(ChoiceRow)
+    .findAllByType(SwitchRow)
     .find(n => n.props.testIDPrefix === 'settings-fieldmode')!;
   const out = row
     .findAllByType(Text)
@@ -259,21 +279,19 @@ function fieldModeTexts(tree: ReactTestRenderer.ReactTestRenderer): string[] {
 }
 
 describe('the Field Mode row', () => {
-  it('renders in the chip idiom, Off on a fresh install, above App Lock in Privacy', async () => {
+  it('renders as a switch row, Off on a fresh install, above App Lock in Privacy', async () => {
     const tree = await render();
-    expect(selected(tree, 'settings-fieldmode-off')).toBe(true);
-    expect(selected(tree, 'settings-fieldmode-on')).toBe(false);
-    expect(
-      tree.root.findByProps({ testID: 'settings-fieldmode-on' }).props
-        .accessibilityRole,
-    ).toBe('button');
+    expect(isOn(tree, 'settings-fieldmode')).toBe(false);
+    const row = tree.root.findByProps({ testID: 'settings-fieldmode-switch' });
+    expect(row.props.accessibilityRole).toBe('switch');
+    expect(row.props.accessibilityLabel).toBe(FIELD_MODE_COPY.label);
 
     const order = texts(tree);
     expect(order.indexOf(FIELD_MODE_COPY.sectionLabel)).toBeGreaterThanOrEqual(
       0,
     );
     expect(order.indexOf(FIELD_MODE_COPY.sectionLabel)).toBeLessThan(
-      order.indexOf('APP LOCK'),
+      order.indexOf('App Lock'),
     );
     expect(has(tree, 'settings-category-account')).toBe(false);
   });
@@ -287,9 +305,9 @@ describe('the Field Mode row', () => {
     NativeModules.TacendumMessaging = { removePrivateNotices };
     const tree = await render();
     try {
-      await press(tree, 'settings-fieldmode-on');
+      await turn(tree, 'settings-fieldmode', true);
 
-      expect(selected(tree, 'settings-fieldmode-on')).toBe(true);
+      expect(isOn(tree, 'settings-fieldmode')).toBe(true);
       expect(removePrivateNotices).toHaveBeenCalledTimes(1);
     } finally {
       await unmount(tree);
@@ -299,20 +317,20 @@ describe('the Field Mode row', () => {
 
   it('On moves every mapped control, and the individual rows follow', async () => {
     const tree = await render();
-    await press(tree, 'settings-fieldmode-on');
+    await turn(tree, 'settings-fieldmode', true);
 
     expect(crypto.__sharedState.get(PREVIEW_LEVEL_FILE)).toBe('none');
     expect(crypto.__keychain.get('tacendum.alwaysRelay')).toBe('1');
     expect(crypto.__keychain.get('tacendum.silenceUnknownCallers')).toBe('1');
     expect(crypto.__keychain.get('screensec.blank')).toBe('1');
 
-    expect(selected(tree, 'settings-screensec-on')).toBe(true);
-    expect(selected(tree, 'settings-fieldmode-on')).toBe(true);
+    expect(isOn(tree, 'settings-screensec')).toBe(true);
+    expect(isOn(tree, 'settings-fieldmode')).toBe(true);
     await enterSection(tree, 'notifications');
     expect(selected(tree, 'settings-preview-none')).toBe(true);
     await enterSection(tree, 'chats');
-    expect(selected(tree, 'settings-relay-on')).toBe(true);
-    expect(selected(tree, 'settings-silence-on')).toBe(true);
+    expect(isOn(tree, 'settings-relay')).toBe(true);
+    expect(isOn(tree, 'settings-silence')).toBe(true);
   });
 
   it('with App Lock on it sets Auto-lock to Right away and shows no "needs App Lock" line', async () => {
@@ -321,58 +339,64 @@ describe('the Field Mode row', () => {
     expect(has(tree, 'settings-fieldmode-needslock')).toBe(false);
     expect(selected(tree, 'settings-autolock-300')).toBe(true);
 
-    await press(tree, 'settings-fieldmode-on');
+    await turn(tree, 'settings-fieldmode', true);
     expect(crypto.__keychain.get('lock.autolockSec')).toBe('0');
     expect(selected(tree, 'settings-autolock-0')).toBe(true);
-    expect(selected(tree, 'settings-fieldmode-on')).toBe(true);
+    expect(isOn(tree, 'settings-fieldmode')).toBe(true);
   });
 
-  it('keeps the session copy of Auto-lock in step, so the row and the chip hold across a remount', async () => {
+  it('keeps the session copy of Auto-lock in step, so the row and the switch hold across a remount', async () => {
     // The screen re-reads `session.lockUi.autolockSec` on every mount, and
     // `chooseAutolock`/`commit` keep it in step for that reason. Field Mode
     // moves the same setting, so it has to as well — otherwise the Auto-lock
     // row comes back reading "1 min" over a Keychain holding 0, and the
-    // derived chip, reading that stale 60, reads Off over settings that are
+    // derived switch, reading that stale 60, reads Off over settings that are
     // all at their field values.
     await enableAppLock(300);
     const tree = await render();
     await press(tree, 'settings-autolock-60');
-    await press(tree, 'settings-fieldmode-on');
+    await turn(tree, 'settings-fieldmode', true);
     expect(selected(tree, 'settings-autolock-0')).toBe(true);
     await unmount(tree);
 
     const again = await render();
     expect(selected(again, 'settings-autolock-0')).toBe(true);
-    expect(selected(again, 'settings-fieldmode-on')).toBe(true);
+    expect(isOn(again, 'settings-fieldmode')).toBe(true);
 
     // …and Off puts the session copy back too, not just the Keychain.
-    await press(again, 'settings-fieldmode-off');
+    await turn(again, 'settings-fieldmode', false);
     expect(crypto.__keychain.get('lock.autolockSec')).toBe('60');
     expect(selected(again, 'settings-autolock-60')).toBe(true);
     await unmount(again);
 
     const third = await render();
     expect(selected(third, 'settings-autolock-60')).toBe(true);
-    expect(selected(third, 'settings-fieldmode-off')).toBe(true);
+    expect(isOn(third, 'settings-fieldmode')).toBe(false);
   });
 
   it('a second On does not overwrite the record of what was there first', async () => {
     const tree = await render();
-    await press(tree, 'settings-fieldmode-on');
+    await turn(tree, 'settings-fieldmode', true);
     const first = crypto.__keychain.get(FIELD_MODE_SNAPSHOT_KEY);
     expect(first).toBeDefined();
-    // ChoiceRow fires onChange on a press of the already-selected chip.
-    await press(tree, 'settings-fieldmode-on');
+    // An On delivered to the row while it already reads On.
+    const row = tree.root
+      .findAllByType(SwitchRow)
+      .find(n => n.props.testIDPrefix === 'settings-fieldmode')!;
+    await ReactTestRenderer.act(async () => {
+      row.props.onChange(true);
+      await flush();
+    });
     expect(crypto.__keychain.get(FIELD_MODE_SNAPSHOT_KEY)).toBe(first);
 
-    await press(tree, 'settings-fieldmode-off');
+    await turn(tree, 'settings-fieldmode', false);
     expect(crypto.__sharedState.get(PREVIEW_LEVEL_FILE)).toBe('sender');
     expect(crypto.__keychain.get('tacendum.alwaysRelay')).toBe('0');
-    expect(selected(tree, 'settings-fieldmode-off')).toBe(true);
+    expect(isOn(tree, 'settings-fieldmode')).toBe(false);
   });
 
   it('a second tap is refused while the five writes are still in flight', async () => {
-    // Five writes behind one chip, and no busy flag in `persist`: an Off pass
+    // Five writes behind one switch, and no busy flag in `persist`: an Off pass
     // that started mid-On could read the snapshot and delete the key while
     // the On pass was still setting, leaving the rows at the field values
     // with no record to come back from.
@@ -392,19 +416,20 @@ describe('the Field Mode row', () => {
     const tree = await render();
     await ReactTestRenderer.act(async () => {
       tree.root
-        .findByProps({ testID: 'settings-fieldmode-on' })
+        .findByProps({ testID: 'settings-fieldmode-switch' })
         .props.onPress();
       await flush();
     });
-    // The chips grey out for the duration…
+    // The switch greys out for the duration, already reading On…
     expect(
-      tree.root.findByProps({ testID: 'settings-fieldmode-off' }).props
-        .accessibilityState.disabled,
-    ).toBe(true);
-    // …and a tap that lands anyway is refused rather than interleaved.
+      tree.root.findByProps({ testID: 'settings-fieldmode-switch' }).props
+        .accessibilityState,
+    ).toEqual({ checked: true, disabled: true });
+    // …and a tap that lands anyway, an Off, is refused rather than
+    // interleaved.
     await ReactTestRenderer.act(async () => {
       tree.root
-        .findByProps({ testID: 'settings-fieldmode-off' })
+        .findByProps({ testID: 'settings-fieldmode-switch' })
         .props.onPress();
       await flush();
     });
@@ -414,32 +439,33 @@ describe('the Field Mode row', () => {
     });
 
     expect(
-      tree.root.findByProps({ testID: 'settings-fieldmode-off' }).props
+      tree.root.findByProps({ testID: 'settings-fieldmode-switch' }).props
         .accessibilityState.disabled,
     ).toBe(false);
-    expect(selected(tree, 'settings-fieldmode-on')).toBe(true);
+    expect(isOn(tree, 'settings-fieldmode')).toBe(true);
     expect(crypto.__sharedState.get(PREVIEW_LEVEL_FILE)).toBe('none');
     expect(crypto.__keychain.get(FIELD_MODE_SNAPSHOT_KEY)).toBeDefined();
 
     // And the record is still the one that can turn it off again.
-    await press(tree, 'settings-fieldmode-off');
+    await turn(tree, 'settings-fieldmode', false);
     expect(crypto.__sharedState.get(PREVIEW_LEVEL_FILE)).toBe('sender');
     expect(crypto.__keychain.has(FIELD_MODE_SNAPSHOT_KEY)).toBe(false);
   });
 
   it('with App Lock off it says so, offers no auto-lock control, and still reads On', async () => {
     const tree = await render();
-    // The status line is a Text, not a chip and not a link: Field Mode never
-    // turns App Lock on.
+    // The line under the switch is the condition, a Text and not a link:
+    // Field Mode never turns App Lock on. The full sentence is behind the ⓘ.
     expect(has(tree, 'settings-fieldmode-needslock')).toBe(true);
     expect(
       tree.root.findByProps({ testID: 'settings-fieldmode-needslock' }).props
         .children,
-    ).toBe(FIELD_MODE_COPY.needsLock);
+    ).toBe(FIELD_MODE_COPY.needsLockCaption);
+    expect(has(tree, 'settings-fieldmode-note')).toBe(false);
     expect(has(tree, 'settings-autolock-0')).toBe(false);
 
-    await press(tree, 'settings-fieldmode-on');
-    expect(selected(tree, 'settings-fieldmode-on')).toBe(true);
+    await turn(tree, 'settings-fieldmode', true);
+    expect(isOn(tree, 'settings-fieldmode')).toBe(true);
     expect(crypto.__keychain.has('lock.autolockSec')).toBe(false);
     expect(crypto.__keychain.has('lock.enabled')).toBe(false);
   });
@@ -456,67 +482,80 @@ describe('the Field Mode row', () => {
     await screenSecurity.reloadSetting();
 
     const tree = await render();
-    await press(tree, 'settings-fieldmode-on');
+    await turn(tree, 'settings-fieldmode', true);
     expect(crypto.__keychain.get(FIELD_MODE_SNAPSHOT_KEY)).toBeDefined();
     expect(crypto.__sharedState.get(PREVIEW_LEVEL_FILE)).toBe('none');
 
-    await press(tree, 'settings-fieldmode-off');
+    await turn(tree, 'settings-fieldmode', false);
     expect(crypto.__sharedState.get(PREVIEW_LEVEL_FILE)).toBe('full');
     expect(crypto.__keychain.get('tacendum.alwaysRelay')).toBe('0');
     expect(crypto.__keychain.get('tacendum.silenceUnknownCallers')).toBe('0');
     expect(crypto.__keychain.get('screensec.blank')).toBe('0');
     expect(crypto.__keychain.has(FIELD_MODE_SNAPSHOT_KEY)).toBe(false);
 
-    expect(selected(tree, 'settings-screensec-off')).toBe(true);
-    expect(selected(tree, 'settings-fieldmode-off')).toBe(true);
+    expect(isOn(tree, 'settings-screensec')).toBe(false);
+    expect(isOn(tree, 'settings-fieldmode')).toBe(false);
     await enterSection(tree, 'notifications');
     expect(selected(tree, 'settings-preview-full')).toBe(true);
     await enterSection(tree, 'chats');
-    expect(selected(tree, 'settings-relay-off')).toBe(true);
-    expect(selected(tree, 'settings-silence-off')).toBe(true);
+    expect(isOn(tree, 'settings-relay')).toBe(false);
+    expect(isOn(tree, 'settings-silence')).toBe(false);
   });
 
-  it('is DERIVED: changing one mapped row by hand flips the chip back with no extra tap', async () => {
+  it('is DERIVED: changing one mapped row by hand flips the switch back with no extra tap', async () => {
     const tree = await render();
-    await press(tree, 'settings-fieldmode-on');
-    expect(selected(tree, 'settings-fieldmode-on')).toBe(true);
+    await turn(tree, 'settings-fieldmode', true);
+    expect(isOn(tree, 'settings-fieldmode')).toBe(true);
 
     await enterSection(tree, 'notifications');
     await press(tree, 'settings-preview-sender');
     await enterSection(tree, 'privacy');
-    expect(selected(tree, 'settings-fieldmode-off')).toBe(true);
-    expect(selected(tree, 'settings-fieldmode-on')).toBe(false);
+    expect(isOn(tree, 'settings-fieldmode')).toBe(false);
 
-    // Putting it back by hand makes the chip read On again — no stored flag
+    // Putting it back by hand makes the switch read On again — no stored flag
     // to go stale in either direction.
     await enterSection(tree, 'notifications');
     await press(tree, 'settings-preview-none');
     await enterSection(tree, 'privacy');
-    expect(selected(tree, 'settings-fieldmode-on')).toBe(true);
+    expect(isOn(tree, 'settings-fieldmode')).toBe(true);
   });
 
-  it('the consent line stays visible and the teaching copy sits behind the ⓘ', async () => {
+  it('one short line stays visible, and every sentence that sat under the row is behind the ⓘ', async () => {
     const tree = await render();
-    // Visible, from the deck by identity (no App Lock, so no auto-lock
-    // clause).
+    // No App Lock: the one line is the condition, from the deck by identity.
     expect(
-      tree.root.findByProps({ testID: 'settings-fieldmode-note' }).props
+      tree.root.findByProps({ testID: 'settings-fieldmode-needslock' }).props
         .children,
-    ).toBe(FIELD_MODE_COPY.consent);
+    ).toBe(FIELD_MODE_COPY.needsLockCaption);
     // Closed until opened.
-    expect(texts(tree)).not.toContain(FIELD_MODE_COPY.infoLines[0]);
+    const closed = texts(tree);
+    expect(closed).not.toContain(FIELD_MODE_COPY.consent);
+    expect(closed).not.toContain(FIELD_MODE_COPY.needsLock);
+    expect(closed).not.toContain(FIELD_MODE_COPY.infoLines[0]);
     await openInfo(tree, 'settings-fieldmode-info');
     const shown = texts(tree);
+    // Word for word: the line that sat under the switch, then the status
+    // line that sat under the row, then the teaching copy.
+    expect(shown).toContain(FIELD_MODE_COPY.consent);
+    expect(shown).toContain(FIELD_MODE_COPY.needsLock);
     for (const line of FIELD_MODE_COPY.infoLines) expect(shown).toContain(line);
   });
 
-  it('names the auto-lock effect in the visible line only when App Lock is on', async () => {
+  it('with App Lock on, the line names Auto-lock and the ⓘ opens with the auto-lock sentence', async () => {
     await enableAppLock(60);
     const tree = await render();
     expect(
       tree.root.findByProps({ testID: 'settings-fieldmode-note' }).props
         .children,
-    ).toBe(`${FIELD_MODE_COPY.consent} ${FIELD_MODE_COPY.consentAutolock}`);
+    ).toBe(FIELD_MODE_COPY.caption);
+    expect(FIELD_MODE_COPY.caption).toContain('Auto-lock');
+    expect(has(tree, 'settings-fieldmode-needslock')).toBe(false);
+    await openInfo(tree, 'settings-fieldmode-info');
+    const shown = texts(tree);
+    expect(shown).toContain(
+      `${FIELD_MODE_COPY.consent} ${FIELD_MODE_COPY.consentAutolock}`,
+    );
+    expect(shown).not.toContain(FIELD_MODE_COPY.needsLock);
   });
 
   const BANNED = [
@@ -554,9 +593,18 @@ describe('the Field Mode row', () => {
     for (const word of BANNED) expect(deck).not.toContain(word);
     // The screenshot sentence is informational on either platform — it never
     // says Field Mode turned anything on.
-    for (const arm of Object.values(FIELD_MODE_SCREENSHOT_LINES)) {
-      expect(arm).toContain('always true, with Field Mode on or off');
-    }
+    expect(FIELD_MODE_SCREENSHOT_LINES.android).toContain(
+      'always true, with Field Mode on or off',
+    );
+    expect(FIELD_MODE_SCREENSHOT_LINES.ios).toContain(
+      'Field Mode does not change this.',
+    );
+    // iOS can only send a notice, and not to a blocked person or when the
+    // send fails, so its sentence promises neither "both sides" nor "always".
+    expect(FIELD_MODE_SCREENSHOT_LINES.ios).toContain(
+      'unless you have blocked someone in it or the notice can’t be sent',
+    );
+    expect(FIELD_MODE_SCREENSHOT_LINES.ios).not.toMatch(/both sides|always/);
     expect(
       FIELD_MODE_COPY.infoLines[FIELD_MODE_COPY.infoLines.length - 1],
     ).toBe(FIELD_MODE_SCREENSHOT_LINES.ios);
@@ -574,13 +622,21 @@ describe('the Field Mode row', () => {
     expect(deck).not.toContain('notifications show nothing');
   });
 
+  it('says the settings it moves are in Settings, where the three sections hold them', async () => {
+    expect(FIELD_MODE_COPY.infoLines[0]).toBe(
+      'Field Mode is not a separate mode. It is one tap that moves settings ' +
+        'that already exist in Settings, and Off puts each of them back the ' +
+        'way it was when you turned it on.',
+    );
+  });
+
   it('names the cost, the way every other consent-grade row on this screen does', async () => {
     expect(FIELD_MODE_COPY.infoLines[1]).toContain('The costs are');
     expect(FIELD_MODE_COPY.infoLines[1]).toContain('take longer to connect');
   });
 
   it('names the case where Off cannot put anything back', async () => {
-    // The chip is DERIVED, so it reads On for somebody who set these four by
+    // The switch is DERIVED, so it reads On for somebody who set these four by
     // hand and never tapped it — with no snapshot to restore from. Off then
     // lands on the shipped defaults. The ⓘ has to say so.
     const line = FIELD_MODE_COPY.infoLines.find(l =>
@@ -603,8 +659,8 @@ describe('the Field Mode row', () => {
   it('a duress tap moves the same rows a real one does, keeps them across a remount, and writes nothing (rule 16)', async () => {
     // The owner's real settings, from a real session.
     const tree = await render();
-    await press(tree, 'settings-fieldmode-on');
-    expect(selected(tree, 'settings-fieldmode-on')).toBe(true);
+    await turn(tree, 'settings-fieldmode', true);
+    expect(isOn(tree, 'settings-fieldmode')).toBe(true);
     await unmount(tree);
 
     enterDuress();
@@ -614,52 +670,52 @@ describe('the Field Mode row', () => {
     const decoy = await render();
     // The decoy shows the DEFAULT — and now for the honest reason: because
     // its own rows say so, the same predicate the owner's screen uses.
-    expect(selected(decoy, 'settings-fieldmode-off')).toBe(true);
+    expect(isOn(decoy, 'settings-fieldmode')).toBe(false);
     await enterSection(decoy, 'notifications');
     expect(selected(decoy, 'settings-preview-sender')).toBe(true);
     await enterSection(decoy, 'chats');
-    expect(selected(decoy, 'settings-relay-off')).toBe(true);
+    expect(isOn(decoy, 'settings-relay')).toBe(false);
     await enterSection(decoy, 'privacy');
 
-    // A coercer's tap moves ALL FOUR mapped chips, exactly as a real tap
-    // does. Anything less is a discriminator, and the consent line printed
-    // under the chip is the instructions for using it.
-    await press(decoy, 'settings-fieldmode-on');
-    expect(selected(decoy, 'settings-fieldmode-on')).toBe(true);
-    expect(selected(decoy, 'settings-screensec-on')).toBe(true);
+    // A coercer's tap moves ALL FOUR mapped rows, exactly as a real tap
+    // does. Anything less is a discriminator, and the sentences behind the
+    // row's ⓘ are the instructions for using it.
+    await turn(decoy, 'settings-fieldmode', true);
+    expect(isOn(decoy, 'settings-fieldmode')).toBe(true);
+    expect(isOn(decoy, 'settings-screensec')).toBe(true);
     await enterSection(decoy, 'notifications');
     expect(selected(decoy, 'settings-preview-none')).toBe(true);
     await enterSection(decoy, 'chats');
-    expect(selected(decoy, 'settings-relay-on')).toBe(true);
-    expect(selected(decoy, 'settings-silence-on')).toBe(true);
+    expect(isOn(decoy, 'settings-relay')).toBe(true);
+    expect(isOn(decoy, 'settings-silence')).toBe(true);
     await unmount(decoy);
 
     // …and every one of them is still moved when they come back to the
     // screen, which is what a real session gets from its four stores.
     const again = await render();
-    expect(selected(again, 'settings-fieldmode-on')).toBe(true);
-    expect(selected(again, 'settings-screensec-on')).toBe(true);
+    expect(isOn(again, 'settings-fieldmode')).toBe(true);
+    expect(isOn(again, 'settings-screensec')).toBe(true);
     await enterSection(again, 'notifications');
     expect(selected(again, 'settings-preview-none')).toBe(true);
     await enterSection(again, 'chats');
-    expect(selected(again, 'settings-relay-on')).toBe(true);
-    expect(selected(again, 'settings-silence-on')).toBe(true);
+    expect(isOn(again, 'settings-relay')).toBe(true);
+    expect(isOn(again, 'settings-silence')).toBe(true);
 
     // Not one byte moved, in either store, snapshot key included.
     expect([...crypto.__keychain.entries()].sort()).toEqual(keychainBefore);
     expect([...crypto.__sharedState.entries()].sort()).toEqual(sharedBefore);
   });
 
-  it('in duress a row changed by hand is remembered too, and the chip follows it', async () => {
+  it('in duress a row changed by hand is remembered too, and the switch follows it', async () => {
     enterDuress();
     const decoy = await render();
-    await press(decoy, 'settings-fieldmode-on');
-    // The coercer changes one of the four back by hand: derived, so the chip
-    // flips…
+    await turn(decoy, 'settings-fieldmode', true);
+    // The coercer changes one of the four back by hand: derived, so the
+    // switch flips…
     await enterSection(decoy, 'notifications');
     await press(decoy, 'settings-preview-sender');
     await enterSection(decoy, 'privacy');
-    expect(selected(decoy, 'settings-fieldmode-off')).toBe(true);
+    expect(isOn(decoy, 'settings-fieldmode')).toBe(false);
     await unmount(decoy);
 
     // …and the remount must not resurrect the Field Mode tap's value over it.
@@ -667,9 +723,9 @@ describe('the Field Mode row', () => {
     await enterSection(again, 'notifications');
     expect(selected(again, 'settings-preview-sender')).toBe(true);
     await enterSection(again, 'chats');
-    expect(selected(again, 'settings-relay-on')).toBe(true);
+    expect(isOn(again, 'settings-relay')).toBe(true);
     await enterSection(again, 'privacy');
-    expect(selected(again, 'settings-fieldmode-off')).toBe(true);
+    expect(isOn(again, 'settings-fieldmode')).toBe(false);
   });
 
   it('Off in duress puts back what the coerced On found, with nothing written', async () => {
@@ -678,13 +734,13 @@ describe('the Field Mode row', () => {
     const sharedBefore = [...crypto.__sharedState.entries()].sort();
 
     const decoy = await render();
-    await press(decoy, 'settings-fieldmode-on');
-    await press(decoy, 'settings-fieldmode-off');
-    expect(selected(decoy, 'settings-fieldmode-off')).toBe(true);
+    await turn(decoy, 'settings-fieldmode', true);
+    await turn(decoy, 'settings-fieldmode', false);
+    expect(isOn(decoy, 'settings-fieldmode')).toBe(false);
     await enterSection(decoy, 'notifications');
     expect(selected(decoy, 'settings-preview-sender')).toBe(true);
     await enterSection(decoy, 'chats');
-    expect(selected(decoy, 'settings-relay-off')).toBe(true);
+    expect(isOn(decoy, 'settings-relay')).toBe(false);
 
     expect([...crypto.__keychain.entries()].sort()).toEqual(keychainBefore);
     expect([...crypto.__sharedState.entries()].sort()).toEqual(sharedBefore);
@@ -696,13 +752,13 @@ describe('the Field Mode row', () => {
     ).writeSharedState;
     const tree = await render();
     write.mockRejectedValueOnce(new Error('container unavailable'));
-    await press(tree, 'settings-fieldmode-on');
+    await turn(tree, 'settings-fieldmode', true);
 
-    expect(selected(tree, 'settings-fieldmode-off')).toBe(true);
+    expect(isOn(tree, 'settings-fieldmode')).toBe(false);
     expect(has(tree, 'settings-fieldmode-error')).toBe(true);
     await enterSection(tree, 'notifications');
     expect(selected(tree, 'settings-preview-sender')).toBe(true);
     await enterSection(tree, 'chats');
-    expect(selected(tree, 'settings-relay-off')).toBe(true);
+    expect(isOn(tree, 'settings-relay')).toBe(false);
   });
 });

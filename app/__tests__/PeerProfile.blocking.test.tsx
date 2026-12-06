@@ -145,9 +145,27 @@ describe('peer profile — blocking', () => {
 
     const shown = texts(tree);
     expect(shown).toContain(BLOCK.notBlockedLabel);
-    for (const line of BLOCK_EXPLAINER) expect(shown).toContain(line);
-    // The honest sentence, on screen before anybody taps anything.
-    expect(shown.join(' ')).toContain('It does not stop them sending.');
+    // The first sentence is on screen; the rest of what a block does and
+    // does not do is one tap away, behind the information line.
+    const lead = shown.find(
+      line => line.endsWith('.') && BLOCK_EXPLAINER[0]!.startsWith(`${line} `),
+    )!;
+    expect(lead).toBeDefined();
+    for (const line of BLOCK_EXPLAINER) expect(shown).not.toContain(line);
+    await ReactTestRenderer.act(async () => {
+      byId(tree, 'peer-block-info')
+        .find(n => typeof n.props.onPress === 'function')!
+        .props.onPress();
+    });
+    // Opened: everything after the first sentence, word for word, in order.
+    const moved = [
+      BLOCK_EXPLAINER[0]!.slice(lead.length + 1),
+      ...BLOCK_EXPLAINER.slice(1),
+    ];
+    const opened = texts(tree);
+    const at = opened.indexOf(moved[0]!);
+    expect(at).toBeGreaterThan(-1);
+    expect(opened.slice(at, at + moved.length)).toEqual(moved);
 
     await ReactTestRenderer.act(() => tree.unmount());
   });
@@ -459,6 +477,61 @@ describe('peer profile — the timer while blocked', () => {
     // THE CONTRACT: without this a sixth chip clips off the right edge at
     // Dynamic Type XXL, on the screen where the timer is set.
     expect(style.flexWrap).toBe('wrap');
+
+    await ReactTestRenderer.act(() => tree.unmount());
+  });
+});
+
+describe('peer profile — the last cell', () => {
+  test('blocked: what the block means and Unblock share the screen’s last cell, Unblock an action row with its disc', async () => {
+    blockedAt.at = T0;
+    const { StyleSheet } = jest.requireActual<typeof import('react-native')>(
+      'react-native',
+    );
+    const { themeTokens } = jest.requireActual<typeof import('../src/theme')>(
+      '../src/theme',
+    );
+    const { groupedCell } = jest.requireActual<
+      typeof import('../src/ui/recipes')
+    >('../src/ui/recipes');
+    const { Icon } = jest.requireActual<typeof import('../src/ui/Icon')>(
+      '../src/ui/Icon',
+    );
+    const { PrimaryButton } = jest.requireActual<
+      typeof import('../src/ui/primitives')
+    >('../src/ui/primitives');
+    const theme = themeTokens();
+    const tree = await renderProfile();
+
+    const row = tree.root.find(
+      n => n.props.testID === 'peer-unblock' && typeof n.props.style === 'function',
+    );
+    expect(
+      StyleSheet.flatten(row.props.style({ pressed: false })).minHeight,
+    ).toBe(theme.layout.rowHeight);
+    const glyph = row.findByType(Icon);
+    expect(glyph.props.name).toBe('lock-open-outline');
+    expect(glyph.props.color).toBe(theme.color.onAccentTint);
+    const label = StyleSheet.flatten(row.findByType(Text).props.style);
+    expect(label.color).toBe(theme.color.pine);
+    expect(label.fontWeight).toBe(theme.type.bodyStrong.fontWeight);
+
+    const cell = groupedCell(theme);
+    const cells = tree.root.findAll(n => {
+      if (typeof n.type !== 'string') return false;
+      const style = StyleSheet.flatten(n.props.style) ?? {};
+      return (
+        style.backgroundColor === cell.backgroundColor &&
+        style.borderRadius === cell.borderRadius
+      );
+    });
+    const last = cells.at(-1)!;
+    for (const id of ['peer-blocked-panel', 'peer-unblock']) {
+      expect(last.findAll(n => n.props.testID === id).length).toBeGreaterThan(0);
+    }
+    // Unblock is a row, so the safety number's button stays the one filled
+    // button on the screen.
+    expect(tree.root.findAllByType(PrimaryButton)).toHaveLength(1);
 
     await ReactTestRenderer.act(() => tree.unmount());
   });

@@ -16,8 +16,8 @@
  *
  * The display posture is copy-level too: the handle is a FINDING
  * label, never a name layer — no `@` sigil anywhere in this deck, and the
- * naming deck's display name is a different thing (NamingScreen pins that
- * the word "username" never appears there).
+ * naming deck's display name is a different thing (naming.test pins that
+ * the word "username" never appears in that deck).
  *
  * No device noun in this deck by construction: nothing here names the
  * device, so the per-idiom census (android.copy.divergences) is untouched.
@@ -26,7 +26,7 @@ import { PHONE_UI_ENABLED } from './phoneUi';
 
 export const ACCOUNTS_USERNAME_COPY = {
   /** The Settings row (the phone row's shape; mounted only under the pin). */
-  settingsRow: 'Username & discovery',
+  settingsRow: 'Username',
   title: 'Username',
   /** The lead, before the field: what a username is FOR — one purpose. */
   intro:
@@ -36,15 +36,15 @@ export const ACCOUNTS_USERNAME_COPY = {
    * rows are empty. It used to be an instruction ("Verify an email address
    * to…"), which read as an unfinished setup step on every account. */
   verificationSummary: PHONE_UI_ENABLED
-    ? 'Usernames and username search need a verified email or phone number on the account. Rooms and calls by Tacendum ID or QR code need none.'
-    : 'Usernames and username search need a verified email on the account. Rooms and calls by Tacendum ID or QR code need none.',
+    ? 'Usernames and username search need a verified email or phone number on the account. Chats and calls by Tacendum ID or QR code need none.'
+    : 'Usernames and username search need a verified email on the account. Chats and calls by Tacendum ID or QR code need none.',
   withoutVerification:
     'No verification needed to chat or call using a Tacendum ID or QR code.',
   /** The ⓘ label over the honesty copy: what the disclosure is ABOUT. */
   infoLabel: 'What a username discloses',
   /** THE HONESTY COPY (verbatim — behind the ⓘ). */
   infoLines: [
-    'Your username is not a login and is not shown as your name in rooms. It does not verify someone’s identity; compare safety numbers for that.',
+    'Your username isn’t used to connect your device to Tacendum and isn’t shown as your name in chats. Finding a username does not prove who is using it. Compare safety numbers with the person you meant to reach.',
     'A username is public by nature — an email address or phone number is private information; a username is not. We store only a scrambled form of your username, never the name itself, so a leak of our records alone does not reveal it.',
     'Usernames are short and guessable, so the real protections are limits, not scrambling: every search and every claim attempt is strictly limited and monitored, no one using the app can find your account by name unless you allow it, and you can change or remove your name at any time.',
     'Treat your username as public information.',
@@ -127,16 +127,16 @@ export const ACCOUNTS_USERNAME_COPY = {
   /** The held state's one line on HOW others reach this name (build 24 —
    * testers could not find find-by-username). Since build 33 the name is
    * typed straight into Open a room's one field: there is no door to name. */
-  howFound: 'Others can find you by typing this name when they open a room.',
+  howFound: 'People can find you by typing your exact username in New chat.',
   /* ── Open a room's smart field, under the pin (build 33) ── */
   /** The no-directory sentence with the username class live (line 1 of the
    * screen's ⓘ). A pin-OFF binary renders that screen's own email-only
    * sentence byte-for-byte. */
   startChatNoDirectory:
-    'Tacendum has no public directory. A room starts with a Tacendum ID one person hands the other — or with the email or username of someone who chose to be found.',
+    'Tacendum has no public directory. A chat starts with a Tacendum ID one person hands the other — or with the email or username of someone who chose to be found.',
   /** The field's placeholder and accessible name: the three things it reads. */
-  startChatFieldPlaceholder: 'Paste their ID, username or email',
-  startChatFieldLabel: 'Their Tacendum ID, username or email',
+  startChatFieldPlaceholder: 'Username, ID or email',
+  startChatFieldLabel: 'Username, ID or email',
   /** "That’s you" for your own claimed name, and the go key's answer. */
   startChatSelfStatus: 'Your username',
   startChatSelfError: 'That’s your own username. Ask them for theirs.',
@@ -177,25 +177,25 @@ export const ACCOUNTS_USERNAME_COPY = {
   /** Byte-equal to the second sentence of `needsIdentifier`. */
   startChatVerifyWhy: 'This helps limit automated accounts and bulk searches.',
   /** The consent-at-claim checkbox, default CHECKED. */
-  consentLabel: 'Let people who type this name find my account',
+  consentLabel: 'Let people find me by my exact username',
   /** The per-class toggle, after the claim (never implied by the
    * email or phone toggle, nor the reverse). The TITLE is the ruled section
    * heading over the row (the email and phone decks' shape — V3,
    * 2026-10-08: the held state printed the row's label twice); the LABEL is
    * the switch's own line and its spoken name. */
   discoverableTitle: 'Being found by username',
-  discoverableLabel: 'Findable by username',
+  discoverableLabel: 'Let people find me by my exact username',
   // Gated on the phone pin like `verificationSummary` (the proof pass,
   // 2026-10-08): a dark class is not named on the glass.
   discoverableNote: PHONE_UI_ENABLED
     ? 'Off means the name stays yours but no one can find your account by typing it. Turning it on or off never changes whether you can be found by email or phone number.'
     : 'Off means the name stays yours but no one can find your account by typing it. Turning it on or off never changes whether you can be found by email.',
-  heldUnfindable: 'You hold this name, but no one can find you by it until you turn findability on.',
+  heldUnfindable: 'This username is yours, but people can’t find you by it unless you turn on “Let people find me by my exact username” in Settings › Account.',
   /** The same fact on the CLAIM form, BEFORE the name is held: unchecking
    * the box there was rendering "You hold this name" over a name not yet
    * claimed. */
   claimUnfindable:
-    'If you claim it with this off, the name is yours but no one can find you by it until you turn findability on.',
+    'You can choose this username without letting people find you by it.',
   /** The held state's lead: the name this device recorded at claim time —
    * the local row is the ONLY readable home of it (the server stores
    * a keyed hash and never echoes a name). */
@@ -236,7 +236,7 @@ export const ACCOUNTS_USERNAME_COPY = {
    * said before any wire call — the server would answer the reasonless 403
    * and charge a claim attempt for a no-op. */
   sameName: 'That is already your username.',
-  claim: 'Claim this name',
+  claim: 'Choose username',
   rename: 'Change my username',
   /** The rename form's keep verb (the deck's rule: every
    * user-visible literal lives in the deck). */
@@ -265,21 +265,21 @@ export const ACCOUNTS_USERNAME_COPY = {
   findTitle: 'Find by username',
   findPlaceholder: 'Type a username',
   findNote:
-    'Searching by username only finds accounts whose owners chose to be findable this way. Each search is strictly limited.',
+    'Searching by username only finds accounts whose owners allowed people to find them by username. Each search is strictly limited.',
   /** The uniform miss (the email class's honesty word for word, named for the class). */
   findNoMatch:
-    'No account was found for that username — it may not be on Tacendum, or its owner may not have chosen to be findable. Tacendum cannot tell you which, by design.',
+    'No account was found for that username — it may not be on Tacendum, or its owner may not have allowed people to find them by username. Tacendum cannot tell you which, by design.',
   /** The result card's trust sentence for this class: the same TOFU fact, the class named honestly — and the design
    * consequence said where it bites: the name found someone, it proves
    * nothing about them. */
   findTofu:
-    'The first message sets up keys exactly like any new room — being found by username changes who you can reach, never how much they are trusted. A username is not proof of who someone is; the safety number is.',
+    'The first message sets up keys as in any new chat — being found by username changes who you can reach, never how much they are trusted. Finding a username does not prove who is using it. Compare safety numbers with the person you meant to reach.',
   /** The why-every-miss explainer for this class: the
    * caller-gate line says the POSSESSION-class gate honestly (a
    * username never buys search rights — only a verified email or phone
    * number on the searcher's own account does). */
   findExplain: [
-    'If a miss looked different from “registered but not findable”, typing a username would reveal whether its owner uses Tacendum — without their consent. So every refusal is identical, including the one your own daily search budget causes.',
+    'If a miss looked different from “registered but not searchable”, typing a username would reveal whether its owner uses Tacendum — without their consent. So every refusal is identical, including the one your own daily search budget causes.',
     // Gated on the phone pin (the proof pass): a dark class is not named.
     PHONE_UI_ENABLED
       ? 'Searching needs a verified email or phone number on your own account — holding a username is not enough. That makes bulk scraping expensive without changing what you see here.'
@@ -291,6 +291,6 @@ export const ACCOUNTS_USERNAME_COPY = {
    * never a reason, because none travels. */
   revokedTitle: 'Your username was removed',
   revokedBody:
-    'Tacendum removed the username from your account. Your account, your messages, your rooms and any email or phone number you linked are unchanged; only the name is gone, and no one can find you by it any more. You can claim a different name.',
+    'Tacendum removed the username from your account. Your account, your messages, your chats and any email or phone number you linked are unchanged; only the name is gone, and no one can find you by it any more. You can choose a different username.',
   revokedDismiss: 'OK',
 } as const;

@@ -15,13 +15,25 @@
  * every write, so a chat that was NOT started is provable. */
 
 import React from 'react';
-import { Clipboard, StyleSheet, Text } from 'react-native';
+import { Clipboard, Platform, StyleSheet, Text } from 'react-native';
 import ReactTestRenderer, { type ReactTestInstance } from 'react-test-renderer';
 import * as accounts from '../src/accounts';
 import * as accountsUsername from '../src/accountsUsername';
 import { ACCOUNTS_USERNAME_COPY } from '../src/accountsUsernameCopy';
 import * as db from '../src/db';
 import { StartChatScreen } from '../src/screens/StartChatScreen';
+import {
+  CheckGlyph,
+  ChevronGlyph,
+  ClearGlyph,
+  CopyGlyph,
+  IdGlyph,
+  MailGlyph,
+  PersonGlyph,
+  ScanGlyph,
+  ShareGlyph,
+} from '../src/screens/startChat/glyphs';
+import { Icon } from '../src/ui/Icon';
 import { resetLookupPacing } from '../src/screens/startChat/useReachLookup';
 import { themeTokens } from '../src/theme';
 import { PaneWidthProvider } from '../src/windowClass';
@@ -283,6 +295,19 @@ test('at and above layout.narrowWidth no action sits inside the field; its one b
   }
 });
 
+test.each([theme.layout.narrowWidth - 1, theme.layout.narrowWidth + 200])(
+  'a complete ID stays in a single-line native field at width %s',
+  async width => {
+    const tree = await render(width);
+    await type(tree, PROFILE_PEER);
+    expect(field(tree).props.multiline).toBe(false);
+    expect(field(tree).props.value).toBe('01BX 5ZZK BKAC TAV9 WEVG EMMV RZ');
+    expect(hostStyle(tree, 'new-peer-input')).toMatchObject({ flex: 1, minWidth: 0 });
+    expect(hostStyle(tree, 'new-peer-input').lineHeight).toBeUndefined();
+    await ReactTestRenderer.act(async () => tree.unmount());
+  },
+);
+
 /* ── the typed path’s punctuation (fix/username-discovery, 2026-10-08) ── */
 
 describe('what the field makes of a sentence’s punctuation', () => {
@@ -335,4 +360,43 @@ describe('what the field makes of a sentence’s punctuation', () => {
     expect(byName).not.toHaveBeenCalled();
     expect(chatWrites()).toEqual([]);
   });
+});
+
+test('New chat glyphs use the shared artwork at the caller’s size and colour', async () => {
+  const color = theme.color.pine;
+  const glyphs = [
+    [ScanGlyph, 'scan-outline'],
+    [IdGlyph, 'id-card-outline'],
+    [PersonGlyph, 'person-outline'],
+    [MailGlyph, 'mail-outline'],
+    [CheckGlyph, 'checkmark'],
+    [ClearGlyph, 'close-circle'],
+    [ChevronGlyph, 'chevron-forward'],
+    [CopyGlyph, 'copy-outline'],
+  ] as const;
+  let tree!: ReactTestRenderer.ReactTestRenderer;
+  await ReactTestRenderer.act(() => {
+    tree = ReactTestRenderer.create(
+      <>{glyphs.map(([Glyph, name]) => <Glyph key={name} size={19} color={color} />)}</>,
+    );
+  });
+  expect(tree.root.findAllByType(Icon).map(node => node.props)).toEqual(
+    glyphs.map(([, name]) => expect.objectContaining({ name, size: 19, color })),
+  );
+});
+
+test.each([
+  ['ios', 'share-outline'],
+  ['android', 'share-social-outline'],
+] as const)('Share ID on %s uses the platform’s shared glyph', async (os, name) => {
+  const before = Platform.OS;
+  Object.defineProperty(Platform, 'OS', { value: os });
+  try {
+    const tree = await render();
+    await press(tree, 'show-self-id');
+    const glyph = tree.root.findByType(ShareGlyph).findByType(Icon);
+    expect(glyph.props.name).toBe(name);
+  } finally {
+    Object.defineProperty(Platform, 'OS', { value: before });
+  }
 });

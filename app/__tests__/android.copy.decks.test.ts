@@ -62,7 +62,7 @@ describe('the blocking deck speaks Android', () => {
 
   it('omits "no screenshot notices" — on Android there is no such notice to withhold', () => {
     expect(BLOCK_EXPLAINER[2]).toBe(
-      'While they are blocked, this phone sends them nothing: no replies, no delivery or read marks, no reactions, no calls. To them the room looks like one where you stopped replying.',
+      'While they are blocked, this phone sends them nothing: no replies, no delivery or read marks, no reactions, no calls. To them the chat looks like you stopped replying.',
     );
     expect(BLOCK_EXPLAINER[2]).not.toContain('screenshot');
   });
@@ -82,7 +82,7 @@ describe('the vault deck speaks Android', () => {
     // "some devices sync", not "some phones sync": the leak-path warning
     // is about THIS user's hardware, and a Galaxy Tab syncs its clipboard too.
     expect(VAULT_CONSEQUENCE[1]).toBe(
-      'Copy puts the value on the clipboard, where the keyboard and the app you paste into can read it — and some devices sync the clipboard to your other devices. Tacendum clears it a minute later.',
+      'Copy puts the value on the clipboard, where the keyboard and the app you paste into can read it — and some devices sync the clipboard to your other devices. If Tacendum is still running, it tries to clear it after a minute.',
     );
   });
 

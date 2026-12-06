@@ -1,3 +1,4 @@
+import { GroundProvider } from '../ui/ground';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BackHandler,
@@ -17,16 +18,21 @@ import * as db from '../db';
 import { useKeyboardInset } from '../keyboardInset';
 import { PHONE_UI_ENABLED } from '../phoneUi';
 import { useTheme } from '../theme';
+import { Icon } from '../ui/Icon';
 import { PRIVACY_URL, TERMS_URL } from '../version';
 import { InfoDisclosure } from '../ui/InfoDisclosure';
 import {
   InlineError,
   InlineNotice,
+  OutlineButton,
   PrimaryButton,
-  RuledLabel,
   ScreenHeader,
   TextAction,
 } from '../ui/primitives';
+import {
+  field, fieldError, fieldFocused, groupedCell, groupedHeading, groupedList,
+  groupedRow, groupedRowBody, placeholderColor, switchColours,
+} from '../ui/recipes';
 
 interface Props {
   onBack: () => void;
@@ -55,6 +61,10 @@ function codeWindowOpenAt(requestedAt: number | null, now: number): boolean {
   return age >= 0 && age < PENDING_CODE_TTL_MS;
 }
 
+/** The label of the information line under the intro's first sentence: it
+ * holds the rest of the intro, as the email screen's line does. */
+export const NUMBER_INTRO_INFO_LABEL = 'What a phone number is used for';
+
 export function AccountPhoneScreen({ onBack }: Props) {
   const t = useTheme();
   const keyboardInset = useKeyboardInset();
@@ -62,7 +72,10 @@ export function AccountPhoneScreen({ onBack }: Props) {
   const [loaded, setLoaded] = useState(false);
   const [numberDraft, setNumberDraft] = useState('');
   const [codeDraft, setCodeDraft] = useState('');
+  const [focusedField, setFocusedField] = useState<'number' | 'code' | null>(null);
+  const errorAnchor = useRef<'number' | 'code' | 'discovery' | 'remove'>('number');
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmingUnlink, setConfirmingUnlink] = useState(false);
@@ -124,11 +137,14 @@ export function AccountPhoneScreen({ onBack }: Props) {
 
   const run = useCallback(
     (work: () => Promise<void>) => {
+      if (busyRef.current) return;
+      busyRef.current = true;
       setBusy(true);
       setError(null);
       void work()
         .catch(() => setError(ACCOUNTS_PHONE_COPY.numberUnlinkRefused))
         .finally(() => {
+          busyRef.current = false;
           setBusy(false);
           refresh();
         });
@@ -177,12 +193,15 @@ export function AccountPhoneScreen({ onBack }: Props) {
       if (outcome !== 'ok') setError(ACCOUNTS_PHONE_COPY.discoverableFailed);
     });
 
-  const unlink = () =>
+  const unlink = () => {
+    if (!unlinkRef.current) return;
     run(async () => {
       const outcome = await accountsPhone.unlinkPhoneIdentifier();
+      unlinkRef.current = false;
       setConfirmingUnlink(false);
       if (outcome !== 'ok') setError(ACCOUNTS_PHONE_COPY.numberUnlinkRefused);
     });
+  };
 
   /**
    * Open a policy page — RegisterScreen's openPolicy verbatim, same silent
@@ -233,11 +252,41 @@ export function AccountPhoneScreen({ onBack }: Props) {
   // phone features.
   if (!PHONE_UI_ENABLED) return null;
 
+  const RequestButton = codeWindowOpen ? TextAction : PrimaryButton;
+  const cell = [groupedCell(t), { marginHorizontal: t.space.s0 }];
+  const rowBody = groupedRowBody(t, true);
+  const secondary = [t.type.secondary, { color: t.color.inkMuted }];
+  const errorLine = error ? <InlineError message={error} testID="account-number-error" /> : null;
+  const noticeLine = notice ? (
+    <InlineNotice tone="pine" message={notice} testID="account-number-notice" />
+  ) : null;
+  const codeError = codeWindowOpen && errorAnchor.current === 'code';
+  const discoveryError = errorAnchor.current === 'discovery';
+  const placeError = <Args extends unknown[]>(
+    anchor: typeof errorAnchor.current,
+    action: (...args: Args) => void,
+  ) => (...args: Args) => {
+    if (busyRef.current) return;
+    errorAnchor.current = anchor;
+    action(...args);
+  };
+
+  const [unlinkQuestion, ...unlinkDetails] = identifier?.phone != null
+    ? ACCOUNTS_PHONE_COPY.numberUnlinkConfirm(identifier.phone).split('? ')
+    : [];
+  const ground = verified ? 'grouped' : 'page';
+  // The intro's first sentence stands above the form; the rest of it, word
+  // for word and in order, is what the information line under it holds.
+  // Cut at the first ". " the way a confirmation's question is cut at "? ".
+  const [introLead, ...introRest] = ACCOUNTS_PHONE_COPY.numberIntro.split('. ');
+
   return (
+  <GroundProvider ground={ground}>
     <View
       style={[
         styles.root,
-        { backgroundColor: t.color.paperGround, paddingBottom: keyboardInset },
+        ground === 'grouped' ? groupedList(t) : { backgroundColor: t.color.paperGround },
+        { paddingBottom: keyboardInset },
       ]}
     >
       <ScreenHeader
@@ -246,29 +295,32 @@ export function AccountPhoneScreen({ onBack }: Props) {
         testIDBack="account-number-back"
       />
       <ScrollView
-        contentContainerStyle={[styles.body, { paddingHorizontal: t.layout.gutter }]}
+        contentContainerStyle={[styles.body, { paddingHorizontal: t.layout.gutter, paddingTop: t.space.s4, paddingBottom: t.space.s11 }]}
         keyboardShouldPersistTaps="handled"
       >
-        <Text style={[t.type.compactBody, { color: t.color.inkBody }]}>
-          {ACCOUNTS_PHONE_COPY.numberIntro}
+        <View style={[styles.column, { maxWidth: t.layout.contentMax, gap: t.space.s5 }]}>
+        <Text style={[t.type.body, { color: t.color.inkBody }]}>
+          {`${introLead}.`}
         </Text>
+        <InfoDisclosure
+          label={NUMBER_INTRO_INFO_LABEL}
+          lines={[introRest.join('. ')]}
+          testID="account-number-intro-info"
+        />
 
-        {error ? <InlineError message={error} testID="account-number-error" /> : null}
-        {notice ? (
-          <InlineNotice tone="pine" message={notice} testID="account-number-notice" />
-        ) : null}
+        {!loaded ? errorLine : null}
+        {!loaded || verified ? noticeLine : null}
 
         {loaded && !verified ? (
           <>
-            {/* Before the field: the + is part of the number. */}
-            <Text style={[t.type.compactBody, { color: t.color.inkMuted }]}>
-              {ACCOUNTS_PHONE_COPY.numberFormatNote}
-            </Text>
+            <Text style={secondary}>{ACCOUNTS_PHONE_COPY.numberTitle}</Text>
             <TextInput
               value={numberDraft}
+              onFocus={() => setFocusedField('number')}
+              onBlur={() => setFocusedField(null)}
               onChangeText={setNumberDraft}
               placeholder={ACCOUNTS_PHONE_COPY.numberPlaceholder}
-              placeholderTextColor={t.color.inkMuted}
+              placeholderTextColor={placeholderColor(t)}
               keyboardAppearance={t.scheme}
               selectionColor={t.color.pine}
               cursorColor={t.color.pine}
@@ -278,18 +330,14 @@ export function AccountPhoneScreen({ onBack }: Props) {
               keyboardType="phone-pad"
               testID="account-number-input"
               style={[
-                t.type.input,
-                styles.input,
-                {
-                  minHeight: t.layout.buttonHeight,
-                  borderRadius: t.radius.button,
-                  backgroundColor: t.color.paperSheet,
-                  color: t.color.inkStrong,
-                  borderWidth: 1,
-                  borderColor: t.color.lineField,
-                },
+                field(t),
+                focusedField === 'number' && fieldFocused(t),
+                error && !codeError && fieldError(t),
               ]}
             />
+            <Text style={secondary}>{ACCOUNTS_PHONE_COPY.numberFormatNote}</Text>
+            {!codeError ? errorLine : null}
+            {noticeLine}
             {/* THE SMS CONSENT ROW (the US toll-free registration's
                 DIGITAL_FORM opt-in): its OWN row, never bundled into any
                 other consent, unchecked until the owner checks it — a typed
@@ -301,44 +349,42 @@ export function AccountPhoneScreen({ onBack }: Props) {
               accessibilityState={{ checked: smsConsent }}
               accessibilityLabel={ACCOUNTS_PHONE_COPY.smsConsentLabel}
               testID="account-number-sms-consent"
-              style={[styles.consentRow, { minHeight: t.layout.touchTarget }]}
+              style={[styles.consentRow, { gap: t.space.s5, minHeight: t.layout.touchTarget }]}
             >
               <View
                 style={[
                   styles.checkbox,
                   {
+                    width: t.layout.checkbox,
+                    height: t.layout.checkbox,
+                    borderRadius: t.radius.checkbox,
+                    borderWidth: t.hairline,
+                    marginTop: t.space.s1,
                     borderColor: smsConsent ? t.color.pine : t.color.lineField,
                     backgroundColor: smsConsent ? t.color.pine : t.color.paperSheet,
                   },
                 ]}
               >
                 {smsConsent ? (
-                  <Text
-                    allowFontScaling={false}
-                    accessibilityElementsHidden
-                    importantForAccessibility="no"
-                    style={[styles.checkmark, { color: t.color.onPine }]}
-                  >
-                    ✓
-                  </Text>
+                  <Icon name="checkmark" size={t.layout.icon.chevron} color={t.color.onPine} />
                 ) : null}
               </View>
               <Text
-                style={[t.type.compactBody, styles.consentText, { color: t.color.inkBody }]}
+                style={[t.type.body, styles.consentText, { color: t.color.inkBody }]}
               >
                 {ACCOUNTS_PHONE_COPY.smsConsentLabel}
               </Text>
             </Pressable>
             {/* Terms and Privacy sit beside the SMS opt-in as independent
                 press targets: opening a policy must never toggle consent. */}
-            <View style={styles.consentPolicyRow}>
+            <View style={[styles.consentPolicyRow, { marginLeft: t.layout.checkbox + t.space.s5 }]}>
               <TextAction
                 label={ACCOUNTS_PHONE_COPY.smsConsentTermsLabel}
                 onPress={() => void openPolicy(TERMS_URL)}
                 testID="account-number-sms-terms"
               />
               <Text
-                style={[t.type.compactBody, styles.policySep, { color: t.color.inkMuted }]}
+                style={[t.type.compactBody, { color: t.color.inkMuted, marginHorizontal: t.space.s1 }]}
               >
                 ·
               </Text>
@@ -348,7 +394,7 @@ export function AccountPhoneScreen({ onBack }: Props) {
                 testID="account-number-sms-privacy"
               />
             </View>
-            <PrimaryButton
+            <RequestButton
               label={
                 resendWait > 0
                   ? ACCOUNTS_PHONE_COPY.numberRequestAgainIn(formatResendClock(resendWait))
@@ -356,7 +402,7 @@ export function AccountPhoneScreen({ onBack }: Props) {
                     ? ACCOUNTS_PHONE_COPY.numberRequestAgain
                     : ACCOUNTS_PHONE_COPY.numberRequest
               }
-              onPress={requestCode}
+              onPress={placeError('number', requestCode)}
               disabled={busy || numberDraft.trim() === '' || !smsConsent || resendWait > 0}
               testID="account-number-request"
             />
@@ -371,11 +417,13 @@ export function AccountPhoneScreen({ onBack }: Props) {
             />
             {codeWindowOpen ? (
               <>
+                <Text style={secondary}>{ACCOUNTS_PHONE_COPY.codePlaceholder}</Text>
                 <TextInput
                   value={codeDraft}
+                  onFocus={() => setFocusedField('code')}
+                  onBlur={() => setFocusedField(null)}
                   onChangeText={setCodeDraft}
-                  placeholder={ACCOUNTS_PHONE_COPY.codePlaceholder}
-                  placeholderTextColor={t.color.inkMuted}
+                  placeholderTextColor={placeholderColor(t)}
                   keyboardAppearance={t.scheme}
                   selectionColor={t.color.pine}
                   cursorColor={t.color.pine}
@@ -386,21 +434,16 @@ export function AccountPhoneScreen({ onBack }: Props) {
                   textContentType="oneTimeCode"
                   testID="account-number-code"
                   style={[
-                    t.type.utilityData,
-                    styles.input,
-                    {
-                      minHeight: t.layout.buttonHeight,
-                      borderRadius: t.radius.button,
-                      backgroundColor: t.color.paperSheet,
-                      color: t.color.inkStrong,
-                      borderWidth: 1,
-                      borderColor: t.color.lineField,
-                    },
+                    field(t),
+                    t.type.verificationCode,
+                    focusedField === 'code' && fieldFocused(t),
+                    error && codeError && fieldError(t),
                   ]}
                 />
+                {codeError ? errorLine : null}
                 <PrimaryButton
                   label={ACCOUNTS_PHONE_COPY.numberVerify}
-                  onPress={verifyCode}
+                  onPress={placeError('code', verifyCode)}
                   disabled={busy || codeDraft.trim().length !== 6}
                   testID="account-number-verify"
                 />
@@ -411,115 +454,130 @@ export function AccountPhoneScreen({ onBack }: Props) {
 
         {loaded && verified ? (
           <>
-            <Text
-              style={[t.type.body, { color: t.color.inkStrong }]}
-              testID="account-number-verified"
-            >
-              {ACCOUNTS_PHONE_COPY.numberVerified(identifier!.phone!)}
-            </Text>
+            <View style={[...cell, { padding: t.space.s6 }]} testID="account-number-identity">
+              <Text
+                style={[t.type.body, { color: t.color.inkStrong }]}
+                testID="account-number-verified"
+              >
+                {ACCOUNTS_PHONE_COPY.numberVerified(identifier!.phone!)}
+              </Text>
+            </View>
 
             {/* Phone discovery consent defaults off and has its own persisted
                 row, independent of the other discovery classes. */}
-            <RuledLabel label={ACCOUNTS_PHONE_COPY.discoverableTitle} heading />
+            <View>
+            <Text
+              accessibilityRole="header"
+              style={[groupedHeading(t), { marginHorizontal: t.space.s0 }]}
+            >
+              {ACCOUNTS_PHONE_COPY.discoverableTitle}
+            </Text>
+            <View style={cell}>
             {identifier!.restoredAt != null ? (
-              <InlineNotice
-                tone="quiet"
-                message={ACCOUNTS_PHONE_COPY.discoverableRestored}
-                testID="number-discoverable-restored"
-              />
+              <View style={{ padding: t.space.s6 }}>
+                <InlineNotice
+                  tone="quiet"
+                  message={ACCOUNTS_PHONE_COPY.discoverableRestored}
+                  testID="number-discoverable-restored"
+                />
+              </View>
             ) : null}
-            <View style={styles.toggleRow}>
+            <View style={groupedRow(t)}>
+              <View style={rowBody}>
               <Text
-                style={[t.type.compactBody, styles.toggleLabel, { color: t.color.inkBody }]}
+                style={[t.type.body, styles.consentText, { marginRight: t.space.s5, color: t.color.inkBody }]}
               >
                 {ACCOUNTS_PHONE_COPY.discoverableLabel}
               </Text>
               <Switch
                 value={identifier!.discoverable}
-                onValueChange={toggleDiscoverable}
+                onValueChange={placeError('discovery', toggleDiscoverable)}
                 disabled={busy}
+                hitSlop={t.space.s4}
                 accessibilityLabel={ACCOUNTS_PHONE_COPY.discoverableLabel}
-                // Explicit theme colors keep the switch consistent on iOS.
-                // Pine against inset paper gives on/off contrast of 5.2:1 in
-                // light mode and 4.8:1 in dark mode, so state remains visible
-                // without relying only on knob position. The ink knob is
-                // legible on both tracks; pineWash would give only 1.05:1
-                // contrast and make the on track lighter than the off track.
-                trackColor={{ false: t.color.paperInset, true: t.color.pine }}
-                thumbColor={t.color.inkStrong}
-                ios_backgroundColor={t.color.paperInset}
+                // Painted here, or the control paints itself iOS system
+                // green: every switch's colours, from one place (recipes).
+                trackColor={{
+                  false: switchColours(t).trackColor.false,
+                  true: switchColours(t).trackColor.true,
+                }}
+                thumbColor={switchColours(t).thumbColor}
+                ios_backgroundColor={switchColours(t).ios_backgroundColor}
                 testID="number-discoverable-toggle"
               />
+              </View>
             </View>
             {/* The honest-weakness and per-class facts, behind the ⓘ in full. */}
-            <InfoDisclosure
-              label={ACCOUNTS_PHONE_COPY.discoverableExplainLabel}
-              lines={ACCOUNTS_PHONE_COPY.discoverableExplain}
-              testID="number-discoverable-info"
-            />
+            <View style={{ paddingHorizontal: t.space.s6 }}>
+              <InfoDisclosure
+                label={ACCOUNTS_PHONE_COPY.discoverableExplainLabel}
+                lines={ACCOUNTS_PHONE_COPY.discoverableExplain}
+                testID="number-discoverable-info"
+              />
+            </View>
+            </View>
+            </View>
+            {discoveryError ? errorLine : null}
 
             {confirmingUnlink ? (
               <>
-                <Text style={[t.type.body, { color: t.color.inkStrong }]}>
-                  {ACCOUNTS_PHONE_COPY.numberUnlinkConfirm(identifier!.phone!)}
-                </Text>
-                <PrimaryButton
+                <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>{`${unlinkQuestion}?`}</Text>
+                <Text style={[t.type.compactBody, { color: t.color.inkBody }]}>{unlinkDetails.join('? ')}</Text>
+                <OutlineButton
+                  tone="danger"
                   label={ACCOUNTS_PHONE_COPY.numberUnlink}
-                  onPress={unlink}
+                  onPress={placeError('remove', unlink)}
                   disabled={busy}
                   testID="account-number-unlink-confirm"
                 />
                 <TextAction
                   label={ACCOUNTS_PHONE_COPY.numberUnlinkKeep}
-                  onPress={() => setConfirmingUnlink(false)}
+                  onPress={() => {
+                    if (busyRef.current) return;
+                    unlinkRef.current = false;
+                    setConfirmingUnlink(false);
+                  }}
+                  disabled={busy}
                   testID="account-number-unlink-cancel"
                 />
               </>
             ) : (
-              <TextAction
-                label={ACCOUNTS_PHONE_COPY.numberUnlink}
-                onPress={() => setConfirmingUnlink(true)}
-                testID="account-number-unlink"
-              />
+              <View style={cell}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={ACCOUNTS_PHONE_COPY.numberUnlink}
+                  accessibilityState={{ disabled: false }}
+                  onPress={() => setConfirmingUnlink(true)}
+                  testID="account-number-unlink"
+                  style={({ pressed }) => [
+                    groupedRow(t),
+                    pressed && { backgroundColor: t.color.dangerWash },
+                  ]}
+                >
+                  <View style={rowBody}>
+                    <Text style={[t.type.body, { color: t.color.danger }]}>
+                      {ACCOUNTS_PHONE_COPY.numberUnlink}
+                    </Text>
+                  </View>
+                </Pressable>
+              </View>
             )}
+            {!discoveryError ? errorLine : null}
           </>
         ) : null}
+        </View>
       </ScrollView>
     </View>
+  </GroundProvider>
   );
 }
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  body: { paddingTop: 8, paddingBottom: 48, gap: 14 },
-  input: { paddingHorizontal: 14 },
-  /** The RegisterScreen consent anatomy: 22pt box, 12pt gap, text flexed. */
-  consentRow: { flexDirection: 'row', gap: 12, alignItems: 'flex-start' },
-  checkbox: {
-    width: 22,
-    height: 22,
-    borderRadius: 6,
-    borderWidth: 1.5,
-    marginTop: 2,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  checkmark: { fontSize: 14, fontWeight: '700', lineHeight: 17 },
+  body: { alignItems: 'center' },
+  column: { width: '100%' },
+  consentRow: { flexDirection: 'row', alignItems: 'flex-start' },
+  checkbox: { alignItems: 'center', justifyContent: 'center' },
   consentText: { flex: 1 },
-  /** The policy references under the consent text: left-aligned with the
-   * sentence (past the 22pt box + 12pt gap), the RegisterScreen dot
-   * between them. */
-  consentPolicyRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginLeft: 34,
-    marginTop: -6,
-  },
-  policySep: { marginHorizontal: 2 },
-  toggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  toggleLabel: { flex: 1, marginRight: 12 },
+  consentPolicyRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center' },
 });

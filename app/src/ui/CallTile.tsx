@@ -2,12 +2,13 @@ import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import type { LegPhase } from '@tacendum/shared/call-session';
 import { monogram, shortId } from '../person';
-// The app's ONE answer to "what does this person look like": the same
-// component the chat list, the thread header and the peer profile draw, so a
-// tile and the thread beside it cannot disagree about a face. Its no-photo
-// face (MONOGRAM_FACE) colours this tile's own monogram disc too.
+// A photo is drawn by `Avatar`, the component the chat list, the thread
+// header and the peer profile draw a person with, so a tile and the thread
+// beside it cannot disagree about a picture. With no photo the tile draws
+// its own disc, in MONOGRAM_FACE.
 import { Avatar, MONOGRAM_FACE } from './Avatar';
 import { callSurface } from '../components/CallControls';
+import { card } from './recipes';
 import { useTheme, type Theme } from '../theme';
 
 /**
@@ -35,7 +36,7 @@ import { useTheme, type Theme } from '../theme';
  * `GroupLegView` publishes a peer and a phase but not the leg's cid. Mesh
  * video comes later, gated on a hardware measurement — so until a cid
  * reaches the view, every tile is a card on the app's own ground carrying
- * the app's own face (the photo, or white letters on the solid forest disc),
+ * a face (the photo, or the tile's own disc: white letters on solid forest),
  * the treatment for the audio and camera-off cases, and there is no place a
  * black rectangle could claim a picture that is not arriving.
  *
@@ -87,6 +88,15 @@ const SKIPPED_COPY: Record<'blocked' | 'identity_changed', string> = {
   blocked: 'Not called — you blocked them',
   identity_changed: 'Not called — their safety number changed',
 };
+
+/** The side of a tile's face: the photo, or the tile's own disc. */
+const FACE = 64;
+
+/**
+ * The letters on the disc: a fraction of the disc, the one `Avatar` takes,
+ * and they do not scale with the system text size, so they never outgrow it.
+ */
+const FACE_LETTERS = Math.round(FACE * 0.34);
 
 /** Phases that will not change again on their own; their tiles go quiet. */
 const SETTLED: ReadonlySet<LegPhase> = new Set<LegPhase>([
@@ -188,20 +198,20 @@ export function CallTile({
       {...(testID ? { testID } : {})}
       style={[styles.tile, settled && styles.settled]}
     >
-      {/* THE PHOTO WHEN THERE IS ONE, THE MONOGRAM WHEN THERE IS NOT — and
-          the two branches are not interchangeable. `Avatar`'s own no-photo
-          fallback ends at `monogram`, whose no-name branch is TWO CHARACTERS
-          OF THE ULID: correct in a chat list, and the one thing rule 2 above
-          forbids on this surface. So the photo branch delegates to the shared
-          component and the empty branch keeps the placeholder, rather than
-          handing `Avatar` a name it does not have and letting it reach for an
-          id. */}
+      {/* THE PHOTO WHEN THERE IS ONE, THE TILE'S OWN DISC WHEN THERE IS NOT.
+          The disc letters "?" for someone with no name, beside the
+          placeholder on the name line (rule 2 above); the initials of a
+          name; and, when a stored name holds only invisible characters, the
+          last two characters of the ID. The tile is the one place in the
+          app that still draws an ID's tail. `Avatar` draws only the photo
+          here: its own no-photo face is a circle in the person's colour
+          pair, not this disc. */}
       {photoB64 ? (
         <Avatar
           peerId={leg.peerId}
           displayName={shown}
           photoB64={photoB64}
-          size={64}
+          size={FACE}
         />
       ) : (
         <View style={styles.disc}>
@@ -214,14 +224,19 @@ export function CallTile({
             importantForAccessibility="no"
             style={styles.monogram}
           >
-            {shown === UNNAMED ? '?' : monogram(leg.peerId, shown)}
+            {shown === UNNAMED ? '?' : monogram(leg.peerId, shown, null, { idTail: true })}
           </Text>
         </View>
       )}
       {/* No fixed heights below this point. The labels grow with Dynamic
           Type and the tile grows with them; a boxed status line clips at XXL
           and the state a person needs is the thing that disappears. */}
-      <Text numberOfLines={1} style={[styles.name, settled && styles.nameSettled]}>
+      <Text
+        numberOfLines={1}
+        adjustsFontSizeToFit
+        minimumFontScale={0.7}
+        style={[styles.name, settled && styles.nameSettled]}
+      >
         {shown}
       </Text>
       <Text style={styles.status}>{status}</Text>
@@ -231,21 +246,20 @@ export function CallTile({
 
 function makeStyles(t: Theme) {
   // A tile lives on the group call, which is audio and so an app screen:
-  // a card on the app's ground with a hairline edge (see `callSurface`).
+  // a card on the app's ground with a hairline edge (see `callSurface`),
+  // a little narrower inside than a card so a tile's name keeps its width.
   const surface = callSurface(t, false);
   return StyleSheet.create({
     tile: {
+      ...card(t),
       flexGrow: 1,
       flexShrink: 1,
       alignItems: 'center',
       justifyContent: 'center',
-      paddingVertical: t.space.s6,
       paddingHorizontal: t.space.s5,
       gap: t.space.s3,
-      borderRadius: t.radius.button,
       borderWidth: 1,
       borderColor: surface.line,
-      backgroundColor: surface.tile,
     },
     /**
      * A leg that will not change again reads quieter than a live one — in
@@ -264,23 +278,27 @@ function makeStyles(t: Theme) {
      */
     settled: {},
     nameSettled: { color: surface.inkMuted },
-    /** The no-photo face, drawn as `Avatar` draws one (2026-10-05):
-     * white letters on the solid forest disc, its 1pt edge the same forest,
-     * in both appearances. Read from `MONOGRAM_FACE`, not from a call-surface
-     * role, so the tile cannot drift from the face the thread beside it
-     * draws. */
+    /** The tile's no-photo face: white letters on the solid forest disc, its
+     * 1pt edge the same forest, in both appearances, read from
+     * `MONOGRAM_FACE` rather than from a call-surface role. */
     disc: {
-      width: 64,
-      height: 64,
-      borderRadius: 32,
+      width: FACE,
+      height: FACE,
+      borderRadius: t.radius.circle,
       backgroundColor: MONOGRAM_FACE.fill,
       borderWidth: 1,
       borderColor: MONOGRAM_FACE.fill,
       alignItems: 'center',
       justifyContent: 'center',
     },
-    monogram: { color: MONOGRAM_FACE.ink, fontSize: 22, fontWeight: '600' },
-    name: { color: surface.ink, fontSize: 15, fontWeight: '600', textAlign: 'center' },
-    status: { color: surface.inkMuted, fontSize: 13, textAlign: 'center' },
+    /** Sized from the disc, as `Avatar` letters its circle, in the row title's weight. */
+    monogram: {
+      ...t.type.rowTitle,
+      color: MONOGRAM_FACE.ink,
+      fontSize: FACE_LETTERS,
+      lineHeight: Math.round(FACE * 0.34 * 1.25),
+    },
+    name: { ...t.type.compactStrong, color: surface.ink, textAlign: 'center' },
+    status: { ...t.type.compactBody, color: surface.inkMuted, textAlign: 'center' },
   });
 }

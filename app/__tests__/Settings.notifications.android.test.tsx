@@ -114,7 +114,7 @@ test('the note says where the button lands, not where we wish it landed', async 
   // The softened sentence LEADS, because it is the load-bearing half: it is
   // the only part of the note that says what the button does.
   expect(note).toContain(
-    'Opens Tacendum’s settings, where notifications are listed',
+    'Opens Tacendum’s page in the system settings, where notifications are listed',
   );
   expect(note).toContain(
     'sounds, vibration and how loudly a notification arrives are set there, not here',
@@ -143,6 +143,16 @@ test('the full-screen ring is disclosed, behind the ⓘ', async () => {
   expect(open).not.toMatch(/the button above/i);
 });
 
+test('with no push service, the wake-up note states the rule in the row’s own words', async () => {
+  await render();
+  await press('settings-push-info');
+  const open = rendered();
+  expect(open).toContain(
+    'This switch is the standing rule for background wake-ups: while it is off, no token for them may ever be registered for this phone.',
+  );
+  expect(open).not.toMatch(/wake tokens?/i);
+});
+
 test('it sits at the FOOT of NOTIFICATIONS, under the rows it cannot change', async () => {
   await render();
   const tree_ = rendered();
@@ -153,7 +163,7 @@ test('it sits at the FOOT of NOTIFICATIONS, under the rows it cannot change', as
     tree_.indexOf('Message sounds'),
   );
   expect(tree_.indexOf('Notification settings')).toBeLessThan(
-    tree_.indexOf('Calls that take over the screen'),
+    tree_.indexOf('Full-screen incoming calls'),
   );
   expect(
     tree.root.findAllByProps({ testID: 'settings-appearance-light' }),

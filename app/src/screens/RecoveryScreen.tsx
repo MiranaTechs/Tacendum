@@ -18,10 +18,13 @@ import { InfoDisclosure } from '../ui/InfoDisclosure';
 import {
   InlineError,
   InlineNotice,
+  OutlineButton,
   PrimaryButton,
   ScreenHeader,
   TextAction,
 } from '../ui/primitives';
+import * as recipes from '../ui/recipes';
+import { UPDATE_COPY } from '../updateGateCopy';
 
 interface Props {
   /** Null pre-registration: the screen then explains and hands off to the
@@ -31,6 +34,12 @@ interface Props {
   onBack: () => void;
   /** Route to the untouched register screen (recovery sits BESIDE it). */
   onCreateIdentity: () => void;
+  /**
+   * True while the update check that runs before set-up opens is in flight.
+   * The set-up button then says it is checking and takes no second press,
+   * the same treatment Welcome's "Get started" gets for the same check.
+   */
+  checkingUpdate?: boolean;
   /** Recovery finished (or was abandoned post-registration): to the chats. */
   onDone: () => void;
 }
@@ -70,7 +79,13 @@ function completesLabel(completesAtSeconds: number): string {
  * typed: the row records which class proved the code), and the same
  * uniform-answer copy. With the pin false nothing here changes.
  */
-export function RecoveryScreen({ profile, onBack, onCreateIdentity, onDone }: Props) {
+export function RecoveryScreen({
+  profile,
+  onBack,
+  onCreateIdentity,
+  checkingUpdate = false,
+  onDone,
+}: Props) {
   const t = useTheme();
   const keyboardInset = useKeyboardInset();
   const [pending, setPending] = useState<db.LocalRecoveryRow | null>(null);
@@ -86,6 +101,8 @@ export function RecoveryScreen({ profile, onBack, onCreateIdentity, onDone }: Pr
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [done, setDone] = useState(false);
+  /** Which field has focus, for its outline only. */
+  const [focusedField, setFocusedField] = useState<'address' | 'code' | null>(null);
   const byNumber = PHONE_UI_ENABLED && classSel === db.PHONE_KIND;
 
   const refresh = useCallback(() => {
@@ -236,6 +253,11 @@ export function RecoveryScreen({ profile, onBack, onCreateIdentity, onDone }: Pr
     return () => clearTimeout(timer);
   });
 
+  // Once the code field is open, Start recovery is the screen's one filled
+  // button, and asking for a code again steps back to an outlined one with
+  // the same label, press and wait.
+  const RequestButton = codeRequested ? OutlineButton : PrimaryButton;
+
   return (
     <View
       style={[
@@ -243,15 +265,23 @@ export function RecoveryScreen({ profile, onBack, onCreateIdentity, onDone }: Pr
         { backgroundColor: t.color.paperGround, paddingBottom: keyboardInset },
       ]}
     >
-      <ScreenHeader
-        title={ACCOUNTS_COPY.recoverTitle}
-        onBack={onBack}
-        testIDBack="recovery-back"
-      />
+      {/* The set-up screen's anatomy: a bar with Back alone, the title in
+          the page. */}
+      <ScreenHeader onBack={onBack} testIDBack="recovery-back" />
       <ScrollView
         contentContainerStyle={[styles.body, { paddingHorizontal: t.layout.gutter }]}
         keyboardShouldPersistTaps="handled"
       >
+        <Text
+          testID="recovery-title"
+          accessibilityRole="header"
+          // A display title grows with the system text size, to a limit,
+          // and wraps between its words.
+          maxFontSizeMultiplier={1.3}
+          style={[t.type.display, styles.title, { color: t.color.inkStrong }]}
+        >
+          {ACCOUNTS_COPY.recoverTitle}
+        </Text>
         {/* THE SCOPE, FIRST, in the open, not behind the ⓘ. With
             the phone door open the identifier clause names the class
             pair; the two-things-only commitment is the same sentence. */}
@@ -281,7 +311,7 @@ export function RecoveryScreen({ profile, onBack, onCreateIdentity, onDone }: Pr
 
         {profile === null ? (
           <>
-            <Text style={[t.type.compactBody, { color: t.color.inkBody }]}>
+            <Text style={[t.type.secondary, { color: t.color.inkMuted }]}>
               {/* The handoff names what can attach the fresh identity (fix
                   pass): with the phone door open, either class
                   can. Pin false: the landed email-only sentence. */}
@@ -292,6 +322,8 @@ export function RecoveryScreen({ profile, onBack, onCreateIdentity, onDone }: Pr
             <PrimaryButton
               label={ACCOUNTS_COPY.recoverCreateIdentity}
               onPress={onCreateIdentity}
+              busy={checkingUpdate}
+              busyLabel={UPDATE_COPY.checking}
               testID="recovery-create-identity"
             />
           </>
@@ -304,7 +336,7 @@ export function RecoveryScreen({ profile, onBack, onCreateIdentity, onDone }: Pr
               message={ACCOUNTS_COPY.recoverDone}
               testID="recovery-done"
             />
-            <PrimaryButton label="Open my rooms" onPress={onDone} testID="recovery-open-chats" />
+            <PrimaryButton label="Open Chats" onPress={onDone} testID="recovery-open-chats" />
           </>
         ) : null}
 
@@ -345,9 +377,10 @@ export function RecoveryScreen({ profile, onBack, onCreateIdentity, onDone }: Pr
                       style={[
                         styles.classChip,
                         {
+                          minHeight: t.layout.touchTarget,
                           borderRadius: t.radius.button,
                           borderWidth: 1,
-                          borderColor: selected ? t.color.pine : t.color.lineStrong,
+                          borderColor: selected ? t.color.pine : t.color.lineField,
                           backgroundColor: t.color.paperSheet,
                         },
                       ]}
@@ -365,46 +398,43 @@ export function RecoveryScreen({ profile, onBack, onCreateIdentity, onDone }: Pr
                 })}
               </View>
             ) : null}
-            <Text style={[t.type.utilityLabel, { color: t.color.inkMuted }]}>
-              {byNumber
-                ? ACCOUNTS_PHONE_COPY.recoverNumberLabel
-                : ACCOUNTS_COPY.recoverEmailLabel}
-            </Text>
-            <TextInput
-              value={emailDraft}
-              onChangeText={setEmailDraft}
-              placeholder={
-                byNumber
-                  ? ACCOUNTS_PHONE_COPY.numberPlaceholder
-                  : ACCOUNTS_COPY.emailPlaceholder
-              }
-              placeholderTextColor={t.color.inkMuted}
-              keyboardAppearance={t.scheme}
-              selectionColor={t.color.pine}
-              cursorColor={t.color.pine}
-              accessibilityLabel={
-                byNumber
+            {/* The label close over its own field. */}
+            <View style={styles.labelled}>
+              <Text style={[t.type.secondary, { color: t.color.inkMuted }]}>
+                {byNumber
                   ? ACCOUNTS_PHONE_COPY.recoverNumberLabel
-                  : ACCOUNTS_COPY.recoverEmailLabel
-              }
-              autoCapitalize="none"
-              autoCorrect={false}
-              keyboardType={byNumber ? 'phone-pad' : 'email-address'}
-              testID="recovery-email-input"
-              style={[
-                t.type.input,
-                styles.input,
-                {
-                  minHeight: t.layout.buttonHeight,
-                  borderRadius: t.radius.button,
-                  backgroundColor: t.color.paperSheet,
-                  color: t.color.inkStrong,
-                  borderWidth: 1,
-                  borderColor: t.color.lineField,
-                },
-              ]}
-            />
-            <PrimaryButton
+                  : ACCOUNTS_COPY.recoverEmailLabel}
+              </Text>
+              <TextInput
+                value={emailDraft}
+                onChangeText={setEmailDraft}
+                onFocus={() => setFocusedField('address')}
+                onBlur={() => setFocusedField(null)}
+                placeholder={
+                  byNumber
+                    ? ACCOUNTS_PHONE_COPY.numberPlaceholder
+                    : ACCOUNTS_COPY.emailPlaceholder
+                }
+                placeholderTextColor={recipes.placeholderColor(t)}
+                keyboardAppearance={t.scheme}
+                selectionColor={t.color.pine}
+                cursorColor={t.color.pine}
+                accessibilityLabel={
+                  byNumber
+                    ? ACCOUNTS_PHONE_COPY.recoverNumberLabel
+                    : ACCOUNTS_COPY.recoverEmailLabel
+                }
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType={byNumber ? 'phone-pad' : 'email-address'}
+                testID="recovery-email-input"
+                style={[
+                  recipes.field(t),
+                  focusedField === 'address' && recipes.fieldFocused(t),
+                ]}
+              />
+            </View>
+            <RequestButton
               // The verb follows the class: the phone
               // door must not promise an email.
               label={
@@ -433,8 +463,10 @@ export function RecoveryScreen({ profile, onBack, onCreateIdentity, onDone }: Pr
                 <TextInput
                   value={codeDraft}
                   onChangeText={setCodeDraft}
+                  onFocus={() => setFocusedField('code')}
+                  onBlur={() => setFocusedField(null)}
                   placeholder={ACCOUNTS_COPY.codePlaceholder}
-                  placeholderTextColor={t.color.inkMuted}
+                  placeholderTextColor={recipes.placeholderColor(t)}
                   keyboardAppearance={t.scheme}
                   selectionColor={t.color.pine}
                   cursorColor={t.color.pine}
@@ -445,16 +477,10 @@ export function RecoveryScreen({ profile, onBack, onCreateIdentity, onDone }: Pr
                   textContentType="oneTimeCode"
                   testID="recovery-code-input"
                   style={[
+                    recipes.field(t),
+                    // A code keeps the monospace face it is compared in.
                     t.type.utilityData,
-                    styles.input,
-                    {
-                      minHeight: t.layout.buttonHeight,
-                      borderRadius: t.radius.button,
-                      backgroundColor: t.color.paperSheet,
-                      color: t.color.inkStrong,
-                      borderWidth: 1,
-                      borderColor: t.color.lineField,
-                    },
+                    focusedField === 'code' && recipes.fieldFocused(t),
                   ]}
                 />
                 <PrimaryButton
@@ -535,8 +561,9 @@ export function RecoveryScreen({ profile, onBack, onCreateIdentity, onDone }: Pr
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  body: { paddingTop: 8, paddingBottom: 48, gap: 14 },
-  input: { paddingHorizontal: 14 },
-  classRow: { flexDirection: 'row', gap: 10 },
-  classChip: { paddingHorizontal: 14, paddingVertical: 8 },
+  body: { paddingTop: 16, paddingBottom: 48, gap: 12 },
+  title: { textAlign: 'center' },
+  labelled: { gap: 6 },
+  classRow: { flexDirection: 'row', gap: 8 },
+  classChip: { justifyContent: 'center', paddingHorizontal: 16, paddingVertical: 8 },
 });

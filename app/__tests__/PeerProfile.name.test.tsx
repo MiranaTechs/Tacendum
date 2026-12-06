@@ -14,8 +14,10 @@
 
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
-import { Text } from 'react-native';
+import { StyleSheet, Text } from 'react-native';
 import * as db from '../src/db';
+import { spellId } from '../src/person';
+import { ThemeProvider, themeTokens } from '../src/theme';
 import { messaging } from '../src/messaging';
 import { PeerProfileScreen } from '../src/screens/PeerProfileScreen';
 
@@ -39,6 +41,7 @@ const MARKS = new RegExp(`[${RLO}${ZWSP}${LRI}${PDI}]`);
 
 const T0 = new Date('2026-08-28T09:00:00').getTime();
 const PEER = '01SAMZ3NDEKTSV4RRFFQ69G5FA';
+const GROUPED_PEER = '01SA MZ3N DEKT SV4R RFFQ 69G5 FA';
 const SAFETY = '4'.repeat(60);
 
 const ME: db.ProfileRow = {
@@ -99,11 +102,13 @@ afterEach(async () => {
   jest.restoreAllMocks();
 });
 
-async function renderProfile(): Promise<ReactTestRenderer.ReactTestRenderer> {
+async function renderProfile(mode: 'light' | 'dark' = 'light'): Promise<ReactTestRenderer.ReactTestRenderer> {
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(() => {
     tree = ReactTestRenderer.create(
-      <PeerProfileScreen peerId={PEER} me={ME} onBack={jest.fn()} />,
+      <ThemeProvider mode={mode}>
+        <PeerProfileScreen peerId={PEER} me={ME} onBack={jest.fn()} />
+      </ThemeProvider>,
     );
   });
   await ReactTestRenderer.act(async () => {});
@@ -133,7 +138,8 @@ describe('peer profile — the hero paints the sanitized card', () => {
     // The hero name is the clean form, set as a name — the id paints once,
     // in the Tacendum ID row, never as the hero.
     expect(shown).toContain(CLEAN_CARD);
-    expect(shown.filter(s => s === PEER)).toHaveLength(1);
+    expect(shown.filter(s => s === GROUPED_PEER)).toHaveLength(1);
+    expect(shown).not.toContain(PEER);
     // Not one painted string carries a mark — the hero, the source note,
     // the safety prose that interpolates the name, all of it.
     for (const s of shown) expect(s).not.toMatch(MARKS);
@@ -160,16 +166,21 @@ describe('peer profile — the hero paints the sanitized card', () => {
     await ReactTestRenderer.act(() => tree.unmount());
   });
 
-  test('a card that is nothing but marks is no name: the hero falls to the id', async () => {
+  test.each(['light', 'dark'] as const)('in %s, a person with no name shows the ID in fours and speaks the bare characters', async mode => {
     row = chatRow({ displayName: `${RLO}${ZWSP}${LRI}${PDI}` });
-    const tree = await renderProfile();
-
+    const tree = await renderProfile(mode);
+    const t = themeTokens(mode);
     const shown = texts(tree);
-    // Twice now: the hero AND the Tacendum ID row.
-    expect(shown.filter(s => s === PEER)).toHaveLength(2);
+    expect(shown).not.toContain(PEER);
     expect(shown).not.toContain(CLEAN_CARD);
     for (const s of shown) expect(s).not.toMatch(MARKS);
 
+    const idLines = tree.root.findAllByType(Text).filter(n => n.props.children === GROUPED_PEER);
+    expect(idLines.map(n => n.props.testID)).toEqual([undefined, 'peer-user-id']);
+    for (const line of idLines) {
+      expect(line.props.accessibilityLabel).toBe(spellId(PEER));
+      expect(StyleSheet.flatten(line.props.style)).toMatchObject({ ...t.type.utilityData, color: t.color.inkStrong });
+    }
     await ReactTestRenderer.act(() => tree.unmount());
   });
 });

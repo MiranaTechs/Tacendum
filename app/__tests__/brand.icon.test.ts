@@ -2,20 +2,21 @@
  * The home-screen icons are brand art, and brand art regresses silently: a
  * regenerated PNG or a "tidied" drawable looks plausible in a diff, and no
  * other suite reads its colours. These checks pin the launcher and the app
- * icon to the brand's two colours, white #FFFFFF and forest #0E6B45, written
- * here as literals rather than read from theme.ts on purpose: the icon is the
- * brand itself, not a themed surface, and must not move when the app palette
- * does.
+ * icon to the mark's two colours: white bubbles on a tile of the accent. The
+ * tile is read from theme.ts (the light table's pine of the default blue
+ * theme), so the icon and the app cannot drift apart.
  *
  * Android draws the adaptive icon on every supported device (minSdk 26): a
- * white background layer, the two bars in forest as the foreground, and a
- * monochrome layer the launcher tints for themed icons. The upper-left bar is
- * OUTLINED and the lower-right bar SOLID: the two are told apart by value,
- * never by hue, so the outlined path keeps a transparent fill in both
- * drawables (a filled path turns the mark into two solid bars). The legacy
- * mipmap PNGs stay as fallbacks, and the iOS asset catalog keeps exactly its
- * light and dark entries, the light icon opaque (the App Store rejects an app
- * icon with an alpha channel).
+ * background layer of the accent, the mark's two speech bubbles in white as
+ * the foreground, and a monochrome layer the launcher tints for themed icons.
+ * The upper-left bubble is OUTLINED and the lower-right one FILLED: the two
+ * are told apart by value, never by hue, so the outlined bubble stays a ring
+ * filled even-odd in both drawables (a plain fill turns the mark into two
+ * filled bubbles). The legacy mipmap PNGs stay as fallbacks, and the iOS
+ * asset catalog keeps exactly its light and dark entries, the light icon
+ * opaque (the App Store rejects an app icon with an alpha channel). The
+ * rendered icons are read pixel by pixel: the tile, the bubbles and the
+ * outlined bubble's inside each where the drawing puts them.
  *
  * Reads only files under app/. PNG headers are parsed with arithmetic, not
  * bit operators.
@@ -25,6 +26,8 @@
 // `readFileSync`/`join` names. Same idiom as podfile.privacy.suppression.test.ts.
 export {};
 
+import { themeTokens } from '../src/theme';
+
 const { readFileSync, readdirSync } = require('fs') as {
   readFileSync: {
     (path: string, encoding: string): string;
@@ -33,6 +36,9 @@ const { readFileSync, readdirSync } = require('fs') as {
   readdirSync: (path: string) => string[];
 };
 const { join } = require('path') as { join: (...parts: string[]) => string };
+const { inflateSync } = require('zlib') as {
+  inflateSync: (data: Uint8Array) => Uint8Array;
+};
 const { spawnSync } = require('child_process') as {
   spawnSync: (
     command: string,
@@ -52,16 +58,23 @@ const APP_ICON = join(
   'AppIcon.appiconset',
 );
 
+/** The icon's tile: the accent of the default theme's light table. */
+const TILE = themeTokens('light', 'blue').color.pine;
 const WHITE = '#FFFFFF';
-const FOREST = '#0E6B45';
 const BLACK = '#000000';
-/** A VectorDrawable's transparent colour: the outlined bar's interior. */
-const CLEAR = '#00000000';
-/** The app icon's two bars as VectorDrawable paths (1024 space). */
-const OPENING_BAR =
-  'M300.5,400 h228 a42.5,42.5 0 0 1 0,85 h-228 a42.5,42.5 0 0 1 0,-85 z';
-const ANSWER_BAR =
-  'M496.5,535 h248 a63.5,63.5 0 0 1 0,127 h-248 a63.5,63.5 0 0 1 0,-127 z';
+/**
+ * The mark's three paths, the brand's own drawing (in the icon's 1024 space
+ * before its 46-unit lift): the outlined bubble as a ring of two subpaths,
+ * 44 units thick; the tail under it; the filled bubble with its own tail.
+ */
+const RING =
+  'M300 300 H600 A100 100 0 0 1 600 500 H300 A100 100 0 0 1 300 300 Z M300 344 H600 A56 56 0 0 1 600 456 H300 A56 56 0 0 1 300 344 Z';
+const OPENING_TAIL = 'M292 488 L404 498 L262 574 Q242 584 246 562 Z';
+const ANSWER =
+  'M424 532 H724 A100 100 0 0 1 724 732 L766 808 Q772 822 758 816 L632 732 H424 A100 100 0 0 1 424 532 Z';
+/** The layer's group: the 1024 space on the 72dp visible area, lifted 46 units. */
+const SCALE = 72 / 1024;
+const LIFT = 46;
 const DRAWABLES = ['ic_launcher_foreground', 'ic_launcher_monochrome'];
 const DENSITIES: ReadonlyArray<readonly [string, number]> = [
   ['mdpi', 48],
@@ -130,6 +143,81 @@ const pngHeader = (path: string) => {
     chunks,
   };
 };
+/**
+ * The pixels of an 8-bit RGB or RGBA PNG, as rsvg-convert writes them (no
+ * interlace): the IDAT data inflated and each scanline's filter undone.
+ */
+const pngPixels = (path: string) => {
+  const bytes = readFileSync(path);
+  const { width, height, colourType } = pngHeader(path);
+  expect(bytes[24]).toBe(8);
+  expect([2, 6]).toContain(colourType);
+  expect(bytes[28]).toBe(0);
+  const channels = colourType === 6 ? 4 : 3;
+  const parts: Uint8Array[] = [];
+  let at = 8;
+  while (at + 8 <= bytes.length) {
+    const length = u32(bytes, at);
+    const type = String.fromCharCode(bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]);
+    if (type === 'IDAT') {
+      parts.push(bytes.subarray(at + 8, at + 8 + length));
+    }
+    at += 12 + length;
+  }
+  const data = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+  parts.reduce((offset, part) => {
+    data.set(part, offset);
+    return offset + part.length;
+  }, 0);
+  const raw = inflateSync(data);
+  const stride = width * channels;
+  const out = new Uint8Array(stride * height);
+  for (let y = 0; y < height; y += 1) {
+    const filter = raw[y * (stride + 1)];
+    expect(filter).toBeLessThanOrEqual(4);
+    for (let i = 0; i < stride; i += 1) {
+      const left = i >= channels ? out[y * stride + i - channels] : 0;
+      const up = y > 0 ? out[(y - 1) * stride + i] : 0;
+      const upLeft = y > 0 && i >= channels ? out[(y - 1) * stride + i - channels] : 0;
+      let predicted = 0;
+      if (filter === 1) {
+        predicted = left;
+      } else if (filter === 2) {
+        predicted = up;
+      } else if (filter === 3) {
+        predicted = Math.floor((left + up) / 2);
+      } else if (filter === 4) {
+        const guess = left + up - upLeft;
+        const [a, b, c] = [left, up, upLeft].map(v => Math.abs(guess - v));
+        predicted = a <= b && a <= c ? left : b <= c ? up : upLeft;
+      }
+      out[y * stride + i] = (raw[y * (stride + 1) + 1 + i] + predicted) % 256;
+    }
+  }
+  const hex = (n: number) => n.toString(16).toUpperCase().padStart(2, '0');
+  /** The pixel at (x, y) as #RRGGBB, or 'clear' where its alpha is zero. */
+  return (x: number, y: number): string => {
+    const p = (y * width + x) * channels;
+    if (channels === 4 && out[p + 3] === 0) {
+      return 'clear';
+    }
+    expect(channels === 3 || out[p + 3] === 255).toBe(true);
+    return `#${hex(out[p])}${hex(out[p + 1])}${hex(out[p + 2])}`;
+  };
+};
+/**
+ * Where the icon's drawing puts each part, in its 1024 space (the paths
+ * lifted 46 units): the filled bubble's middle, the outlined bubble's ring
+ * and its inside, each tail's middle, and the 32-unit gap between the two.
+ */
+const SPOTS = {
+  filled: [574, 586],
+  ring: [222, 354],
+  inside: [450, 354],
+  openingTail: [319, 474],
+  answerTail: [707, 711],
+  gap: [500, 470],
+} as const;
 const trackedRes = (): string[] => {
   const listed = spawnSync(
     'git',
@@ -141,7 +229,7 @@ const trackedRes = (): string[] => {
 };
 
 describe('the Android adaptive launcher icon', () => {
-  it('the manifest names the launcher, and both adaptive icons name the white background, the forest foreground and the monochrome layer', () => {
+  it('the manifest names the launcher, and both adaptive icons name the accent background, the white foreground and the monochrome layer', () => {
     const manifest = uncomment(
       readFileSync(
         join(APP, 'android', 'app', 'src', 'main', 'AndroidManifest.xml'),
@@ -166,7 +254,8 @@ describe('the Android adaptive launcher icon', () => {
     }
   });
 
-  it('the background layer is white, and defined once, so no mode can tint it', () => {
+  it('the background layer is the light table’s pine, and defined once, so no mode can tint it', () => {
+    expect(TILE).toBe('#2450C8');
     const definitions = readdirSync(RES)
       .filter(dir => /^values(-|$)/.test(dir))
       .flatMap(dir =>
@@ -181,10 +270,12 @@ describe('the Android adaptive launcher icon', () => {
           ),
         ].map(m => m[1]),
       );
-    expect(definitions).toEqual([WHITE]);
+    expect(definitions).toEqual([TILE]);
   });
 
-  it('both drawables frame the bars identically: a 108dp layer with the 1024 icon space mapped onto its 72dp visible area', () => {
+  it('both drawables frame the mark identically: a 108dp layer with the 1024 icon space mapped onto its 72dp visible area, lifted as on the icon', () => {
+    // 18dp in from each edge, less the icon's 46-unit lift at 72/1024.
+    expect(18 - LIFT * SCALE).toBe(14.765625);
     for (const name of DRAWABLES) {
       const { vectors, groups, paths } = drawable(name);
       expect(vectors).toEqual([
@@ -198,57 +289,120 @@ describe('the Android adaptive launcher icon', () => {
       expect(groups).toEqual([
         {
           translateX: '18',
-          translateY: '18',
-          scaleX: '0.0703125',
-          scaleY: '0.0703125',
+          translateY: String(18 - LIFT * SCALE),
+          scaleX: String(SCALE),
+          scaleY: String(SCALE),
         },
       ]);
       expect(paths.map(path => path.pathData)).toEqual([
-        OPENING_BAR,
-        ANSWER_BAR,
+        RING,
+        OPENING_TAIL,
+        ANSWER,
       ]);
     }
   });
 
-  it('the foreground draws both bars in forest at full strength, and no other colour', () => {
+  it('the foreground draws both bubbles and both tails in white, and no other colour', () => {
     const { xml, paths } = drawable('ic_launcher_foreground');
     expect(paths).toEqual([
-      {
-        strokeColor: FOREST,
-        strokeWidth: '42',
-        fillColor: CLEAR,
-        pathData: OPENING_BAR,
-      },
-      { fillColor: FOREST, pathData: ANSWER_BAR },
+      { fillColor: WHITE, fillType: 'evenOdd', pathData: RING },
+      { fillColor: WHITE, pathData: OPENING_TAIL },
+      { fillColor: WHITE, pathData: ANSWER },
     ]);
-    // Every colour in the file is forest, but the outlined bar's interior.
-    expect(colourLiterals(xml)).toEqual([CLEAR, FOREST, FOREST].sort());
-    // An alpha below one would draw the forest as a pale tint.
+    expect(colourLiterals(xml)).toEqual([WHITE, WHITE, WHITE]);
+    // An alpha below one would draw the white as a pale tint of the tile.
     expect(xml).not.toMatch(/android:(fill|stroke)?alpha=/i);
   });
 
-  it('the monochrome layer draws the same two bars in black, for the launcher to tint', () => {
+  it('the monochrome layer draws the same bubbles and tails in black, for the launcher to tint', () => {
     const { xml, paths } = drawable('ic_launcher_monochrome');
     expect(paths).toEqual([
-      {
-        strokeColor: BLACK,
-        strokeWidth: '42',
-        fillColor: CLEAR,
-        pathData: OPENING_BAR,
-      },
-      { fillColor: BLACK, pathData: ANSWER_BAR },
+      { fillColor: BLACK, fillType: 'evenOdd', pathData: RING },
+      { fillColor: BLACK, pathData: OPENING_TAIL },
+      { fillColor: BLACK, pathData: ANSWER },
     ]);
-    expect(colourLiterals(xml)).toEqual([BLACK, BLACK, CLEAR].sort());
+    expect(colourLiterals(xml)).toEqual([BLACK, BLACK, BLACK]);
     expect(xml).not.toMatch(/android:(fill|stroke)?alpha=/i);
   });
 
-  it('the opening bar stays outlined in both drawables: a transparent fill, never a second solid bar', () => {
+  it('the whole mark, tails included, lies inside the 66dp safe zone and is centred on the layer', () => {
     for (const name of DRAWABLES) {
-      const opening = drawable(name).paths.find(
-        path => path.pathData === OPENING_BAR,
+      const { groups, paths } = drawable(name);
+      const group = groups[0] ?? {};
+      const place = ([x, y]: readonly number[]): [number, number] => [
+        x * Number(group.scaleX) + Number(group.translateX),
+        y * Number(group.scaleY) + Number(group.translateY),
+      ];
+      // Every end and control point (a curve lies inside its control
+      // points' hull), and each arc's whole circle: a bound, never short.
+      const points: [number, number][] = [];
+      const circles: [number, number, number][] = [];
+      for (const { pathData } of paths) {
+        const tokens = (pathData ?? '').match(/[A-Za-z]|-?\d+(?:\.\d+)?/g) ?? [];
+        let i = 0;
+        let x = 0;
+        let y = 0;
+        let command = '';
+        const next = () => Number(tokens[i++]);
+        while (i < tokens.length) {
+          if (/[A-Za-z]/.test(tokens[i] ?? '')) {
+            command = tokens[i++] ?? '';
+          }
+          if (command === 'M' || command === 'L') {
+            x = next();
+            y = next();
+            points.push([x, y]);
+          } else if (command === 'H') {
+            x = next();
+            points.push([x, y]);
+          } else if (command === 'Q') {
+            points.push([next(), next()]);
+            x = next();
+            y = next();
+            points.push([x, y]);
+          } else if (command === 'A') {
+            const r = next();
+            i += 4;
+            const [ex, ey] = [next(), next()];
+            // Each arc is a half circle: its ends a diameter apart.
+            expect(Math.hypot(ex - x, ey - y)).toBe(2 * r);
+            circles.push([(x + ex) / 2, (y + ey) / 2, r]);
+            [x, y] = [ex, ey];
+          } else {
+            expect(command).toBe('Z');
+            expect(/[A-Za-z]/.test(tokens[i] ?? 'M')).toBe(true);
+          }
+        }
+      }
+      expect(circles).toHaveLength(6);
+      const scale = Number(group.scaleX);
+      const reach = Math.max(
+        ...points.map(p => Math.hypot(place(p)[0] - 54, place(p)[1] - 54)),
+        ...circles.map(
+          ([cx, cy, r]) => Math.hypot(place([cx, cy])[0] - 54, place([cx, cy])[1] - 54) + r * scale,
+        ),
       );
-      expect(opening?.fillColor).toBe(CLEAR);
-      expect(opening?.strokeWidth).toBe('42');
+      expect(reach).toBeLessThan(33);
+      expect(reach).toBeGreaterThan(25);
+      const xs = [
+        ...points.map(p => place(p)[0]),
+        ...circles.flatMap(([cx, cy, r]) => [place([cx - r, cy])[0], place([cx + r, cy])[0]]),
+      ];
+      const ys = [
+        ...points.map(p => place(p)[1]),
+        ...circles.flatMap(([cx, cy, r]) => [place([cx, cy - r])[1], place([cx, cy + r])[1]]),
+      ];
+      expect((Math.min(...xs) + Math.max(...xs)) / 2).toBeCloseTo(54, 0);
+      expect((Math.min(...ys) + Math.max(...ys)) / 2).toBeCloseTo(54, 0);
+    }
+  });
+
+  it('the opening bubble stays outlined in both drawables: an outer and an inner outline filled even-odd, never a second filled bubble', () => {
+    expect(RING.match(/M/g)).toHaveLength(2);
+    for (const name of DRAWABLES) {
+      const opening = drawable(name).paths.find(path => path.pathData === RING);
+      expect(opening?.fillType).toBe('evenOdd');
+      expect(opening?.strokeWidth).toBeUndefined();
     }
   });
 });
@@ -320,5 +474,50 @@ describe('the launcher PNG fallbacks and the iOS app icon', () => {
       ALPHA_COLOUR_TYPES.includes(dark.colourType) ||
         dark.chunks.includes('tRNS'),
     ).toBe(true);
+  });
+
+  it('the light iOS icon is the white mark on the light table’s pine, the tile edge to edge with no corner drawn', () => {
+    const at = pngPixels(join(APP_ICON, 'icon-1024.png'));
+    for (const [x, y] of [[0, 0], [1023, 0], [0, 1023], [1023, 1023]]) {
+      expect(at(x, y)).toBe(TILE);
+    }
+    expect(at(...SPOTS.filled)).toBe(WHITE);
+    expect(at(...SPOTS.ring)).toBe(WHITE);
+    expect(at(...SPOTS.openingTail)).toBe(WHITE);
+    expect(at(...SPOTS.answerTail)).toBe(WHITE);
+    expect(at(...SPOTS.inside)).toBe(TILE);
+    expect(at(...SPOTS.gap)).toBe(TILE);
+  });
+
+  it('the dark iOS icon draws both bubbles in the dark table’s pine on a clear ground', () => {
+    const at = pngPixels(join(APP_ICON, 'icon-1024-dark.png'));
+    const darkPine = themeTokens('dark', 'blue').color.pine;
+    expect(darkPine).toBe('#8AA9FF');
+    expect(at(0, 0)).toBe('clear');
+    expect(at(...SPOTS.filled)).toBe(darkPine);
+    expect(at(...SPOTS.ring)).toBe(darkPine);
+    expect(at(...SPOTS.openingTail)).toBe(darkPine);
+    expect(at(...SPOTS.answerTail)).toBe(darkPine);
+    expect(at(...SPOTS.inside)).toBe('clear');
+    expect(at(...SPOTS.gap)).toBe('clear');
+  });
+
+  it('every launcher PNG puts the white bubbles on the tile, the round ones on a disc with clear corners', () => {
+    for (const [density, size] of DENSITIES) {
+      const spot = ([x, y]: readonly number[]): [number, number] => [
+        Math.floor((x / 1024) * size),
+        Math.floor((y / 1024) * size),
+      ];
+      const square = pngPixels(join(RES, `mipmap-${density}`, 'ic_launcher.png'));
+      const round = pngPixels(join(RES, `mipmap-${density}`, 'ic_launcher_round.png'));
+      expect([density, square(0, 0)]).toEqual([density, TILE]);
+      expect([density, round(0, 0)]).toEqual([density, 'clear']);
+      expect([density, round(size / 2, Math.floor(size * 0.08))]).toEqual([density, TILE]);
+      for (const at of [square, round]) {
+        expect([density, at(...spot(SPOTS.filled))]).toEqual([density, WHITE]);
+        expect([density, at(...spot(SPOTS.ring))]).toEqual([density, WHITE]);
+        expect([density, at(...spot(SPOTS.inside))]).toEqual([density, TILE]);
+      }
+    }
   });
 });

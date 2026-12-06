@@ -1,10 +1,13 @@
 import { type RosterSlot } from '@tacendum/shared/group-fold';
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
-import { Text } from 'react-native';
+import { StyleSheet, Text } from 'react-native';
 import * as db from '../src/db';
 import { messaging } from '../src/messaging';
 import { ChatThreadScreen } from '../src/screens/ChatThreadScreen';
+import { themeTokens } from '../src/theme';
+import { Icon } from '../src/ui/Icon';
+import { card } from '../src/ui/recipes';
 
 interface FakeDb {
   name: string;
@@ -302,5 +305,26 @@ test('a direct chat reaction uses the same reserved subject-label fallback', asy
   expect(detail).toContain('Someone');
   expect(detail).not.toMatch(/^you$/im);
   expect(tree.root.findAllByProps({ testID: `reaction-remove-${MSG}` })).toHaveLength(0);
+  await ReactTestRenderer.act(() => tree.unmount());
+});
+
+test('the attached reaction details use card, person and action roles', async () => {
+  const t = themeTokens();
+  const tree = await renderThread();
+  await press(tree, `reaction-group-${MSG}-❤️`);
+  const detail = tree.root.findByProps({ testID: `reaction-details-${MSG}` });
+  expect(StyleSheet.flatten(detail.props.style)).toMatchObject({
+    ...card(t), width: t.layout.railWidth,
+  });
+  const name = detail.findAllByType(Text).find(n => n.props.children === 'Ana')!;
+  expect(StyleSheet.flatten(name.props.style)).toMatchObject(t.type.body);
+  const close = detail.findAllByProps({ testID: `reaction-close-${MSG}` }).find(n => typeof n.props.style === 'function')!;
+  expect(StyleSheet.flatten(close.props.style({ pressed: false }))).toMatchObject({
+    width: t.layout.touchTarget, minHeight: t.layout.touchTarget,
+  });
+  expect(close.findByType(Icon).props.size).toBe(t.layout.icon.chevron);
+  const remove = detail.findAllByType(Text).find(n => n.props.children === 'Remove')!;
+  expect(remove.props.maxFontSizeMultiplier).toBe(1.6);
+  expect(StyleSheet.flatten(remove.props.style)).toMatchObject({ ...t.type.buttonCompact, color: t.color.danger });
   await ReactTestRenderer.act(() => tree.unmount());
 });

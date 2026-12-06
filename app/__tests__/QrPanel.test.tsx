@@ -7,10 +7,13 @@
  */
 
 import React from 'react';
-import { Share } from 'react-native';
+import { Share, StyleSheet, Text } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import { themeTokens } from '../src/theme';
+import { TextAction } from '../src/ui/primitives';
 import { QrPanel } from '../src/ui/QrPanel';
+import { card } from '../src/ui/recipes';
+import { PaneWidthProvider } from '../src/windowClass';
 
 const nativeQr = jest.requireMock('tacendum-qr') as {
   encodePng: jest.Mock;
@@ -126,7 +129,8 @@ describe('QrPanel draws the id', () => {
     // the light palette in both modes (QrPanel.tsx's QR_DARK_HEX), so this
     // names the mode explicitly and QrPanel.dark.test.tsx holds the other half.
     expect(darkHex).toBe(t.color.inkStrong);
-    expect(lightHex).toBe(t.color.paperSheet);
+    // The paper is the white page ground, not the panel's tinted Surface.
+    expect(lightHex).toBe(t.color.paperGround);
     // And the payload is still the bare id, all the way down to the native call.
     expect(text).toBe(ID);
 
@@ -141,8 +145,8 @@ describe('QrPanel draws the id', () => {
 
     expect(byId(tree, 'self-qr-image').length).toBe(0);
     expect(byId(tree, 'self-qr-error').length).toBe(1);
-    // The written ID is still on the page above, and the copy has to say so.
-    expect(textOf(tree)).toContain('Your ID above still works.');
+    // The written ID still works.
+    expect(textOf(tree)).toContain('You can still use the written ID.');
 
     await ReactTestRenderer.act(() => {
       tree.unmount();
@@ -303,5 +307,126 @@ describe('QrPanel hands the picture over', () => {
     // Unmount, not "when Share.share resolves": AirDrop keeps reading the file
     // after the sheet dismisses.
     expect(nativeQr.__qr.calls.cleared).toBe(1);
+  });
+});
+
+describe('QrPanel, display only', () => {
+  test('draws the code and offers no picture to send', async () => {
+    const tree = await render(<QrPanel id={ID} shareable={false} />);
+
+    expect(byId(tree, 'self-qr-image').length).toBe(1);
+    expect(byId(tree, 'share-self-qr').length).toBe(0);
+    expect(textOf(tree)).not.toContain('Share as a picture');
+    // The line about a sent picture belongs with the action, so it goes too.
+    expect(byId(tree, 'self-qr-share-stays').length).toBe(0);
+    // What this is still explains the code on screen.
+    expect(byId(tree, 'self-qr-explain').length).toBe(1);
+
+    await ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
+  });
+
+  test('opening and closing it writes no file and asks for no clean-up', async () => {
+    const tree = await render(<QrPanel id={ID} shareable={false} />);
+    await ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
+
+    expect(nativeQr.encodePng).toHaveBeenCalledTimes(1);
+    expect(nativeQr.writeSharePng).not.toHaveBeenCalled();
+    expect(nativeQr.clearSharePng).not.toHaveBeenCalled();
+    expect(nativeQr.__qr.calls.cleared).toBe(0);
+  });
+});
+
+describe('QrPanel, where sharing a picture remains', () => {
+  test('one line under the action says a sent picture stays where it went', async () => {
+    const tree = await render(<QrPanel id={ID} />);
+    const line = byId(tree, 'self-qr-share-stays');
+    expect(line.length).toBe(1);
+    expect(textOf(tree)).toContain('A picture you send stays wherever you send it.');
+    // Under the action, not above it.
+    const order = tree.root
+      .findAll(
+        n =>
+          typeof n.type === 'string' &&
+          (n.props.testID === 'share-self-qr' || n.props.testID === 'self-qr-share-stays'),
+      )
+      .map(n => String(n.props.testID));
+    expect(order).toEqual(['share-self-qr', 'self-qr-share-stays']);
+
+    await ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
+  });
+});
+
+describe('QrPanel, drawn', () => {
+  /** The flattened style of a host Text whose words are exactly `words`. */
+  function textStyle(
+    tree: ReactTestRenderer.ReactTestRenderer,
+    words: string,
+  ): Record<string, unknown> {
+    const node = tree.root.find(
+      n => n.type === Text && n.props.children === words,
+    );
+    return StyleSheet.flatten(node.props.style) as Record<string, unknown>;
+  }
+
+  test('the lines under the code are small print in the muted ink, and the actions are the shared text actions', async () => {
+    const t = themeTokens('light');
+    const tree = await render(<QrPanel id={ID} />);
+
+    for (const words of [
+      'This QR code holds your Tacendum ID and nothing else.',
+      'A picture you send stays wherever you send it.',
+    ]) {
+      const style = textStyle(tree, words);
+      expect(style.fontSize).toBe(t.type.compactBody.fontSize);
+      expect(style.lineHeight).toBe(t.type.compactBody.lineHeight);
+      expect(style.color).toBe(t.color.inkMuted);
+    }
+
+    const actions = tree.root.findAllByType(TextAction).map(n => n.props.label);
+    expect(actions).toEqual(['Share as a picture', 'What this is']);
+
+    // The explanation opens in the same small print.
+    await ReactTestRenderer.act(async () => {
+      control(tree, 'self-qr-explain').props.onPress();
+    });
+    const line = textStyle(tree, 'There’s no name, phone number or link in this code.');
+    expect(line.fontSize).toBe(t.type.compactBody.fontSize);
+    expect(line.color).toBe(t.color.inkMuted);
+    expect(line.marginTop).toBe(t.space.s4);
+
+    await ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
+  });
+
+  test('the square fills what the pane leaves inside two gutters and the card’s own padding, up to its full size', async () => {
+    const t = themeTokens('light');
+    const inside = (pane: number) =>
+      pane - 2 * t.layout.gutter - 2 * Number(card(t).padding);
+
+    for (const pane of [200, 230, 400]) {
+      const tree = await render(
+        <PaneWidthProvider width={pane}>
+          <QrPanel id={ID} />
+        </PaneWidthProvider>,
+      );
+      const image = byId(tree, 'self-qr-image')[0]!;
+      const style = StyleSheet.flatten(image.props.style) as {
+        width: number;
+        height: number;
+      };
+      const expected = Math.min(176, Math.max(120, inside(pane)));
+      expect(style.width).toBe(expected);
+      expect(style.height).toBe(expected);
+      await ReactTestRenderer.act(() => {
+        tree.unmount();
+      });
+    }
   });
 });

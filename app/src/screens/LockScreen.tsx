@@ -26,8 +26,11 @@ const COPY = {
   cooldown: (mmss: string) => `Try again in ${mmss}`,
 } as const;
 
-/** Bar height of the standalone mark when it carries a whole surface. */
+/** Bubble height of the standalone mark when it carries a whole surface. */
 const MARK_HERO = 20;
+/** The screen's one line is its title: it stops growing at 1.6x, so at the
+ * largest text size the keypad still fits under it on the smallest phone. */
+const LINE_MAX_SCALE = 1.6;
 
 interface Props {
   onUnlocked: (verdict: 'real' | 'duress') => void;
@@ -128,14 +131,22 @@ export function LockScreen({ onUnlocked }: Props) {
   return (
     <View
       testID="lock-screen"
-      style={[styles.container, { backgroundColor: t.color.paperGround }]}
+      style={[
+        styles.container,
+        {
+          paddingHorizontal: t.layout.gutter,
+          backgroundColor: t.color.paperGround,
+        },
+      ]}
     >
       {/* The mark stands at the quarter line of the SCREEN — the safe-area
           inset the container already consumed comes off the spacer — and it
           is the same place every cover holds it, so waking the app never
-          makes the brand jump. The pad keeps the lower half, where thumbs
-          are. */}
-      <View style={{ height: Math.max(0, height * 0.25 - insets.top) }} />
+          makes the brand jump. On a window too short for the mark, the
+          prompt and the whole keypad, the spacer gives way first. */}
+      <View
+        style={{ height: Math.max(0, height * 0.25 - insets.top), flexShrink: 1 }}
+      />
       <View
         accessible
         accessibilityRole="header"
@@ -145,9 +156,13 @@ export function LockScreen({ onUnlocked }: Props) {
         <BrandMark size={MARK_HERO} />
       </View>
       <Text
+        maxFontSizeMultiplier={LINE_MAX_SCALE}
         style={[
-          inCooldown ? t.type.timeStatus : t.type.body,
+          // One type for the prompt, a wrong code and the wait alike, with a
+          // floor of one line, so the keypad never moves when the words do.
+          t.type.rowTitle,
           styles.hint,
+          { minHeight: t.type.rowTitle.lineHeight },
           { color: wrong && !inCooldown ? t.color.danger : t.color.inkMuted },
         ]}
         testID="lock-hint"
@@ -194,11 +209,11 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     alignItems: 'center',
-    paddingHorizontal: 24,
   },
   /** The mark gets a full breath before the prompt: hero, not list item. */
   brand: { marginBottom: 40 },
   hint: { textAlign: 'center' },
-  /** Centres the pad in whatever the quarter line and the hint leave over. */
-  padArea: { flex: 1, justifyContent: 'center', paddingBottom: 24 },
+  /** The dots and the keypad sit right under the prompt, on a phone and on
+   * a wide window alike, and take the screen's width (the pad caps it). */
+  padArea: { alignSelf: 'stretch', marginTop: 24 },
 });

@@ -163,6 +163,7 @@ interface Decks {
     discoverableExplain: string[];
     discoverNoMatchNumber: string;
     recoverScopeBoth: string;
+    downgradeIntroBoth: string;
     settingsRow: string;
     numberUnlinkKeep: string;
     numberCodeSent: (number: string) => string;
@@ -213,7 +214,7 @@ describe('consent-grade renderings, per idiom', () => {
     );
     // The iOS substance arm keeps its screenshot-notice clause.
     expect(d.BLOCK_EXPLAINER[2]).toBe(
-      'While they are blocked, this iPhone sends them nothing: no replies, no delivery or read marks, no reactions, no screenshot notices, no calls. To them the room looks like one where you stopped replying.',
+      'While they are blocked, this iPhone sends them nothing: no replies, no delivery or read marks, no reactions, no screenshot notices, no calls. To them the chat looks like you stopped replying.',
     );
   });
 
@@ -252,9 +253,9 @@ describe('consent-grade renderings, per idiom', () => {
   it('iPhone: the linking ceremony copy names the device truthfully', () => {
     const d = decksUnder({ os: 'ios', isPad: false });
     expect(d.LINKING_COPY.codeInstruction).toBe(
-      'Compare this code with the one on the new device. If every group matches, confirm here on this iPhone first, then on the new device.',
+      '3. On this iPhone, tap Send link request.',
     );
-    expect(d.LINKING_COPY.notPristine).toContain('This iPhone already has a life of its own');
+    expect(d.LINKING_COPY.notPristine).toContain('This iPhone already has chats or other history');
     expect(d.LINKING_COPY.verificationLocal).toContain(
       "This list is this iPhone's own record of your devices.",
     );
@@ -270,8 +271,8 @@ describe('consent-grade renderings, per idiom', () => {
 
   it('iPad: the linking copy follows the idiom', () => {
     const d = decksUnder({ os: 'ios', isPad: true });
-    expect(d.LINKING_COPY.codeInstruction).toContain('confirm here on this iPad first');
-    expect(d.LINKING_COPY.notPristine).toContain('This iPad already has a life of its own');
+    expect(d.LINKING_COPY.codeInstruction).toContain('On this iPad, tap Send link request');
+    expect(d.LINKING_COPY.notPristine).toContain('This iPad already has chats or other history');
     expect(d.LINKING_COPY.slotAssertion('tablet')).toBe(
       "This iPad will join as the account's tablet.",
     );
@@ -280,12 +281,12 @@ describe('consent-grade renderings, per idiom', () => {
 
   it('Android phone and tablet: the linking copy follows the sw600dp cut', () => {
     const phone = decksUnder({ os: 'android', screen: { width: 393, height: 852 } });
-    expect(phone.LINKING_COPY.codeInstruction).toContain('confirm here on this phone first');
+    expect(phone.LINKING_COPY.codeInstruction).toContain('On this phone, tap Send link request');
     expect(phone.LINKING_COPY.verificationLocal).toContain("this phone's own record");
     expect(phone.LINKING_COPY.classMismatch).toContain('This phone is the same kind of device');
     const tablet = decksUnder({ os: 'android', screen: { width: 800, height: 1280 } });
-    expect(tablet.LINKING_COPY.codeInstruction).toContain('confirm here on this tablet first');
-    expect(tablet.LINKING_COPY.notPristine).toContain('This tablet already has a life of its own');
+    expect(tablet.LINKING_COPY.codeInstruction).toContain('On this tablet, tap Send link request');
+    expect(tablet.LINKING_COPY.notPristine).toContain('This tablet already has chats or other history');
     expect(tablet.LINKING_COPY.slotAssertion('tablet')).toBe(
       "This tablet will join as the account's tablet.",
     );
@@ -300,27 +301,51 @@ describe('consent-grade renderings, per idiom', () => {
   it('iPhone: the accounts copy names the device truthfully', () => {
     const d = decksUnder({ os: 'ios', isPad: false });
     expect(d.ACCOUNTS_COPY.emailIntro).toContain(
-      'this iPhone still signs in with its key',
+      'This iPhone uses its private key to connect',
     );
-    expect(d.ACCOUNTS_COPY.downgradeIntro).toContain('nothing leaves this iPhone');
+    expect(d.ACCOUNTS_COPY.downgradeIntro).toContain('Chat history stays on this iPhone');
     expect(d.ACCOUNTS_COPY.recoverNeedsIdentity).toContain(
-      'this iPhone creates its own fresh identity',
+      'this iPhone creates its own account with a new key',
     );
   });
 
   it('iPad and Android idioms: the accounts copy follows the noun', () => {
     const pad = decksUnder({ os: 'ios', isPad: true });
-    expect(pad.ACCOUNTS_COPY.emailIntro).toContain('this iPad still signs in with its key');
-    expect(pad.ACCOUNTS_COPY.downgradeIntro).toContain('nothing leaves this iPad');
+    expect(pad.ACCOUNTS_COPY.emailIntro).toContain('This iPad uses its private key to connect');
+    expect(pad.ACCOUNTS_COPY.downgradeIntro).toContain('Chat history stays on this iPad');
     const phone = decksUnder({ os: 'android', screen: { width: 393, height: 852 } });
     expect(phone.ACCOUNTS_COPY.recoverNeedsIdentity).toContain(
-      'this phone creates its own fresh identity',
+      'this phone creates its own account with a new key',
     );
     const tablet = decksUnder({ os: 'android', screen: { width: 800, height: 1280 } });
     expect(tablet.ACCOUNTS_COPY.emailIntro).toContain(
-      'this tablet still signs in with its key',
+      'This tablet uses its private key to connect',
     );
-    expect(tablet.ACCOUNTS_COPY.downgradeIntro).toContain('nothing leaves this tablet');
+    expect(tablet.ACCOUNTS_COPY.downgradeIntro).toContain('Chat history stays on this tablet');
+  });
+
+  it('iPhone: every removal intro ends where chat history stays, and claims nothing more', () => {
+    const d = decksUnder({ os: 'ios', isPad: false });
+    // This build offers a name to be found by, so the intro names it too.
+    expect(d.ACCOUNTS_COPY.downgradeIntro).toBe(
+      'Removes your email, any name you chose to be found by, and the settings that let people find you. It also separates your devices. Chat history stays on this iPhone.',
+    );
+    // The intro shown where a phone number can be linked.
+    expect(d.ACCOUNTS_PHONE_COPY.downgradeIntroBoth).toBe(
+      'Removes any linked email or phone number and the settings that let people find you by them. It also separates your devices. Chat history stays on this iPhone.',
+    );
+    // A build where email is the only way to be found.
+    const emailOnly = loadUnder({ os: 'ios', isPad: false }, () => {
+      jest.doMock('../src/findableClasses', () => ({
+        HANDLE_CLASS_LIVE: false,
+        OTHER_FINDABLE_CLASS_LIVE: false,
+      }));
+      return require('../src/accountsCopy').ACCOUNTS_COPY.downgradeIntro as string;
+    });
+    jest.dontMock('../src/findableClasses');
+    expect(emailOnly).toBe(
+      'Removes your email and the setting that lets people find you by it. It also separates your devices. Chat history stays on this iPhone.',
+    );
   });
 
   it('the recovery scope and the discovery indistinguishability are idiom-INVARIANT', () => {
@@ -363,7 +388,7 @@ describe('consent-grade renderings, per idiom', () => {
     // The rows are landed. Their
     // labels live in the decks — the chokepoints — and deliberately carry
     // no idiom noun: "Linked devices" names the ACCOUNT's devices and
-    // "Email & discovery" names a surface, so both must render the same
+    // "Email" names a surface, so both must render the same
     // bytes on every idiom. Settings.account.test.tsx pins that the screen
     // reads exactly these slots.
     for (const idiom of [
@@ -374,7 +399,7 @@ describe('consent-grade renderings, per idiom', () => {
     ]) {
       const d = decksUnder(idiom);
       expect(d.LINKING_COPY.settingsRow).toBe('Linked devices');
-      expect(d.ACCOUNTS_COPY.settingsRow).toBe('Email & discovery');
+      expect(d.ACCOUNTS_COPY.settingsRow).toBe('Email');
     }
   });
 
@@ -387,19 +412,19 @@ describe('consent-grade renderings, per idiom', () => {
   it('the phone deck names the device truthfully on every idiom', () => {
     const iphone = decksUnder({ os: 'ios', isPad: false });
     expect(iphone.ACCOUNTS_PHONE_COPY.numberIntro).toContain(
-      'this iPhone still signs in with its key',
+      'This iPhone uses its private key to connect',
     );
     const pad = decksUnder({ os: 'ios', isPad: true });
     expect(pad.ACCOUNTS_PHONE_COPY.numberIntro).toContain(
-      'this iPad still signs in with its key',
+      'This iPad uses its private key to connect',
     );
     const phone = decksUnder({ os: 'android', screen: { width: 393, height: 852 } });
     expect(phone.ACCOUNTS_PHONE_COPY.numberIntro).toContain(
-      'this phone still signs in with its key',
+      'This phone uses its private key to connect',
     );
     const tablet = decksUnder({ os: 'android', screen: { width: 800, height: 1280 } });
     expect(tablet.ACCOUNTS_PHONE_COPY.numberIntro).toContain(
-      'this tablet still signs in with its key',
+      'This tablet uses its private key to connect',
     );
   });
 
@@ -419,7 +444,7 @@ describe('consent-grade renderings, per idiom', () => {
       const honest = d.discoverableExplain.join(' ');
       expect(honest).toContain('about ten billion possible phone numbers');
       expect(honest).toContain(
-        'only through that secret plus the strict limits on who may search and how often',
+        'The secret and the limits on who can search and how often make guessing harder.',
       );
       expect(honest).toContain('never server-blindness');
       // The unlink confirm's keep verb lives in the deck: a
@@ -427,7 +452,7 @@ describe('consent-grade renderings, per idiom', () => {
       expect(d.numberUnlinkKeep).toBe('Keep it');
       // The per-class fact, in plain words, on the toggle itself.
       expect(honest).toContain(
-        'does not make your email findable, and the other way round',
+        'You can change the setting for being found by email separately in Settings › Account.',
       );
       // The extended recovery scope keeps every commitment of the landed
       // sentence — two things only, no messages, the safety reset.
@@ -453,7 +478,7 @@ describe('consent-grade renderings, per idiom', () => {
       );
       // The staged Settings-row label names a surface, never this device
       // (the row itself stays DEFERRED — the honest ledger).
-      expect(d.settingsRow).toBe('Phone number & discovery');
+      expect(d.settingsRow).toBe('Phone number');
       // The SMS consent sentence (the US toll-free DIGITAL_FORM opt-in):
       // ONE deck string, noun-free by construction, byte-pinned on every
       // idiom — the carrier registration's description quotes it verbatim,
@@ -490,7 +515,7 @@ describe('consent-grade renderings, per idiom', () => {
     // The Android substance arm still omits the screenshot-notice clause
     // (prevented, not disclosed) — on tablets exactly as on phones.
     expect(d.BLOCK_EXPLAINER[2]).toBe(
-      'While they are blocked, this tablet sends them nothing: no replies, no delivery or read marks, no reactions, no calls. To them the room looks like one where you stopped replying.',
+      'While they are blocked, this tablet sends them nothing: no replies, no delivery or read marks, no reactions, no calls. To them the chat looks like you stopped replying.',
     );
   });
 });
@@ -504,15 +529,6 @@ describe('consent-grade renderings, per idiom', () => {
 const ALLOWLIST: ReadonlyArray<{ file: string; mustContain: string }> = [
   // The token's own definition — the one module allowed to spell the nouns.
   { file: 'src/deviceNoun.ts', mustContain: '' },
-  // A deliberate comment: it records that iPhone renderings stayed verbatim.
-  {
-    file: 'src/screens/RegisterScreen.tsx',
-    mustContain: 'On an iPhone every rendering',
-  },
-  // The diagram-deck KEY named `thisIphone` — an identifier naming the slot,
-  // not wording; renaming it would churn the register diagrams for nothing
-  // (its VALUE is the token: `THIS ${DEVICE_NOUN.toUpperCase()}`).
-  { file: 'src/ui/IdentityDiagrams.tsx', mustContain: 'thisIphone' },
 ];
 
 function productionFiles(): string[] {

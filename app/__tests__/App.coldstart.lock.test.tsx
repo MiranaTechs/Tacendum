@@ -489,7 +489,7 @@ test('a denied microphone explains Call and Redial and offers system Settings', 
   await press(boot, tree, 'chat-account-ben');
   await press(boot, tree, 'start-call-audio');
 
-  const message = 'Microphone access is off. Turn it on in Settings to make calls.';
+  const message = 'Microphone access is off. Turn it on in the system settings to make calls.';
   expectCallRefusal(tree, announce, message);
   expect(dial).not.toHaveBeenCalled();
   await press(boot, tree, 'call-open-settings');
@@ -2071,4 +2071,223 @@ test('a launch that dies into its landing decision still fails closed when THAT 
   // still leaves the phone reachable"), and failing closed afterwards must
   // not claw it back.
   expect(pushTokenCalls(boot.fetchMock).length).toBeGreaterThan(0);
+});
+
+/**
+ * The native preparation with a legacy location in it: the Library root where
+ * builds before the backup-excluded directory kept their databases. A call
+ * for a family moves that family out of the root (side files first) or
+ * deletes side files left there without their database, so any call for the
+ * real family is a write to the real workspace's files.
+ */
+function legacyLocation(boot: Boot, legacy: string[]): Set<string> {
+  const root = new Set(legacy);
+  const moved = new Set<string>();
+  boot.crypto.prepareDatabaseDirectory.mockImplementation((name: string) => {
+    for (const side of ['-journal', '-wal', '-shm']) {
+      if (root.delete(name + side) && root.has(name)) moved.add(name + side);
+    }
+    if (root.delete(name)) moved.add(name);
+    return { location: '/mock-library/tacendum-db', excluded: true };
+  });
+  return root;
+}
+
+test.each(['first unlock', 'after a real session'] as const)(
+  'a duress unlock (%s) never asks the native side to prepare the real database family',
+  async when => {
+    const boot = coldStart();
+    boot.crypto.__keychain.set('lock.enabled', '1');
+    boot.crypto.__keychain.set('lock.passcode', '123456');
+    seedWorkspace(boot.sqlite, 'tacendum.sqlite', 'account-alice');
+    seedWorkspace(boot.sqlite, 'tacendum-decoy.sqlite', 'account-alice');
+    const tree = await boot.render();
+    if (when === 'after a real session') {
+      await enterCode(boot, tree, [...'123456']);
+      await boot.appState('background');
+      await boot.appState('active');
+      expect(tree.root.findAllByProps({ testID: 'lock-screen' }).length).toBeGreaterThan(0);
+    }
+    const root = legacyLocation(boot, [
+      'tacendum.sqlite',
+      'tacendum.sqlite-journal',
+      'tacendum-decoy.sqlite',
+    ]);
+    boot.crypto.prepareDatabaseDirectory.mockClear();
+
+    await enterCode(boot, tree, [...'654321']);
+    await settle(boot);
+
+    expect(boot.session.mode).toBe('duress');
+    expect(tree.root.findAllByProps({ testID: 'lock-screen' })).toHaveLength(0);
+    const prepared = boot.crypto.prepareDatabaseDirectory.mock.calls.map(c => c[0]);
+    expect(prepared).toContain('tacendum-decoy.sqlite');
+    expect(prepared).not.toContain('tacendum.sqlite');
+    expect([...root].sort()).toEqual(['tacendum.sqlite', 'tacendum.sqlite-journal']);
+  },
+);
+
+test('a real unlock still moves both families out of the legacy location', async () => {
+  const boot = coldStart();
+  boot.crypto.__keychain.set('lock.enabled', '1');
+  boot.crypto.__keychain.set('lock.passcode', '123456');
+  seedWorkspace(boot.sqlite, 'tacendum.sqlite', 'account-alice');
+  const tree = await boot.render();
+  const root = legacyLocation(boot, [
+    'tacendum.sqlite',
+    'tacendum.sqlite-journal',
+    'tacendum-decoy.sqlite',
+  ]);
+
+  await enterCode(boot, tree, [...'123456']);
+  await settle(boot);
+
+  expect(boot.session.mode).toBe('real');
+  const prepared = boot.crypto.prepareDatabaseDirectory.mock.calls.map(c => c[0]);
+  expect(prepared).toContain('tacendum.sqlite');
+  expect(prepared).toContain('tacendum-decoy.sqlite');
+  expect([...root]).toEqual([]);
+});
+
+/**
+ * Lock changes made in the decoy hold for that session.
+ *
+ * A duress session never writes the lock settings — a coerced "Off" or
+ * "5 min" changes nothing stored — but Settings keeps telling one story for
+ * the rest of the session, and the foreground-return lock decision now
+ * follows the same story: it reads the session's own copy where it has a
+ * value and the stored status otherwise. The stored read, its fail-closed
+ * handling and its generation check are unchanged, and nothing here reaches
+ * a real session.
+ */
+describe('the decoy keeps its own lock settings until it locks', () => {
+  async function tap(
+    boot: Boot,
+    tree: ReactTestRenderer.ReactTestRenderer,
+    testID: string,
+  ): Promise<void> {
+    const node = tree.root.findAll(
+      n => n.props.testID === testID && typeof n.props.onPress === 'function',
+    )[0];
+    if (!node) throw new Error(`nothing to press: ${testID}`);
+    await boot.renderer.act(async () => {
+      node.props.onPress();
+    });
+    await settle(boot);
+  }
+
+  /** Time the app spends in the background, on a clock that keeps running. */
+  function awayClock(): { away: (ms: number) => void; restore: () => void } {
+    const realNow = Date.now.bind(Date);
+    let skew = 0;
+    const spy = jest.spyOn(Date, 'now').mockImplementation(() => realNow() + skew);
+    return { away: ms => void (skew += ms), restore: () => spy.mockRestore() };
+  }
+
+  async function decoyAtPrivacy(): Promise<{ boot: Boot; tree: ReactTestRenderer.ReactTestRenderer }> {
+    const boot = coldStart();
+    boot.crypto.__keychain.set('lock.enabled', '1');
+    boot.crypto.__keychain.set('lock.passcode', '123456');
+    seedWorkspace(boot.sqlite, 'tacendum-decoy.sqlite', 'account-alice');
+    const tree = await boot.render();
+    await enterCode(boot, tree, [...'654321']);
+    expect(boot.session.mode).toBe('duress');
+    await tap(boot, tree, 'tab-settings');
+    await tap(boot, tree, 'settings-category-privacy');
+    return { boot, tree };
+  }
+
+  const locked = (tree: ReactTestRenderer.ReactTestRenderer) =>
+    tree.root.findAllByProps({ testID: 'lock-screen' }).length > 0;
+
+  async function away(boot: Boot, clock: { away: (ms: number) => void }, ms: number) {
+    await boot.appState('background');
+    clock.away(ms);
+    await boot.appState('active');
+  }
+
+  test('App Lock turned off in the decoy does not come back at the next app switch', async () => {
+    const { boot, tree } = await decoyAtPrivacy();
+    await tap(boot, tree, 'settings-lock-disable');
+    for (const key of '654321') await tap(boot, tree, `pin-key-${key}`);
+    await tap(boot, tree, 'pin-submit');
+    expect(boot.session.lockUi.enabled).toBe(false);
+    const clock = awayClock();
+    try {
+      await away(boot, clock, 10 * 60_000);
+    } finally {
+      clock.restore();
+    }
+
+    expect(locked(tree)).toBe(false);
+    expect(boot.crypto.__keychain.get('lock.enabled')).toBe('1');
+    expect(boot.crypto.__keychain.get('lock.passcode')).toBe('123456');
+    expect(boot.ws.calls.start).not.toHaveBeenCalled();
+  });
+
+  test('a 5 minute auto-lock chosen in the decoy holds just below five minutes and locks at five', async () => {
+    const { boot, tree } = await decoyAtPrivacy();
+    await tap(boot, tree, 'settings-autolock-300');
+    expect(boot.session.lockUi.autolockSec).toBe(300);
+    const clock = awayClock();
+    try {
+      await away(boot, clock, 299_000);
+      expect(locked(tree)).toBe(false);
+      await away(boot, clock, 300_000);
+      expect(locked(tree)).toBe(true);
+    } finally {
+      clock.restore();
+    }
+    expect(boot.crypto.__keychain.has('lock.autolockSec')).toBe(false);
+    expect(boot.ws.calls.start).not.toHaveBeenCalled();
+  });
+
+  test('auto-lock changed back to Right away in the decoy locks at the next switch', async () => {
+    const { boot, tree } = await decoyAtPrivacy();
+    await tap(boot, tree, 'settings-autolock-300');
+    await tap(boot, tree, 'settings-autolock-0');
+    expect(boot.session.lockUi.autolockSec).toBe(0);
+    const clock = awayClock();
+    try {
+      await away(boot, clock, 1_000);
+    } finally {
+      clock.restore();
+    }
+    expect(locked(tree)).toBe(true);
+  });
+
+  test('the stored status read still fails closed while the decoy says App Lock is off', async () => {
+    const { boot, tree } = await decoyAtPrivacy();
+    boot.session.setLockUi({ enabled: false });
+    boot.crypto.getSecret.mockImplementation(async (key: string) => {
+      if (key === 'lock.enabled') throw new Error('keychain sealed');
+      return boot.crypto.__keychain.get(key) ?? null;
+    });
+    await boot.appState('background');
+    await boot.appState('active');
+    await settle(boot);
+
+    expect(locked(tree)).toBe(true);
+  });
+
+  test('the session copy is not read in a real session, and a relock forgets it', async () => {
+    const boot = coldStart();
+    boot.crypto.__keychain.set('lock.enabled', '1');
+    boot.crypto.__keychain.set('lock.passcode', '123456');
+    seedWorkspace(boot.sqlite, 'tacendum.sqlite', 'account-alice');
+    seedWorkspace(boot.sqlite, 'tacendum-decoy.sqlite', 'account-alice');
+    const tree = await boot.render();
+    await enterCode(boot, tree, [...'123456']);
+    boot.session.setLockUi({ enabled: false, autolockSec: 300 });
+    await boot.appState('background');
+    await boot.appState('active');
+    expect(locked(tree)).toBe(true);
+
+    await enterCode(boot, tree, [...'654321']);
+    expect(boot.session.mode).toBe('duress');
+    expect(boot.session.lockUi).toEqual({});
+    await boot.appState('background');
+    await boot.appState('active');
+    expect(locked(tree)).toBe(true);
+  });
 });

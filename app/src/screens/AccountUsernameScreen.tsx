@@ -1,3 +1,4 @@
+import { GroundProvider } from '../ui/ground';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BackHandler,
@@ -14,17 +15,23 @@ import { ACCOUNTS_USERNAME_COPY } from '../accountsUsernameCopy';
 import * as db from '../db';
 import { useKeyboardInset } from '../keyboardInset';
 import { LINKING_COPY, onUsernameNotice } from '../linking';
+import { session } from '../session';
 import { useTheme } from '../theme';
+import { Icon } from '../ui/Icon';
 import { USERNAME_UI_ENABLED } from '../usernameUi';
 import { InfoDisclosure } from '../ui/InfoDisclosure';
 import {
   InlineError,
   InlineNotice,
+  OutlineButton,
   PrimaryButton,
-  RuledLabel,
   ScreenHeader,
   TextAction,
 } from '../ui/primitives';
+import {
+  field, fieldError, fieldFocused, groupedCell, groupedHeading, groupedList,
+  groupedRow, groupedRowBody, placeholderColor, switchColours,
+} from '../ui/recipes';
 
 interface Props {
   onBack: () => void;
@@ -156,6 +163,11 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
   const [state, setState] = useState<accountsUsername.IdentifierState | null>(null);
   const [checking, setChecking] = useState(true);
   const stateSeq = useRef(0);
+  // Whether the session and the workspace the answer on hand was read in are
+  // still the open ones, set when that answer lands. A local write the answer
+  // decides runs only while this holds: after a relock or an unlock it would
+  // land in whichever workspace is open by then.
+  const stateOwned = useRef<() => boolean>(() => false);
   // THIS device's memory of the unlink it performed and of
   // the cool-down window it started (U2): seeded once from their rows at
   // mount, then moved by this screen's own verbs — the unlink sets both, a
@@ -169,7 +181,9 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
   const [local, setLocal] = useState<LinkStanding | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
+  const [nameFocused, setNameFocused] = useState(false);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [confirmingUnlink, setConfirmingUnlink] = useState(false);
@@ -231,9 +245,12 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
   const refreshState = useCallback(() => {
     if (!USERNAME_UI_ENABLED) return;
     const mySeq = ++stateSeq.current;
+    const sameSession = session.captureIdentity();
+    const workspace = db.activeWorkspace();
     setChecking(true);
     const land = (next: accountsUsername.IdentifierState): void => {
       if (stateSeq.current !== mySeq) return;
+      stateOwned.current = () => sameSession() && db.activeWorkspace() === workspace;
       // A refused or failed RE-read carries no facts: the last landed
       // answer keeps governing the layout, and only the verdict moves (it
       // darkens submit and shows its notice). Without this a sibling that
@@ -339,7 +356,9 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
       setConsent(true);
       setConfirmingUnlink(false);
       setPhantomCleared(removedElsewhere ? 'removed' : 'renamed');
-      void accountsUsername.forgetPhantomUsername().catch(() => undefined);
+      if (stateOwned.current()) {
+        void accountsUsername.forgetPhantomUsername().catch(() => undefined);
+      }
       return;
     }
     // THE ROW IS THE ACCOUNT'S — two things follow, in the same write (the
@@ -359,6 +378,7 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
     const bit = state.usernameFindable;
     const follow = bit !== null && identifier.discoverable !== bit;
     if (since === null && !follow) return;
+    if (!stateOwned.current()) return;
     const next: db.UsernameIdentifierRow = {
       ...identifier,
       ...(since !== null ? { since } : {}),
@@ -375,6 +395,7 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
   // fallback (legacy, refused, failed) then carries the server's last word.
   useEffect(() => {
     if (state === null || !accountsUsername.stateHasFacts(state)) return;
+    if (!stateOwned.current()) return;
     const serverEnd = state.cooldownUntil;
     if (serverEnd === null) {
       if (cooldown !== null) {
@@ -391,11 +412,14 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
 
   const run = useCallback(
     (work: () => Promise<void>) => {
+      if (busyRef.current) return;
+      busyRef.current = true;
       setBusy(true);
       setError(null);
       void work()
         .catch(() => setError(ACCOUNTS_USERNAME_COPY.tryLater))
         .finally(() => {
+          busyRef.current = false;
           setBusy(false);
           refresh();
           // The module invalidated its memory on every wire verb: this
@@ -621,10 +645,11 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
   };
 
   const unlink = () => {
-    if (paced()) return;
+    if (!unlinkRef.current || busyRef.current || paced()) return;
     run(async () => {
       const letGo = identifier?.username ?? null;
       const outcome = await accountsUsername.unlinkUsername();
+      unlinkRef.current = false;
       setConfirmingUnlink(false);
       if (outcome !== 'ok') {
         setError(
@@ -681,8 +706,8 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
 
   const form = (
     <>
-      <Text style={[t.type.compactBody, { color: t.color.inkMuted }]}>
-        {ACCOUNTS_USERNAME_COPY.formatNote}
+      <Text style={[t.type.secondary, { color: t.color.inkMuted }]}>
+        {ACCOUNTS_USERNAME_COPY.title}
       </Text>
       <TextInput
         value={nameDraft}
@@ -691,7 +716,9 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
           setError(null);
         }}
         placeholder={ACCOUNTS_USERNAME_COPY.fieldPlaceholder}
-        placeholderTextColor={t.color.inkMuted}
+        placeholderTextColor={placeholderColor(t)}
+        onFocus={() => setNameFocused(true)}
+        onBlur={() => setNameFocused(false)}
         keyboardAppearance={t.scheme}
         selectionColor={t.color.pine}
         cursorColor={t.color.pine}
@@ -701,21 +728,18 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
         maxLength={64}
         testID="account-username-input"
         style={[
-          t.type.input,
-          styles.input,
-          {
-            minHeight: t.layout.buttonHeight,
-            borderRadius: t.radius.button,
-            backgroundColor: t.color.paperSheet,
-            color: t.color.inkStrong,
-            borderWidth: 1,
-            borderColor: t.color.lineField,
-          },
+          field(t),
+          nameFocused && fieldFocused(t),
+          (localMessage || error) && fieldError(t),
         ]}
       />
+      <Text style={[t.type.secondary, { color: t.color.inkMuted }]}>
+        {ACCOUNTS_USERNAME_COPY.formatNote}
+      </Text>
       {localMessage ? (
         <InlineNotice tone="quiet" message={localMessage} testID="account-username-local" />
       ) : null}
+      {error ? <InlineError message={error} testID="account-username-error" /> : null}
       {/* THE CONSENT-AT-CLAIM ROW: its OWN row, the
           bit explicit on the wire, default CHECKED on a claim. */}
       <Pressable
@@ -724,29 +748,27 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
         accessibilityState={{ checked: consent }}
         accessibilityLabel={ACCOUNTS_USERNAME_COPY.consentLabel}
         testID="account-username-consent"
-        style={[styles.consentRow, { minHeight: t.layout.touchTarget }]}
+        style={[styles.consentRow, { gap: t.space.s5, minHeight: t.layout.touchTarget }]}
       >
         <View
           style={[
             styles.checkbox,
             {
+              width: t.layout.checkbox,
+              height: t.layout.checkbox,
+              borderRadius: t.radius.checkbox,
+              borderWidth: t.hairline,
+              marginTop: t.space.s1,
               borderColor: consent ? t.color.pine : t.color.lineField,
               backgroundColor: consent ? t.color.pine : t.color.paperSheet,
             },
           ]}
         >
           {consent ? (
-            <Text
-              allowFontScaling={false}
-              accessibilityElementsHidden
-              importantForAccessibility="no"
-              style={[styles.checkmark, { color: t.color.onPine }]}
-            >
-              ✓
-            </Text>
+            <Icon name="checkmark" size={t.layout.icon.chevron} color={t.color.onPine} />
           ) : null}
         </View>
-        <Text style={[t.type.compactBody, styles.consentText, { color: t.color.inkBody }]}>
+        <Text style={[t.type.body, styles.consentText, { color: t.color.inkBody }]}>
           {ACCOUNTS_USERNAME_COPY.consentLabel}
         </Text>
       </Pressable>
@@ -846,6 +868,11 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
   /** Change and Remove, for a name held here or on another device: the
    * cool-down rule, the date when a window is running (U2), the rename door
    * and the two-step unlink. */
+  const cell = [groupedCell(t), { marginHorizontal: t.space.s0 }];
+  const rowBody = groupedRowBody(t, true);
+  const detailPadding = { padding: t.space.s6, gap: t.space.s2 };
+  const switchLabel = [t.type.body, styles.consentText, { color: t.color.inkBody, marginRight: t.space.s5 }];
+  const [unlinkQuestion, ...unlinkDetails] = ACCOUNTS_USERNAME_COPY.unlinkConfirm.split('? ');
   const heldActions = (
     <>
       {/* Rename and unlink ride this screen with the cool-down surfaced
@@ -875,8 +902,11 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
         </>
       ) : null}
       {!renaming && !confirmingUnlink && windowLabel === null ? (
-        <TextAction
-          label={ACCOUNTS_USERNAME_COPY.rename}
+        <View style={cell}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={ACCOUNTS_USERNAME_COPY.rename}
+          accessibilityState={{ disabled: false }}
           onPress={() => {
             // A rename's box starts at the CURRENT findability: a change of
             // name must never flip consent on its own — from this device's
@@ -888,15 +918,27 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
             setError(null);
           }}
           testID="account-username-rename"
-        />
+          style={({ pressed }) => [
+            groupedRow(t),
+            pressed && { backgroundColor: t.color.pineWash },
+          ]}
+        >
+          <View style={rowBody}>
+            <Text style={[t.type.body, styles.consentText, { color: t.color.inkStrong }]}>
+              {ACCOUNTS_USERNAME_COPY.rename}
+            </Text>
+            <Icon name="chevron-forward" size={t.layout.icon.chevron} color={t.color.inkMuted} />
+          </View>
+        </Pressable>
+        </View>
       ) : null}
 
       {confirmingUnlink ? (
         <>
-          <Text style={[t.type.body, { color: t.color.inkStrong }]}>
-            {ACCOUNTS_USERNAME_COPY.unlinkConfirm}
-          </Text>
-          <PrimaryButton
+          <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>{`${unlinkQuestion}?`}</Text>
+          <Text style={[t.type.compactBody, { color: t.color.inkBody }]}>{unlinkDetails.join('? ')}</Text>
+          <OutlineButton
+            tone="danger"
             label={ACCOUNTS_USERNAME_COPY.unlink}
             onPress={unlink}
             disabled={busy}
@@ -904,25 +946,48 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
           />
           <TextAction
             label={ACCOUNTS_USERNAME_COPY.unlinkKeep}
-            onPress={() => setConfirmingUnlink(false)}
+            onPress={() => {
+              if (busyRef.current) return;
+              unlinkRef.current = false;
+              setConfirmingUnlink(false);
+            }}
+            disabled={busy}
             testID="account-username-unlink-cancel"
           />
         </>
       ) : !renaming ? (
-        <TextAction
-          label={ACCOUNTS_USERNAME_COPY.unlink}
-          onPress={() => setConfirmingUnlink(true)}
-          testID="account-username-unlink"
-        />
+        <View style={cell}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={ACCOUNTS_USERNAME_COPY.unlink}
+            accessibilityState={{ disabled: false }}
+            onPress={() => setConfirmingUnlink(true)}
+            testID="account-username-unlink"
+            style={({ pressed }) => [
+              groupedRow(t),
+              pressed && { backgroundColor: t.color.dangerWash },
+            ]}
+          >
+            <View style={rowBody}>
+              <Text style={[t.type.body, { color: t.color.danger }]}>
+                {ACCOUNTS_USERNAME_COPY.unlink}
+              </Text>
+            </View>
+          </Pressable>
+        </View>
       ) : null}
     </>
   );
 
+  const ground = held && !formOpen ? 'grouped' : 'page';
+
   return (
+  <GroundProvider ground={ground}>
     <View
       style={[
         styles.root,
-        { backgroundColor: t.color.paperGround, paddingBottom: keyboardInset },
+        ground === 'grouped' ? groupedList(t) : { backgroundColor: t.color.paperGround },
+        { paddingBottom: keyboardInset },
       ]}
     >
       <ScreenHeader
@@ -931,13 +996,13 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
         testIDBack="account-username-back"
       />
       <ScrollView
-        contentContainerStyle={[styles.body, { paddingHorizontal: t.layout.gutter }]}
+        contentContainerStyle={[styles.body, { paddingHorizontal: t.layout.gutter, paddingTop: t.space.s4, paddingBottom: t.space.s11 }]}
         keyboardShouldPersistTaps="handled"
       >
         {/* The reading column (the proof pass, 2026-10-08): capped at
             contentMax like Open a room, so an iPad does not run a body
             line to 190 characters. */}
-        <View style={[styles.column, { maxWidth: t.layout.contentMax }]}>
+        <View style={[styles.column, { maxWidth: t.layout.contentMax, gap: t.space.s5 }]}>
         {/* THE REVOCATION NOTICE: fixed copy, reasonless
             — the row is already gone (linking.ts cleared it in every
             binary); this is where the person is told. */}
@@ -955,7 +1020,7 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
           </View>
         ) : null}
 
-        <Text style={[t.type.compactBody, { color: t.color.inkBody }]}>
+        <Text style={[t.type.body, { color: t.color.inkBody }]}>
           {ACCOUNTS_USERNAME_COPY.intro}
         </Text>
         {/* THE HONESTY COPY, behind the ⓘ in full. */}
@@ -965,7 +1030,7 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
           testID="account-username-info"
         />
 
-        {error ? <InlineError message={error} testID="account-username-error" /> : null}
+        {!formOpen && error && !held ? <InlineError message={error} testID="account-username-error" /> : null}
 
         {/* A name this device showed and the group no longer holds as this
             device knew it (U1): removed, or changed from another device —
@@ -1073,6 +1138,7 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
             then Change and Remove. */}
         {loaded && held ? (
           <>
+            <View style={[...cell, detailPadding]}>
             {heldLocal ? (
               <>
                 <Text
@@ -1086,7 +1152,7 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
                     sentence below says the opposite and must not sit beside it. */}
                 {identifier!.discoverable ? (
                   <Text
-                    style={[t.type.compactBody, { color: t.color.inkBody }]}
+                    style={[t.type.secondary, { color: t.color.inkMuted }]}
                     testID="account-username-how-found"
                   >
                     {ACCOUNTS_USERNAME_COPY.howFound}
@@ -1107,37 +1173,43 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
               </Text>
             )}
 
-            {/* Username discovery consent has its own row and is never changed
-                by the email or phone toggles. The ruled
-                heading is the section's TITLE; the row carries the switch's
-                own label (V3: the label used to print twice). */}
-            <RuledLabel label={ACCOUNTS_USERNAME_COPY.discoverableTitle} heading />
+            </View>
+            <View>
+              <Text
+                accessibilityRole="header"
+                style={[groupedHeading(t), { marginHorizontal: t.space.s0 }]}
+              >
+                {ACCOUNTS_USERNAME_COPY.discoverableTitle}
+              </Text>
+            <View style={cell}>
             {heldLocal ? (
               <>
-                <View style={styles.toggleRow}>
+                <View style={groupedRow(t)}>
+                <View style={rowBody}>
                   <Text
-                    style={[t.type.compactBody, styles.toggleLabel, { color: t.color.inkBody }]}
+                    style={switchLabel}
                   >
                     {ACCOUNTS_USERNAME_COPY.discoverableLabel}
                   </Text>
                   <Switch
                     value={identifier!.discoverable}
                     onValueChange={toggleDiscoverable}
+                    hitSlop={t.space.s4}
                     disabled={busy}
                     accessibilityLabel={ACCOUNTS_USERNAME_COPY.discoverableLabel}
                     // Painted here, or the control paints itself iOS system
-                    // green — a hue in neither palette. Pine when
-                    // on; the muted ink when off (the proof pass, 2026-10-08: the
-                    // inset paper measured 1.27:1 against the white page and the
-                    // ink knob 2.7:1 on pine). The knob is the PAGE colour —
-                    // white on light pine (6.5:1), the dark ground on dark-mode
-                    // pine (7:1) — and 6:1 on the gray OFF track either way.
-                    trackColor={{ false: t.color.inkMuted, true: t.color.pine }}
-                    thumbColor={t.color.paperGround}
-                    ios_backgroundColor={t.color.inkMuted}
+                    // green: every switch's colours, from one place (recipes).
+                    trackColor={{
+                      false: switchColours(t).trackColor.false,
+                      true: switchColours(t).trackColor.true,
+                    }}
+                    thumbColor={switchColours(t).thumbColor}
+                    ios_backgroundColor={switchColours(t).ios_backgroundColor}
                     testID="username-discoverable-toggle"
                   />
                 </View>
+                </View>
+                <View style={detailPadding}>
                 {!identifier!.discoverable ? (
                   <InlineNotice
                     tone="quiet"
@@ -1149,6 +1221,7 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
                 <Text style={[t.type.compactBody, { color: t.color.inkMuted }]}>
                   {ACCOUNTS_USERNAME_COPY.discoverableNote}
                 </Text>
+                </View>
               </>
             ) : state?.usernameFindable !== null && state?.usernameFindable !== undefined ? (
               /* THE SWITCH ON A SIBLING (the proof pass, 2026-10-08): the
@@ -1159,25 +1232,31 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
                  claiming device leaves the switch with the devices that
                  remain. */
               <>
-                <View style={styles.toggleRow}>
+                <View style={groupedRow(t)}>
+                <View style={rowBody}>
                   <Text
-                    style={[t.type.compactBody, styles.toggleLabel, { color: t.color.inkBody }]}
+                    style={switchLabel}
                   >
                     {ACCOUNTS_USERNAME_COPY.discoverableLabel}
                   </Text>
                   <Switch
                     value={state.usernameFindable}
                     onValueChange={toggleDiscoverable}
+                    hitSlop={t.space.s4}
                     disabled={busy}
                     accessibilityLabel={ACCOUNTS_USERNAME_COPY.discoverableLabel}
-                    trackColor={{ false: t.color.inkMuted, true: t.color.pine }}
-                    thumbColor={t.color.paperGround}
-                    ios_backgroundColor={t.color.inkMuted}
+                    trackColor={{
+                      false: switchColours(t).trackColor.false,
+                      true: switchColours(t).trackColor.true,
+                    }}
+                    thumbColor={switchColours(t).thumbColor}
+                    ios_backgroundColor={switchColours(t).ios_backgroundColor}
                     testID="username-discoverable-toggle-elsewhere"
                   />
                 </View>
+                </View>
                 <Text
-                  style={[t.type.compactBody, { color: t.color.inkMuted }]}
+                  style={[t.type.secondary, detailPadding, { color: t.color.inkMuted }]}
                   testID="account-username-held-elsewhere-findability"
                 >
                   {ACCOUNTS_USERNAME_COPY.heldElsewhereFindability}
@@ -1186,12 +1265,15 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
             ) : (
               /* No switch while the bit is unreadable; the fact is said. */
               <Text
-                style={[t.type.compactBody, { color: t.color.inkBody }]}
+                style={[t.type.secondary, detailPadding, { color: t.color.inkMuted }]}
                 testID="account-username-held-elsewhere-findability"
               >
                 {ACCOUNTS_USERNAME_COPY.heldElsewhereFindabilityUnknown}
               </Text>
             )}
+            </View>
+            </View>
+            {!formOpen && error ? <InlineError message={error} testID="account-username-error" /> : null}
             {heldActions}
           </>
         ) : null}
@@ -1211,32 +1293,15 @@ export function AccountUsernameScreen({ onBack, onOpenAccountEmail }: Props) {
         </View>
       </ScrollView>
     </View>
+  </GroundProvider>
   );
 }
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  body: { paddingTop: 8, paddingBottom: 48, alignItems: 'center' },
-  /** Full width until contentMax caps it — the Open a room pattern. */
-  column: { width: '100%', gap: 14 },
-  input: { paddingHorizontal: 14 },
-  /** The RegisterScreen consent anatomy: 22pt box, 12pt gap, text flexed. */
-  consentRow: { flexDirection: 'row', gap: 12, alignItems: 'flex-start' },
-  checkbox: {
-    width: 22,
-    height: 22,
-    borderRadius: 6,
-    borderWidth: 1.5,
-    marginTop: 2,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  checkmark: { fontSize: 14, fontWeight: '700', lineHeight: 17 },
+  body: { alignItems: 'center' },
+  column: { width: '100%' },
+  consentRow: { flexDirection: 'row', alignItems: 'flex-start' },
+  checkbox: { alignItems: 'center', justifyContent: 'center' },
   consentText: { flex: 1 },
-  toggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  toggleLabel: { flex: 1, marginRight: 12 },
 });

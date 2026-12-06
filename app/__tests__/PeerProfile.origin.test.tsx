@@ -142,13 +142,13 @@ async function lineFor(by: string | null): Promise<string | null> {
 
 test('a code you scanned says so', async () => {
   expect(await lineFor('qr')).toBe(
-    'You started this room by scanning their code.',
+    'You started this chat by scanning their code.',
   );
 });
 
 test('an ID you typed says so', async () => {
   expect(await lineFor('manual')).toBe(
-    'You started this room by typing their ID.',
+    'You started this chat by typing their ID.',
   );
 });
 
@@ -193,7 +193,7 @@ test('it is one line above the safety section, not a section of its own', async 
   const tree = await renderProfile();
   const all = texts(tree);
 
-  const origin_i = all.indexOf('You started this room by scanning their code.');
+  const origin_i = all.indexOf('You started this chat by scanning their code.');
   const safety_i = all.indexOf('Safety number');
   expect(origin_i).toBeGreaterThanOrEqual(0);
   expect(safety_i).toBeGreaterThanOrEqual(0);
@@ -205,7 +205,7 @@ test('it is one line above the safety section, not a section of its own', async 
   const headings = tree.root
     .findAll(n => n.props.accessibilityRole === 'header')
     .map(n => String(n.props.children ?? ''));
-  expect(headings).not.toContain('You started this room by scanning their code.');
+  expect(headings).not.toContain('You started this chat by scanning their code.');
 
   await ReactTestRenderer.act(() => tree.unmount());
 });

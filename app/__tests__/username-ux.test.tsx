@@ -47,7 +47,9 @@
  *     every row read or written lands in the DECOY file only.
  */
 
+import { GroundProvider } from '../src/ui/ground';
 import React from 'react';
+import { StyleSheet, Text, TextInput, View } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import { USERNAME_TAKEN_STATUS, type AccountsNoticeFrame } from '@tacendum/shared';
 import App from '../App';
@@ -64,6 +66,9 @@ import { LINKING_COPY } from '../src/linkingCopy';
 import { messaging } from '../src/messaging';
 import * as reauth from '../src/reauth';
 import { session } from '../src/session';
+import { ThemeProvider, themeTokens } from '../src/theme';
+import { OutlineButton, PrimaryButton, TextAction } from '../src/ui/primitives';
+import { field, fieldError, fieldFocused, groupedCell, groupedHeading, groupedRow } from '../src/ui/recipes';
 import { AccountUsernameScreen } from '../src/screens/AccountUsernameScreen';
 import { DiscoveryScreen } from '../src/screens/DiscoveryScreen';
 import { SettingsScreen } from '../src/screens/SettingsScreen';
@@ -297,6 +302,39 @@ describe('with USERNAME_UI_ENABLED off (the shipped value), the username surface
 /* ── 2. the claim surface ───────────────────────────────────────────── */
 
 describe('the claim surface (pin ON): local pre-checks, consent-at-claim, the precondition, the ⓘ', () => {
+  it('labels the name field and draws validation and consent with the shared form styles', async () => {
+    stubRows({ email: EMAIL_ROW });
+    const tree = await render(<AccountUsernameScreen onBack={jest.fn()} />);
+    const t = themeTokens();
+    const input = tree.root.findByType(TextInput);
+    expect(StyleSheet.flatten(input.props.style)).toMatchObject(field(t));
+    expect(tree.root.findAllByType(Text).find(node =>
+      node.props.children === ACCOUNTS_USERNAME_COPY.title &&
+      node.props.accessibilityRole !== 'header',
+    )).toMatchObject({ props: { style: expect.arrayContaining([t.type.secondary]) } });
+    expect(tree.root.findAllByType(View)[0].props.style).toEqual(
+      expect.arrayContaining([expect.objectContaining({ backgroundColor: t.color.paperGround })]),
+    );
+    await ReactTestRenderer.act(async () => input.props.onFocus());
+    expect(StyleSheet.flatten(input.props.style)).toMatchObject(fieldFocused(t));
+    await type(tree, 'account-username-input', 'a');
+    expect(StyleSheet.flatten(input.props.style)).toMatchObject(fieldError(t));
+    const checkbox = tree.root.findAllByProps({ testID: 'account-username-consent' })
+      .find(node => node.props.accessibilityRole === 'checkbox')!;
+    expect(checkbox.props.style).toEqual(
+      expect.arrayContaining([expect.objectContaining({ minHeight: t.layout.touchTarget })]),
+    );
+    const box = checkbox.findAllByType(View).find(node =>
+      StyleSheet.flatten(node.props.style)?.width === t.layout.checkbox,
+    )!;
+    expect(StyleSheet.flatten(box.props.style)).toMatchObject({
+      height: t.layout.checkbox, borderRadius: t.radius.checkbox, backgroundColor: t.color.pine,
+    });
+    await press(tree, 'account-username-consent');
+    expect(StyleSheet.flatten(box.props.style)).toMatchObject({ borderColor: t.color.lineField });
+    await ReactTestRenderer.act(async () => tree.unmount());
+  });
+
   it('the consent box is CHECKED by default and the claim is dark until a valid name is typed', async () => {
     stubRows({ email: EMAIL_ROW });
     const tree = await render(<AccountUsernameScreen onBack={jest.fn()} />);
@@ -461,6 +499,42 @@ describe('the refusal render: taken, the generic retry, and the connection sente
 /* ── 4. the held state ──────────────────────────────────────────────── */
 
 describe('the held state: the name from this device\'s row, the toggle, rename, and the two-step unlink', () => {
+  it('groups the held name and discovery row and puts Remove in a separate danger cell', async () => {
+    stubRows({ row: HELD, email: EMAIL_ROW });
+    const tree = await render(<AccountUsernameScreen onBack={jest.fn()} />);
+    const t = themeTokens();
+    expect(StyleSheet.flatten(tree.root.findAllByType(View)[0].props.style))
+      .toMatchObject({ backgroundColor: t.color.groupedGround });
+      expect(tree.root.findByType(GroundProvider).props.ground).toBe('grouped');
+    const heading = tree.root.findAllByType(Text).find(node =>
+      node.props.children === ACCOUNTS_USERNAME_COPY.discoverableTitle,
+    )!;
+    expect(heading.props.accessibilityRole).toBe('header');
+    expect(StyleSheet.flatten(heading.props.style)).toMatchObject(
+      { ...groupedHeading(t), marginHorizontal: t.space.s0 },
+    );
+    const identity = tree.root.findAllByType(Text).find(node =>
+      node.props.testID === 'account-username-held',
+    )!;
+    expect(StyleSheet.flatten(identity.props.style)).toMatchObject(t.type.body);
+    const removeLabel = tree.root.findAllByType(Text).find(node =>
+      node.props.children === ACCOUNTS_USERNAME_COPY.unlink,
+    )!;
+    expect(StyleSheet.flatten(removeLabel.props.style))
+      .toMatchObject({ ...t.type.body, color: t.color.danger });
+    const removeCell = tree.root.findAllByType(View).find(node =>
+      StyleSheet.flatten(node.props.style)?.backgroundColor === t.color.paperLayer &&
+      node.findAllByProps({ testID: 'account-username-unlink' }).length > 0,
+    )!;
+    expect(StyleSheet.flatten(removeCell.props.style))
+      .toMatchObject({ ...groupedCell(t), marginHorizontal: t.space.s0 });
+    expect(removeCell.findAllByProps({ testID: 'account-username-rename' })).toHaveLength(0);
+    const row = removeCell.findAllByProps({ testID: 'account-username-unlink' })
+      .find(node => typeof node.props.style === 'function')!;
+    expect(StyleSheet.flatten(row.props.style({ pressed: false }))).toMatchObject(groupedRow(t));
+    await ReactTestRenderer.act(async () => tree.unmount());
+  });
+
   it('renders the held name from the local row — no @ sigil, no ULID — with the toggle at the row\'s value', async () => {
     stubRows({ row: HELD, email: EMAIL_ROW });
     const tree = await render(<AccountUsernameScreen onBack={jest.fn()} />);
@@ -613,7 +687,8 @@ describe('the held state: the name from this device\'s row, the toggle, rename, 
     const tree = await render(<AccountUsernameScreen onBack={jest.fn()} />);
     expect(has(tree, 'account-username-unlink-confirm')).toBe(false);
     await press(tree, 'account-username-unlink');
-    expect(rendered(tree)).toContain(ACCOUNTS_USERNAME_COPY.unlinkConfirm);
+    expect(tree.root.findAllByType(Text).map(n => n.props.children).join(' '))
+      .toContain(ACCOUNTS_USERNAME_COPY.unlinkConfirm);
     expect(rendered(tree)).toContain('30 days');
     await press(tree, 'account-username-unlink-cancel');
     expect(has(tree, 'account-username-unlink-confirm')).toBe(false);
@@ -794,7 +869,7 @@ describe('find by username: the chip is shown and chosen, the typed handle rides
     await press(tree, 'discovery-search');
     expect(search).toHaveBeenCalledWith('Alice_7');
     const text = rendered(tree);
-    expect(text).toContain('Open a room with Alice_7?');
+    expect(text).toContain('Message Alice_7?');
     expect(text).toContain('This account answers on 2 devices.');
     expect(text).toContain(ACCOUNTS_USERNAME_COPY.findTofu);
     expect(ULID_RE.test(text)).toBe(false);
@@ -1444,4 +1519,33 @@ describe('U4: the name already held is said locally before any tap', () => {
     expect(submitDisabled(tree)).toBe(false);
     tree.unmount();
   });
+});
+
+test.each(['light', 'dark'] as const)('in %s, removing a username asks with an outlined danger action', async mode => {
+  stubRows({ row: HELD, email: EMAIL_ROW });
+  const tree = await render(
+    <ThemeProvider mode={mode}><AccountUsernameScreen onBack={jest.fn()} /></ThemeProvider>,
+  );
+  const t = themeTokens(mode);
+  await press(tree, 'account-username-unlink');
+  const [question, ...details] = (ACCOUNTS_USERNAME_COPY.unlinkConfirm).split('? ');
+  const action = tree.root.findAllByType(OutlineButton).find(n => n.props.testID === 'account-username-unlink-confirm');
+  expect(action?.props.tone).toBe('danger');
+  const button = action!.findAll(n => typeof n.props.style === 'function')[0]!;
+  expect(StyleSheet.flatten(button.props.style({ pressed: false }))).toMatchObject({
+    minHeight: t.layout.buttonHeight, borderColor: t.color.danger,
+  });
+  expect(StyleSheet.flatten(action!.findByType(Text).props.style))
+    .toMatchObject({ ...t.type.button, color: t.color.danger });
+  expect(tree.root.findAllByType(PrimaryButton)).toHaveLength(0);
+  const steps = tree.root.findAll(n =>
+    n === action || (n.type === TextAction && n.props.testID === 'account-username-unlink-cancel') ||
+    (n.type === Text && [ `${question}?`, details.join('? ') ].includes(n.props.children)),
+  );
+  expect(steps.map(n => n.props.testID ?? n.props.children)).toEqual([
+    `${question}?`, details.join('? '), 'account-username-unlink-confirm', 'account-username-unlink-cancel',
+  ]);
+  expect(StyleSheet.flatten(steps[0]!.props.style)).toMatchObject(t.type.bodyStrong);
+  expect(StyleSheet.flatten(steps[1]!.props.style)).toMatchObject(t.type.compactBody);
+  await ReactTestRenderer.act(() => tree.unmount());
 });

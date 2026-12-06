@@ -29,6 +29,7 @@ import * as api from '../src/api';
 import * as db from '../src/db';
 import { AUTH_TOKEN_KEY, messaging } from '../src/messaging';
 import { ChatThreadScreen } from '../src/screens/ChatThreadScreen';
+import { clockLabel } from '../src/time';
 import { session } from '../src/session';
 
 interface FakeDb {
@@ -229,7 +230,8 @@ test('a document read that finishes after the workspace changes does not open a 
   const preview = jest.mocked(previewFile).mockClear();
   try {
     const control = tree.root.findAll(node =>
-      node.props.accessibilityLabel?.startsWith('Document, notes.pdf') && node.props.onPress,
+      node.props.accessibilityLabel?.startsWith('them, Document, notes.pdf,') &&
+      node.props.accessibilityLabel.endsWith(clockLabel(THEIRS.ts)) && node.props.onPress,
     )[0];
     await ReactTestRenderer.act(async () => { control.props.onPress(); });
     expect(read).toHaveBeenCalledWith(THEIRS.msgId, 'in');
@@ -353,6 +355,7 @@ describe('chat thread — tap to retry', () => {
       .spyOn(db, 'deleteMessage')
       .mockImplementation(async (msgId: string) => {
         rowsNow = rowsNow.filter(r => r.msgId !== msgId);
+        return true;
       });
 
     const tree = await renderThread();
@@ -406,6 +409,7 @@ describe('chat thread — tap to retry', () => {
       .spyOn(db, 'deleteMessage')
       .mockImplementation(async (msgId: string) => {
         rowsNow = rowsNow.filter(r => r.msgId !== msgId);
+        return true;
       });
 
     const tree = await renderThread();
@@ -467,6 +471,7 @@ describe('chat thread — tap to retry', () => {
       .spyOn(db, 'deleteMessage')
       .mockImplementation(async (msgId: string) => {
         rowsNow = rowsNow.filter(r => r.msgId !== msgId);
+        return true;
       });
 
     const tree = await renderThread();
@@ -608,6 +613,7 @@ describe('chat thread — tap to retry', () => {
     const putAttachment = jest.spyOn(db, 'putAttachment');
     const remove = jest.spyOn(db, 'deleteMessage').mockImplementation(async msgId => {
       rowsNow = rowsNow.filter(r => r.msgId !== msgId);
+      return true;
     });
 
     const tree = await renderThread();

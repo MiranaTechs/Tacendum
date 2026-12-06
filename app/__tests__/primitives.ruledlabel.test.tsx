@@ -22,7 +22,8 @@
 
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
-import { Text } from 'react-native';
+import { StyleSheet, Text } from 'react-native';
+import { themeTokens } from '../src/theme';
 import { RuledLabel } from '../src/ui/primitives';
 import { useTransientNotice } from '../src/ui/useTransientNotice';
 
@@ -120,6 +121,79 @@ describe('RuledLabel heading', () => {
     expect(row(tree).props.accessibilityRole).toBe('header');
     expect(row(tree).props.accessible).toBe(true);
 
+    ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
+  });
+});
+
+describe('RuledLabel draws the words alone', () => {
+  const t = themeTokens();
+
+  /** Every host node under the row, the row itself excluded. */
+  function inside(tree: ReactTestRenderer.ReactTestRenderer) {
+    return tree.root
+      .findAll(n => typeof n.type === 'string')
+      .slice(1);
+  }
+
+  function words(tree: ReactTestRenderer.ReactTestRenderer) {
+    return StyleSheet.flatten(tree.root.findByType(Text).props.style) as Record<
+      string,
+      unknown
+    >;
+  }
+
+  test('no hairline on either side: the row holds the text and nothing else', () => {
+    for (const role of ['utilityLabel', 'timeStatus'] as const) {
+      const tree = render(<RuledLabel label="Yesterday" role={role} />);
+      const hosts = inside(tree);
+      expect(hosts.map(n => n.type)).toEqual(['Text']);
+      ReactTestRenderer.act(() => {
+        tree.unmount();
+      });
+    }
+  });
+
+  test('a group heading, by default: sectionTitle in the muted ink, left-aligned', () => {
+    const tree = render(<RuledLabel label="Verification code" />);
+    expect(words(tree)).toMatchObject({
+      ...t.type.sectionTitle,
+      color: t.color.inkMuted,
+      textAlign: 'left',
+    });
+    ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
+  });
+
+  test('the date line: timeStatus in the muted ink, centred', () => {
+    const tree = render(
+      <RuledLabel label="Yesterday" role="timeStatus" minHeight={28} />,
+    );
+    expect(words(tree)).toMatchObject({
+      ...t.type.timeStatus,
+      color: t.color.inkMuted,
+      textAlign: 'center',
+    });
+    ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
+  });
+
+  test('the margins and the floor still land on the row, the old alias included', () => {
+    const tree = render(
+      <RuledLabel label="Devices" marginTop={24} marginBottom={12} height={30} />,
+    );
+    expect(StyleSheet.flatten(row(tree).props.style)).toMatchObject({
+      marginTop: 24,
+      marginBottom: 12,
+      minHeight: 30,
+    });
+    ReactTestRenderer.act(() => {
+      tree.update(<RuledLabel label="Devices" minHeight={40} />);
+    });
+    expect(StyleSheet.flatten(row(tree).props.style).minHeight).toBe(40);
     ReactTestRenderer.act(() => {
       tree.unmount();
     });

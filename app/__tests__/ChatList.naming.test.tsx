@@ -104,7 +104,6 @@ async function render(
         onOpenChat={jest.fn()}
         onOpenProfile={onOpenProfile}
         onStartChat={jest.fn()}
-        onStartRoom={jest.fn()}
       />,
     );
   });

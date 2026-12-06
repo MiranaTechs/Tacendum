@@ -36,6 +36,9 @@ import { usePaneWidth } from '../windowClass';
  */
 const STILL_OLD = 'Still the old version.';
 
+/** The title is a display title: it stops growing at 1.3x. */
+const TITLE_MAX_SCALE = 1.3;
+
 interface Props {
   /** The store link from the policy, when it carried one. */
   url?: string;
@@ -62,17 +65,24 @@ export function UpdateRequiredScreen({
     width <= t.layout.narrowWidth ? t.layout.gutterNarrow : t.layout.gutterWide;
 
   return (
-    <View style={[styles.root, { backgroundColor: t.color.paperGround }]}>
+    <View
+      style={[
+        styles.root,
+        { paddingTop: t.space.s7, backgroundColor: t.color.paperGround },
+      ]}
+    >
       <ScrollView
         style={styles.scroll}
         contentContainerStyle={[
           styles.content,
-          { paddingHorizontal: gutter },
+          { paddingHorizontal: gutter, paddingBottom: t.space.s6 },
         ]}
         showsVerticalScrollIndicator={false}
         bounces={false}
         testID="update-required"
       >
+        {/* The centred glyph: the product's own mark, which says whose
+            update this is. */}
         <View
           accessible
           accessibilityRole="header"
@@ -83,7 +93,12 @@ export function UpdateRequiredScreen({
 
         <Text
           accessibilityRole="header"
-          style={[t.type.screenTitle, styles.title, { color: t.color.inkStrong }]}
+          maxFontSizeMultiplier={TITLE_MAX_SCALE}
+          style={[
+            t.type.display,
+            styles.title,
+            { marginTop: t.space.s8, color: t.color.inkStrong },
+          ]}
         >
           {UPDATE_COPY.title}
         </Text>
@@ -111,7 +126,7 @@ export function UpdateRequiredScreen({
               void Linking.openURL(url).catch(() => undefined);
             }}
             testID="update-open-store"
-            style={styles.cta}
+            style={[styles.cta, { marginTop: t.space.s8 }]}
           />
         ) : (
           <Text
@@ -122,7 +137,7 @@ export function UpdateRequiredScreen({
           </Text>
         )}
 
-        <View style={styles.recheck}>
+        <View style={{ marginTop: t.space.s6 }}>
           {/* The only control on a screen with no way out, so it has to say
               what it is doing. Unlabelled and undisabled it read as dead:
               nothing moved while the request was out, and nothing moved
@@ -148,17 +163,15 @@ export function UpdateRequiredScreen({
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, paddingTop: 20 },
+  root: { flex: 1 },
   scroll: { flex: 1 },
   content: {
     flexGrow: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingBottom: 18,
   },
-  title: { marginTop: 28, textAlign: 'center' },
+  title: { textAlign: 'center' },
   body: { marginTop: 12, textAlign: 'center' },
-  cta: { marginTop: 28, alignSelf: 'stretch' },
-  recheck: { marginTop: 18 },
+  cta: { alignSelf: 'stretch' },
   settled: { marginTop: 8, textAlign: 'center' },
 });

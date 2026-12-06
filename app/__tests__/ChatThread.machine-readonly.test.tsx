@@ -186,7 +186,6 @@ const SENDING_CONTROLS = [
   'start-call',
   'start-call-audio',
   `retry-${MINE_FAILED.msgId}`,
-  `reply-arrow-${THEIRS.msgId}`,
 ];
 
 /** What the rails of an inbound and an outbound row offer. */
@@ -219,8 +218,12 @@ describe.each([
   test('nothing that sends is offered: no composer, attachments, calls, call back, send actions or Try again', async () => {
     source = recordSource;
     const { tree, onStartCall } = await renderThread();
+    expect(texts(tree)).toContain('Messages in this chat are end-to-end encrypted.');
+    expect(texts(tree)).not.toContain('Messages and calls in this chat are end-to-end encrypted.');
 
     for (const id of SENDING_CONTROLS) expect([id, has(tree, id)]).toEqual([id, false]);
+    expect(byId(tree, `msg-${THEIRS.msgId}`)[0].props.accessibilityActions)
+      .not.toContainEqual(expect.objectContaining({ name: 'reply' }));
     // The photo, camera and document entries live behind the composer's
     // "+", which is gone; none of them is anywhere else, and neither is Send.
     for (const id of [

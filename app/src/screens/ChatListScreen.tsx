@@ -1,6 +1,7 @@
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -15,6 +16,7 @@ import {
   Linking,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -43,22 +45,39 @@ import { UPDATE_COPY } from '../updateGateCopy';
 import {
   personName,
   sanitizeDisplayName,
+  spellId,
   spokenPersonName,
 } from '../person';
+import { groupIdLines } from '../reachClassifier';
 import { FIELD_MODE_COPY } from '../fieldModeCopy';
 import { useFieldModeActive } from '../useFieldModeActive';
 import { useTheme } from '../theme';
 import { timeLabel } from '../time';
 import { Avatar } from '../ui/Avatar';
+import { Icon } from '../ui/Icon';
 import { InfoDisclosure } from '../ui/InfoDisclosure';
 import {
   HomeHeader,
   InlineError,
   InlineNotice,
   OutlineButton,
+  PrimaryButton,
   TextAction,
 } from '../ui/primitives';
+import { QrPanel } from '../ui/QrPanel';
 import { QuietRoom } from '../ui/QuietRoom';
+import {
+  card,
+  groupedCell,
+  groupedList,
+  groupedRow,
+  groupedRowBody,
+  groupedRowLeading,
+  placeholderColor,
+  searchField,
+  searchGlyph,
+  searchInput,
+} from '../ui/recipes';
 import { RoomMark } from '../ui/RoomMark';
 import { shareWithAnchor, type ShareAnchor } from '../ui/shareWithAnchor';
 import { useCoalescedSubscribe } from '../ui/useCoalescedSubscribe';
@@ -72,15 +91,13 @@ interface Props {
   selectedPeerId?: string;
   onOpenChat: (peerId: string) => void;
   onOpenProfile: () => void;
-  /** The + control: reaching someone new lives on its own surface. */
+  /** New chat: the header's trailing button on iOS, the round button at
+   * the bottom on Android. Reaching someone new lives on its own surface. */
   onStartChat: () => void;
   /** The App Lock nudge's route in: Settings, where the lock lives.
    * Optional — without it the nudge still shows and still says where, it
    * just offers no button that would claim a route it lacks. */
   onOpenAppLock?: () => void;
-  /** A room is made FROM people already here, so its entry lives with the
-   * list rather than behind the + (which reaches someone new). */
-  onStartRoom: () => void;
   /** Settings, for the Field Mode line under the title. Optional
    * for the same reason `onOpenAppLock` is: without it the line still says
    * the true thing, it just offers no control that would claim a route this
@@ -99,34 +116,36 @@ interface Props {
 }
 
 const COPY = {
-  title: 'Rooms',
-  profileAction: 'Open your profile',
+  title: 'Tacendum',
 
-  startTitle: 'Open a room',
+  startTitle: 'New chat',
   // The share text itself is `shareIdMessage` (peerId.ts): one helper, so
   // every surface sends the id on a line of its own.
 
-  listLabel: 'Your rooms',
-  filterLabel: 'Filter rooms',
-  noMatch: 'No room matches that.',
+  searchPlaceholder: 'Search',
+  searchLabel: 'Search chats',
+  searchClear: 'Clear search',
+  noMatch: 'No chats match',
   previewNone: 'No messages yet',
   previewUnreadable: 'Message couldn’t be opened',
-  unread: (label: string, preview: string) =>
-    `${label}, new messages, ${preview}`,
+  /** The badge draws the count; the label says it, exactly, past 99 too. */
+  unread: (label: string, count: number, preview: string) =>
+    `${label}, ${newMessages(count)}, ${preview}`,
   /** A room mentioned YOU (the mentions contract). The @ mark is visual
    * only, so the fact travels in the label — the same rule the room word
    * follows. */
-  unreadMention: (label: string, preview: string) =>
-    `${label}, new messages, you were mentioned, ${preview}`,
+  unreadMention: (label: string, count: number, preview: string) =>
+    `${label}, ${newMessages(count)}, you were mentioned, ${preview}`,
 
-  rowActions: 'Room actions',
+  rowActions: 'Chat actions',
+  closeActions: 'Close',
 
   // The two reversible row actions (tablestakes-8). Both are local, neither
   // is ever sent, and neither names a device.
   pin: 'Pin to the top',
   unpin: 'Unpin',
-  /** The pinned mark is a glyph in a 12pt gutter, so the WORD travels in the
-   * row's label — two channels, never the glyph alone. */
+  /** The pinned mark is an icon in a 12pt gutter, so the WORD travels in the
+   * row's label — two channels, never the icon alone. */
   pinnedSpoken: (label: string) => `${label}, pinned`,
   markUnread: 'Mark unread',
   markedUnread: 'Marked unread.',
@@ -135,68 +154,57 @@ const COPY = {
   draftPrefix: 'Draft',
   draftSpoken: (label: string, text: string) => `${label}, draft, ${text}`,
 
-  deleteChat: 'Delete room',
-  // The device is named in the
-  // platform's own words via the token, here and in the room copy below.
-  deleteConfirm: `Delete this room? The messages are only on this ${DEVICE_NOUN} — Tacendum has no copy to restore.`,
-  /**
-   * Deleting a conversation also deletes its 1:1 call log. State that
-   * consequence explicitly so a user does not expect calls to remain in
-   * Calls after their messages are erased. Keep it separate from the
-   * existing message-loss sentence and avoid an additional device noun.
-   */
-  deleteAlsoCalls: 'Your calls with them go too.',
+  // Deleting is local, so the action says where it happens. The device is
+  // named in the platform's own words via the token, here and in the group
+  // copy below.
+  deleteChat: `Delete chat from this ${DEVICE_NOUN}`,
+  // What goes is this device's copy, calls included (deleteChat removes the
+  // chat's 1:1 call records with its messages): the other person keeps theirs.
+  deleteConfirm: `Delete this chat and its calls from this ${DEVICE_NOUN}? Tacendum has no copy to restore. The other person keeps theirs.`,
   keep: 'Keep',
   delete: 'Delete',
-  deleted: 'Room deleted.',
-  deleteFailed: 'Tacendum couldn’t delete this room. Try again.',
+  deleted: 'Chat deleted.',
+  deleteFailed: 'Tacendum couldn’t delete this chat. Try again.',
 
-  // Rooms. Deleting a room is LOCAL — the
-  // room lives on for its other members — and the recreate rule is said
+  // Groups. Deleting a group is LOCAL — the
+  // group lives on for its other members — and the recreate rule is said
   // rather than hidden: the copy must not imply more was removed
   // than was.
-  newRoom: 'New group',
   roomFallbackName: 'Group',
-  deleteRoom: 'Delete room',
+  deleteRoom: `Delete group from this ${DEVICE_NOUN}`,
   roomDeleteConfirm:
-    `Delete this room from this ${DEVICE_NOUN}? Its messages here are only on this ` +
+    `Delete this group from this ${DEVICE_NOUN}? Its messages here are only on this ` +
     `${DEVICE_NOUN} — Tacendum has no copy to restore. The other members keep ` +
-    'theirs, and while the room stays active with you in it, it can return.',
-  /** The room's own second line. "here" rather than a device noun, and
-   * "The room's calls" rather than "your calls": a room-call leg belongs to
-   * the room, and deleteGroup takes the room's legs alone. */
-  roomDeleteAlsoCalls: 'The room’s calls here go too.',
-  roomDeleted: `Room deleted from this ${DEVICE_NOUN}.`,
+    'theirs, and while the group stays active with you in it, it can return.',
+  /** The group's own second line. "here" rather than a device noun, and
+   * "The group's calls" rather than "your calls": a group-call leg belongs
+   * to the group, and deleteGroup takes the group's legs alone. */
+  roomDeleteAlsoCalls: 'The group’s calls here go too.',
+  roomDeleted: `Group deleted from this ${DEVICE_NOUN}.`,
 
-  /** What VoiceOver hears for a room row. The walled-square mark is visual
+  /** What VoiceOver hears for a room row. The group's mark is visual
    * only, so the WORD travels in the label — a distinction that exists only
    * visually is not a distinction for everyone. */
   roomSpoken: (label: string) => `${label}, group`,
 
-  // No seat count: a conversation here is one other person or a room full
+  // No seat count: a conversation here is one other person or a group full
   // of them, and the empty state may not promise either.
-  emptyCaption: 'This seat is yours',
-  emptyRoom: 'A private space waiting for the people you invite',
-  emptyTitle: 'Nobody else is here yet',
-  loadFailed: 'Your Rooms couldn’t load.',
+  emptyTitle: 'No chats yet',
+  emptyBody: 'Scan someone’s QR code or share your ID to start a chat.',
+  showQr: 'Show my QR code',
+  hideQr: 'Hide my QR code',
+  loadFailed: 'Tacendum couldn’t load the chat list.',
   loadRetry: 'Retry',
-  stepOne: 'Send someone your ID.',
-  /** The new-chat screen offers scanning before typing, so the first-run
-   * instructions introduce those actions in the same order. */
-  stepTwo: 'Tap + to scan their code, or type their ID.',
-  /** Conversation actions live behind a long press or the row's ellipsis.
-   * Name the location without listing a subset of a drawer that can vary. */
-  actionsHint: 'The … beside a room holds what you can do with it.',
   copyId: 'Copy ID',
   shareId: 'Share ID',
   // Byte-identical to StartChatScreen.tsx — the same copy action must never
   // get two different sentences.
   copied:
-    'Copied. Paste it into a text — or read it out loud, four letters at a time.',
+    'Copied. Paste it into a message or read it aloud in groups of four characters.',
 } as const;
 
-/** Where a filter earns its space: below this, scanning the list is faster. */
-const FILTER_FROM = 8;
+/** The Search field is shown as soon as there is one chat to look through. */
+const FILTER_FROM = 1;
 
 /** The notify-requery coalescing window, the same 80ms the thread and the
  * app's ProfileWatcher hold: long enough to coalesce a draining backlog,
@@ -205,11 +213,22 @@ const FILTER_FROM = 8;
  * requeries). */
 const REFRESH_DEBOUNCE_MS = 80;
 
+/** The pin icon, sized to fit the gap between the name circle and the words. */
+const PIN_MARK_SIZE = 12;
+
+/** Past this the unread badge reads "99+"; the row's label keeps the exact
+ * number, as the Chats tab's badge does. */
+const UNREAD_BADGE_MAX = 99;
+
+function newMessages(count: number): string {
+  return count === 1 ? '1 new message' : `${count} new messages`;
+}
+
 /** How long the copy confirmation holds — StartChatScreen's own number. */
 const COPY_NOTICE_MS = 3000;
 
-/** The + button's geometry: where it floats and how big it is. The list's
- * bottom inset is derived from these, so the two cannot drift apart. */
+/** Android's round New chat button: where it floats and how big it is. The
+ * list's bottom inset is derived from these, so the two cannot drift apart. */
 const FAB_BOTTOM = 24;
 const FAB_SIZE = 56;
 
@@ -267,6 +286,47 @@ let offsetOwner: string | null = null;
 const inboundSeen = new Set<string>();
 
 /**
+ * Who wants the unread counts this list has just read: the Chats tab's
+ * count. Each listener is handed the very counts the list draws, in the
+ * same moment, so Mark unread, a delete and the list's own marks move the
+ * tab's number at once instead of at the next arrival. Only the listeners
+ * live here, never a count, so nothing outlives the workspace that is open.
+ */
+type UnreadListener = (counts: Record<string, number>) => void;
+const unreadListeners = new Set<UnreadListener>();
+
+function subscribeUnread(listener: UnreadListener): () => void {
+  unreadListeners.add(listener);
+  return () => {
+    unreadListeners.delete(listener);
+  };
+}
+
+/**
+ * The chat lists on glass, asked to read their marks again. A conversation
+ * writes its read mark when it opens and when it closes, and on a wide
+ * window this list stands beside it the whole time with no message arriving
+ * to wake it. So the conversation calls `refreshUnread` once its mark is
+ * written, and the refresh hands the new counts to the Chats tab as every
+ * refresh does. A mark that fails to write calls nothing, so the badge and
+ * the tab keep the count that is still true. `subscribeRead` is how a list
+ * joins, and how anything that shows the counts with no chat list beside
+ * the conversation (the rail beside Calls or Settings) can read them too.
+ */
+const unreadReaders = new Set<() => void>();
+
+function refreshUnread(): void {
+  for (const read of unreadReaders) read();
+}
+
+function subscribeRead(reader: () => void): () => void {
+  unreadReaders.add(reader);
+  return () => {
+    unreadReaders.delete(reader);
+  };
+}
+
+/**
  * Which step of a row's attached actions is showing. Blocking gets its own
  * step rather than borrowing `confirm`: the two confirmations say different
  * things, in different tones, and one of them is reversible.
@@ -302,10 +362,12 @@ const ConversationRow = React.memo(function ConversationRowBody({
   chat,
   room,
   unread,
+  unreadCount,
   mentioned,
   blocked,
   selected,
   menu,
+  deleting,
   draft,
   canMarkUnread,
   onOpen,
@@ -321,6 +383,9 @@ const ConversationRow = React.memo(function ConversationRowBody({
    * comes from here, never from the peer-profile columns a person fills. */
   room: db.GroupRow | undefined;
   unread: boolean;
+  /** How many messages arrived since this chat was last opened, from the
+   * same read as `unread`; the badge draws it. */
+  unreadCount: number;
   /** An unread message in this ROOM mentions me — WhatsApp's @ badge (the
    * mentions contract). Believed only alongside `room`: a 1:1 has one
    * possible addressee, so "mentioned" is not a fact its row can carry. */
@@ -337,6 +402,7 @@ const ConversationRow = React.memo(function ConversationRowBody({
   selected: boolean;
   /** Which step of this row's actions is showing, if any. */
   menu: RowMenu;
+  deleting: boolean;
   /** What is sitting unsent in this conversation's composer, if anything
    *. Undefined is the ordinary case; the preview line is
    * unchanged then. */
@@ -349,7 +415,7 @@ const ConversationRow = React.memo(function ConversationRowBody({
   canMarkUnread: boolean | undefined;
   onOpen: (peerId: string) => void;
   onMenu: (peerId: string, next: RowMenu) => void;
-  onDelete: (peerId: string) => Promise<boolean>;
+  onDelete: (peerId: string) => Promise<boolean | undefined> | undefined;
   onBlock: (peerId: string) => Promise<boolean>;
   onUnblock: (peerId: string) => Promise<boolean>;
   /** A moment, or null to unpin. */
@@ -357,7 +423,6 @@ const ConversationRow = React.memo(function ConversationRowBody({
   onMarkUnread: (peerId: string) => Promise<boolean>;
 }) {
   const t = useTheme();
-  const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   /** Kept apart from the delete pair: two failures must not borrow each
    * other's sentence. */
@@ -383,8 +448,8 @@ const ConversationRow = React.memo(function ConversationRowBody({
   // Sanitized at each step (the anchor's name is peer-chosen free
   // text like a card) because the wire schema's min(1) accepts a
   // whitespace-only anchor name, which personName would silently degrade to
-  // the room's id. The monogram may keep the ULID-tail path — that is
-  // deliberate.
+  // the room's id. The group's mark draws no letters, so it needs no
+  // fallback of its own.
   const label = room
     ? sanitizeDisplayName(chat.localName) ||
       sanitizeDisplayName(room.name) ||
@@ -401,13 +466,6 @@ const ConversationRow = React.memo(function ConversationRowBody({
   const spokenLabel = room
     ? label
     : spokenPersonName(chat.peerId, chat.displayName, chat.localName);
-  // A name I gave outranks the card they shared, so the disc and the line
-  // under it can never disagree about who this is — and a card that
-  // sanitizes away is not a name, exactly as personName drops it.
-  const named =
-    room !== undefined ||
-    (sanitizeDisplayName(chat.localName) ||
-      sanitizeDisplayName(chat.displayName)) !== '';
   const preview = previewLine(chat);
   /** Pinned is a moment on the row, not a flag: `listChats` orders by it, so
    * the row only has to SAY so. */
@@ -448,13 +506,13 @@ const ConversationRow = React.memo(function ConversationRowBody({
   })();
 
   const remove = () => {
-    setBusy(true);
+    const pending = onDelete(chat.peerId);
+    if (!pending) return;
     setFailed(false);
-    void onDelete(chat.peerId).then(ok => {
-      if (ok) return;
-      setBusy(false);
-      setFailed(true);
-    });
+    void pending.then(
+      ok => { if (ok === false) setFailed(true); },
+      () => setFailed(true),
+    );
   };
 
   /**
@@ -475,6 +533,9 @@ const ConversationRow = React.memo(function ConversationRowBody({
 
   return (
     <View>
+      {/* An ordinary tap opens the chat; a long press opens (and closes)
+          its actions, as in other messengers. Nothing else sits on the row,
+          so the name and the preview have its whole width. */}
       <Pressable
         onPress={() => onOpen(chat.peerId)}
         onLongPress={() =>
@@ -520,6 +581,7 @@ const ConversationRow = React.memo(function ConversationRowBody({
                   ? COPY.unreadMention
                   : COPY.unread)(
                   spokenTitle,
+                  unreadCount,
                   showDraft ? `${COPY.draftPrefix}, ${draftLine}` : preview,
                 ),
               }
@@ -542,6 +604,7 @@ const ConversationRow = React.memo(function ConversationRowBody({
           {
             minHeight: t.layout.chatRowHeight,
             paddingHorizontal: t.layout.gutter,
+            paddingVertical: t.space.s4,
             // The selected wash is the pressed wash held: the open
             // conversation reads as "this one", in the same ink a press
             // already taught. In compact `selected` is always false and this
@@ -551,11 +614,10 @@ const ConversationRow = React.memo(function ConversationRowBody({
           },
         ]}
       >
-        {/* A person is a circle; a room is the Quiet Room's walled square
-            with a doorway (RoomMark). The monogram mechanism inside is
-            the initials of the room's name, or the ULID's tail when it
-            has none — but the SHAPE is the signal: in a list mixing both,
-            room-ness must not depend on reading the name. */}
+        {/* A person's circle carries initials; a room's carries the people
+            icon (RoomMark), in the colour its ID picks. The ICON is the
+            signal: in a list mixing both, room-ness must not depend on
+            reading the name. */}
         {room ? (
           <RoomMark
             roomId={chat.peerId}
@@ -571,46 +633,43 @@ const ConversationRow = React.memo(function ConversationRowBody({
             size={t.layout.avatar.row}
           />
         )}
-        {/* The marker lives in the gap that already exists, so the name column
-            never shifts between a read and an unread row. */}
-        <View style={styles.rowGap}>
-          {unread ? (
-            <View
-              style={[
-                styles.unreadMark,
-                {
-                  borderRadius: t.radius.tail,
-                  backgroundColor: t.color.pine,
-                },
-              ]}
-            />
-          ) : pinned ? (
-            /* The pinned mark, in the column the unread dot already owns —
-               so the name never shifts, and the two can never collide. News
-               outranks placement: an arrival is about somebody else, a pin
-               is my own filing, so it is drawn in the muted ink: forest in
-               this column means unread. Frozen against Dynamic Type and
-               hidden from assistive tech, the "…" precedent below: the row
-               is ONE element and the WORD rides its label. */
-            <Text
+        {/* The gap beside the circle holds the pinned mark, so the name
+            column never shifts between a pinned and an unpinned row. The
+            words start at the lists' text inset (layout.separatorInset),
+            where the Calls list's words start too. No line is drawn under
+            the row: rows are parted by their height and their circles. */}
+        <View
+          style={[
+            styles.rowGap,
+            {
+              width:
+                t.layout.separatorInset - t.layout.gutter - t.layout.avatar.row,
+            },
+          ]}
+        >
+          {pinned ? (
+            /* A pin is my own filing, so it is drawn in the muted ink; news
+               has its own badge at the other end of the row. The icon is
+               frozen against Dynamic Type and hidden from assistive tech:
+               the row is ONE element and the WORD rides its label. */
+            <Icon
+              name="pin-outline"
+              size={PIN_MARK_SIZE}
+              color={t.color.inkMuted}
               allowFontScaling={false}
-              accessibilityElementsHidden
-              importantForAccessibility="no-hide-descendants"
               testID={`pin-mark-${chat.peerId}`}
-              style={[styles.pinMark, { color: t.color.inkMuted }]}
-            >
-              ▲
-            </Text>
+            />
           ) : null}
         </View>
         <View style={styles.rowBody}>
           <View style={styles.rowTopLine}>
             {/* Nobody is given a fabricated name: without a shared or local one
-                the person is their id, set in the utility face that says so. */}
+                the person is the tail of their ID, in the same face as any
+                name, as New chat shows them. */}
             <Text
               numberOfLines={1}
               style={[
-                named ? t.type.rowTitle : t.type.utilityData,
+                t.type.rowTitle,
                 styles.rowName,
                 { color: t.color.inkStrong },
               ]}
@@ -622,12 +681,16 @@ const ConversationRow = React.memo(function ConversationRowBody({
                 never moves again tells the row's owner the person went quiet,
                 when in fact this device is discarding what they send; the
                 word that replaces it is the reason the clock stopped. Same
-                face, same column, so the 72pt row does not move. */}
+                face, same column, so the row does not move. */}
+            {/* The time is a label beside the name, not body text: it stops
+                growing at 1.6x, so at the largest sizes the name keeps the
+                width and is not cut to a few letters. */}
             {blocked ? (
               <Text
                 numberOfLines={1}
+                maxFontSizeMultiplier={1.6}
                 style={[
-                  t.type.timeStatus,
+                  t.type.rowMeta,
                   styles.rowTime,
                   { color: t.color.inkMuted },
                 ]}
@@ -636,25 +699,30 @@ const ConversationRow = React.memo(function ConversationRowBody({
               </Text>
             ) : chat.lastMessageAt !== null ? (
               <Text
+                numberOfLines={1}
+                maxFontSizeMultiplier={1.6}
                 style={[
-                  t.type.timeStatus,
+                  t.type.rowMeta,
                   styles.rowTime,
-                  { color: t.color.inkMuted },
+                  // The time of a chat with news is in the accent, a second
+                  // channel beside the badge under it.
+                  { color: unread ? t.color.pine : t.color.inkMuted },
                 ]}
               >
                 {timeLabel(chat.lastMessageAt)}
               </Text>
             ) : null}
           </View>
-          {/* Two channels for "new", never colour alone: the marker above and
-              the preview's own weight. No count is ever rendered. */}
-          <View style={styles.rowPreviewLine}>
+          {/* Two channels for "new", never colour alone: the badge at the
+              end of this line, and the preview in the strong ink where a read
+              chat's is muted. */}
+          <View style={[styles.rowPreviewLine, { marginTop: t.space.s1 }]}>
             <Text
               numberOfLines={1}
               style={[
-                unread ? t.type.compactStrong : t.type.compactBody,
+                t.type.secondary,
                 styles.rowPreview,
-                { color: unread ? t.color.inkBody : t.color.inkMuted },
+                { color: unread ? t.color.inkStrong : t.color.inkMuted },
               ]}
             >
               {/* The conventional shape, and the reason the drafts table was
@@ -686,136 +754,144 @@ const ConversationRow = React.memo(function ConversationRowBody({
                   {
                     backgroundColor: 'transparent',
                     borderColor: t.color.pineLine,
-                    borderRadius: t.radius.tail,
+                    borderRadius: t.radius.circle,
+                    minWidth: t.type.tabBadge.lineHeight,
+                    minHeight: t.type.tabBadge.lineHeight,
+                    paddingHorizontal: t.space.s2,
                   },
                 ]}
               >
-                <Text style={[t.type.compactStrong, { color: t.color.pine }]}>
+                <Text style={[t.type.tabBadge, { color: t.color.pine }]}>
                   @
+                </Text>
+              </View>
+            ) : null}
+            {/* Where people look for it: at the right, under the time, a
+                pill in the accent carrying how many arrived since the chat
+                was last opened. Drawn, not spoken: the row's label says the
+                number. */}
+            {unread ? (
+              <View
+                testID={`unread-badge-${chat.peerId}`}
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+                style={[
+                  styles.unreadBadge,
+                  {
+                    backgroundColor: t.color.pine,
+                    borderRadius: t.radius.circle,
+                    paddingHorizontal: t.space.s3,
+                    minWidth: t.type.tabBadge.lineHeight,
+                    minHeight: t.type.tabBadge.lineHeight,
+                  },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  maxFontSizeMultiplier={1.6}
+                  style={[t.type.tabBadge, { color: t.color.onPine }]}
+                >
+                  {unreadCount > UNREAD_BADGE_MAX
+                    ? `${UNREAD_BADGE_MAX}+`
+                    : String(unreadCount)}
                 </Text>
               </View>
             ) : null}
           </View>
         </View>
-        {/* The visible door to Block and Delete: a long press and the
-            VoiceOver rotor action reached
-            the drawer, and nothing on screen said so. A 44pt target at the
-            row's trailing edge opens — and closes — the same drawer. Hidden
-            from VoiceOver on purpose: the row is ONE element whose rotor
-            action already reaches the drawer, and a glyph read out as
-            "ellipsis" after every preview would be noise, not a door. */}
-        <Pressable
-          onPress={() =>
-            onMenu(chat.peerId, menu === 'none' ? 'actions' : 'none')
-          }
-          accessibilityElementsHidden
-          importantForAccessibility="no-hide-descendants"
-          testID={`chat-more-${chat.peerId}`}
-          style={({ pressed }) => [
-            styles.rowMore,
-            {
-              width: t.layout.touchTarget,
-              minHeight: t.layout.touchTarget,
-              borderRadius: t.radius.circle,
-              backgroundColor: pressed ? t.color.pineWash : 'transparent',
-            },
-          ]}
-        >
-          <Text
-            allowFontScaling={false}
-            style={[
-              t.type.iconGlyph,
-              { color: menu === 'none' ? t.color.inkMuted : t.color.pine },
-            ]}
-          >
-            …
-          </Text>
-        </Pressable>
       </Pressable>
 
+      {/* The actions are a grouped list under the row: the filing actions
+          in one cell, Delete in a cell of its own, Close in the last. */}
       {menu === 'actions' ? (
         <View
           testID={`chat-drawer-${chat.peerId}`}
           style={[
             styles.rowDrawer,
-            {
-              backgroundColor: t.color.paperLayer,
-              borderColor: t.color.lineSoft,
-              borderTopWidth: t.hairline,
-              borderBottomWidth: t.hairline,
-            },
+            groupedList(t),
+            { paddingVertical: t.space.s4, gap: t.space.s4 },
           ]}
         >
           {blocked ? (
             <>
-              {/* PIN LIVES IN BOTH DRAWERS, and it has to. `listChats`
-                  orders pinned rows first whatever else is true of them, so
-                  a conversation you pinned and then blocked sits at the top
-                  of your home screen permanently — and every other route
-                  back is unblock, unpin, block again. Same control, same
-                  testID, same label as the unblocked branch; it leads here
-                  because "reversible above irreversible" has only one
-                  irreversible thing left to be above, and unblocking is the
-                  subject of this drawer, not its filing. */}
-              <Pressable
-                onPress={() =>
-                  void onPin(chat.peerId, pinned ? null : Date.now())
-                }
-                accessibilityRole="button"
-                accessibilityLabel={pinned ? COPY.unpin : COPY.pin}
-                testID={`chat-${pinned ? 'unpin' : 'pin'}-${chat.peerId}`}
-                style={({ pressed }) => [
-                  styles.rowDrawerAction,
-                  {
-                    minHeight: t.layout.touchTarget,
-                    paddingHorizontal: t.layout.gutter,
-                    backgroundColor: pressed ? t.color.pineWash : 'transparent',
-                  },
-                ]}
-              >
-                <Text
-                  style={[t.type.compactStrong, { color: t.color.inkStrong }]}
-                >
-                  {pinned ? COPY.unpin : COPY.pin}
-                </Text>
-              </Pressable>
-              <Pressable
-                onPress={() => runBlockWrite(onUnblock)}
-                disabled={blockBusy}
-                accessibilityRole="button"
-                accessibilityLabel={BLOCK.unblock}
-                accessibilityState={{ disabled: blockBusy }}
-                testID={`chat-unblock-${chat.peerId}`}
-                style={({ pressed }) => [
-                  styles.rowDrawerAction,
-                  {
-                    minHeight: t.layout.touchTarget,
-                    paddingHorizontal: t.layout.gutter,
-                    backgroundColor: pressed ? t.color.pineWash : 'transparent',
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    t.type.compactStrong,
-                    {
-                      color: blockBusy ? t.color.inkMuted : t.color.inkStrong,
-                    },
+              <View style={groupedCell(t)}>
+                {/* PIN LIVES IN BOTH DRAWERS, and it has to. `listChats`
+                    orders pinned rows first whatever else is true of them, so
+                    a conversation you pinned and then blocked sits at the top
+                    of your home screen permanently — and every other route
+                    back is unblock, unpin, block again. Same control, same
+                    testID, same label as the unblocked branch; it leads here
+                    because "reversible above irreversible" has only one
+                    irreversible thing left to be above, and unblocking is the
+                    subject of this drawer, not its filing. */}
+                <Pressable
+                  onPress={() =>
+                    void onPin(chat.peerId, pinned ? null : Date.now())
+                  }
+                  accessibilityRole="button"
+                  accessibilityLabel={pinned ? COPY.unpin : COPY.pin}
+                  testID={`chat-${pinned ? 'unpin' : 'pin'}-${chat.peerId}`}
+                  style={({ pressed }) => [
+                    groupedRow(t),
+                    pressed && { backgroundColor: t.color.pineWash },
                   ]}
                 >
-                  {BLOCK.unblock}
-                </Text>
-              </Pressable>
+                  <View style={groupedRowLeading(t)}>
+                    <Icon
+                      name="pin-outline"
+                      size={t.layout.icon.row}
+                      color={t.color.pine}
+                    />
+                  </View>
+                  <View style={groupedRowBody(t, true)}>
+                    <Text style={[t.type.body, { color: t.color.inkStrong }]}>
+                      {pinned ? COPY.unpin : COPY.pin}
+                    </Text>
+                  </View>
+                </Pressable>
+                <Pressable
+                  onPress={() => runBlockWrite(onUnblock)}
+                  disabled={blockBusy}
+                  accessibilityRole="button"
+                  accessibilityLabel={BLOCK.unblock}
+                  accessibilityState={{ disabled: blockBusy }}
+                  testID={`chat-unblock-${chat.peerId}`}
+                  style={({ pressed }) => [
+                    groupedRow(t),
+                    pressed && { backgroundColor: t.color.pineWash },
+                  ]}
+                >
+                  <View style={groupedRowLeading(t)}>
+                    <Icon
+                      name="hand-left-outline"
+                      size={t.layout.icon.row}
+                      color={blockBusy ? t.color.inkMuted : t.color.pine}
+                    />
+                  </View>
+                  <View style={groupedRowBody(t, false)}>
+                    <Text
+                      style={[
+                        t.type.body,
+                        {
+                          color: blockBusy ? t.color.inkMuted : t.color.inkStrong,
+                        },
+                      ]}
+                    >
+                      {BLOCK.unblock}
+                    </Text>
+                  </View>
+                </Pressable>
+              </View>
               {/* No Delete row while blocked, deliberately. `blocked_peers` is
                   its own table so deleting a conversation cannot silently
                   unblock the person it was with — which means deleting here
-                  would leave a live block with no surface left to reverse it. */}
+                  would leave a live block with no surface left to reverse it.
+                  The note under the cell starts where the words in it do. */}
               <Text
                 style={[
                   t.type.compactBody,
-                  styles.rowDrawerNote,
                   {
-                    paddingHorizontal: t.layout.gutter,
+                    paddingHorizontal: t.space.s9,
                     color: t.color.inkMuted,
                   },
                 ]}
@@ -839,243 +915,287 @@ const ConversationRow = React.memo(function ConversationRowBody({
                   and what it says, and both are undone by doing them again
                   (tablestakes-8). Neither is ever sent — the person pinned
                   is never told. */}
-              <Pressable
-                onPress={() =>
-                  void onPin(chat.peerId, pinned ? null : Date.now())
-                }
-                accessibilityRole="button"
-                accessibilityLabel={pinned ? COPY.unpin : COPY.pin}
-                testID={`chat-${pinned ? 'unpin' : 'pin'}-${chat.peerId}`}
-                style={({ pressed }) => [
-                  styles.rowDrawerAction,
-                  {
-                    minHeight: t.layout.touchTarget,
-                    paddingHorizontal: t.layout.gutter,
-                    backgroundColor: pressed ? t.color.pineWash : 'transparent',
-                  },
-                ]}
-              >
-                <Text
-                  style={[t.type.compactStrong, { color: t.color.inkStrong }]}
-                >
-                  {pinned ? COPY.unpin : COPY.pin}
-                </Text>
-              </Pressable>
-              {/* WITHHELD, never greyed: with nothing inbound there is
-                  nothing to roll the clock back to, and a control that does
-                  nothing is the same defect as one that claims something.
-                  While the answer is still on its way the SPACE is held
-                  instead (see `heldUnreadSlot`), so Block and Delete never
-                  move under a finger already travelling to them. */}
-              {canMarkUnread === true ? (
+              <View style={groupedCell(t)}>
                 <Pressable
-                  onPress={() => void onMarkUnread(chat.peerId)}
+                  onPress={() =>
+                    void onPin(chat.peerId, pinned ? null : Date.now())
+                  }
                   accessibilityRole="button"
-                  accessibilityLabel={COPY.markUnread}
-                  testID={`chat-markunread-${chat.peerId}`}
+                  accessibilityLabel={pinned ? COPY.unpin : COPY.pin}
+                  testID={`chat-${pinned ? 'unpin' : 'pin'}-${chat.peerId}`}
                   style={({ pressed }) => [
-                    styles.rowDrawerAction,
-                    {
-                      minHeight: t.layout.touchTarget,
-                      paddingHorizontal: t.layout.gutter,
-                      backgroundColor: pressed
-                        ? t.color.pineWash
-                        : 'transparent',
-                    },
+                    groupedRow(t),
+                    pressed && { backgroundColor: t.color.pineWash },
                   ]}
                 >
-                  <Text
-                    style={[t.type.compactStrong, { color: t.color.inkStrong }]}
-                  >
-                    {COPY.markUnread}
-                  </Text>
+                  <View style={groupedRowLeading(t)}>
+                    <Icon
+                      name="pin-outline"
+                      size={t.layout.icon.row}
+                      color={t.color.pine}
+                    />
+                  </View>
+                  <View style={groupedRowBody(t, true)}>
+                    <Text style={[t.type.body, { color: t.color.inkStrong }]}>
+                      {pinned ? COPY.unpin : COPY.pin}
+                    </Text>
+                  </View>
                 </Pressable>
-              ) : heldUnreadSlot.current ? (
-                <View
-                  testID={`chat-markunread-hold-${chat.peerId}`}
-                  accessibilityElementsHidden
-                  importantForAccessibility="no-hide-descendants"
-                  style={{ minHeight: t.layout.touchTarget }}
-                />
-              ) : null}
-              {/* Blocking is protective, not destructive, so it takes the
-                  pine wash: two stacked red rows read as one
-                  undifferentiated hazard. A ROOM offers no Block at all —
-                  blocking a room is not a thing ; a member is blocked
-                  from their own conversation, and leaving is the room-shaped
-                  act. */}
-              {room === undefined ? (
+                {/* WITHHELD, never greyed: with nothing inbound there is
+                    nothing to roll the clock back to, and a control that does
+                    nothing is the same defect as one that claims something.
+                    While the answer is still on its way the SPACE is held
+                    instead (see `heldUnreadSlot`), so Block and Delete never
+                    move under a finger already travelling to them. */}
+                {canMarkUnread === true ? (
+                  <Pressable
+                    onPress={() => void onMarkUnread(chat.peerId)}
+                    accessibilityRole="button"
+                    accessibilityLabel={COPY.markUnread}
+                    testID={`chat-markunread-${chat.peerId}`}
+                    style={({ pressed }) => [
+                      groupedRow(t),
+                      pressed && { backgroundColor: t.color.pineWash },
+                    ]}
+                  >
+                    <View style={groupedRowLeading(t)}>
+                      <Icon
+                        name="chatbubble-outline"
+                        size={t.layout.icon.row}
+                        color={t.color.pine}
+                      />
+                    </View>
+                    <View style={groupedRowBody(t, false)}>
+                      <Text style={[t.type.body, { color: t.color.inkStrong }]}>
+                        {COPY.markUnread}
+                      </Text>
+                    </View>
+                  </Pressable>
+                ) : heldUnreadSlot.current ? (
+                  // Exactly a row's height, so nothing under it moves when the
+                  // answer lands.
+                  <View
+                    testID={`chat-markunread-hold-${chat.peerId}`}
+                    accessibilityElementsHidden
+                    importantForAccessibility="no-hide-descendants"
+                    style={{ minHeight: groupedRow(t).minHeight }}
+                  />
+                ) : null}
+                {/* Blocking is protective, not destructive, so it takes the
+                    pine wash: two stacked red rows read as one
+                    undifferentiated hazard. A ROOM offers no Block at all —
+                    blocking a room is not a thing ; a member is blocked
+                    from their own conversation, and leaving is the room-shaped
+                    act. */}
+                {room === undefined ? (
+                  <Pressable
+                    onPress={() => onMenu(chat.peerId, 'blockConfirm')}
+                    accessibilityRole="button"
+                    accessibilityLabel={BLOCK.action}
+                    testID={`chat-block-${chat.peerId}`}
+                    style={({ pressed }) => [
+                      groupedRow(t),
+                      pressed && { backgroundColor: t.color.pineWash },
+                    ]}
+                  >
+                    <View style={groupedRowLeading(t)}>
+                      <Icon
+                        name="hand-left-outline"
+                        size={t.layout.icon.row}
+                        color={t.color.pine}
+                      />
+                    </View>
+                    <View style={groupedRowBody(t, false)}>
+                      <Text style={[t.type.body, { color: t.color.inkStrong }]}>
+                        {BLOCK.action}
+                      </Text>
+                    </View>
+                  </Pressable>
+                ) : null}
+              </View>
+              {/* The one destructive action, in a cell of its own. */}
+              <View style={groupedCell(t)}>
                 <Pressable
-                  onPress={() => onMenu(chat.peerId, 'blockConfirm')}
+                  onPress={() => onMenu(chat.peerId, 'confirm')}
                   accessibilityRole="button"
-                  accessibilityLabel={BLOCK.action}
-                  testID={`chat-block-${chat.peerId}`}
+                  accessibilityLabel={room ? COPY.deleteRoom : COPY.deleteChat}
+                  testID={`chat-delete-${chat.peerId}`}
                   style={({ pressed }) => [
-                    styles.rowDrawerAction,
-                    {
-                      minHeight: t.layout.touchTarget,
-                      paddingHorizontal: t.layout.gutter,
-                      backgroundColor: pressed
-                        ? t.color.pineWash
-                        : 'transparent',
-                    },
+                    groupedRow(t),
+                    pressed && { backgroundColor: t.color.dangerWash },
                   ]}
                 >
-                  <Text
-                    style={[t.type.compactStrong, { color: t.color.inkStrong }]}
-                  >
-                    {BLOCK.action}
-                  </Text>
+                  <View style={groupedRowLeading(t)}>
+                    <Icon
+                      name="trash-outline"
+                      size={t.layout.icon.row}
+                      color={t.color.danger}
+                    />
+                  </View>
+                  <View style={groupedRowBody(t, true)}>
+                    <Text style={[t.type.body, { color: t.color.danger }]}>
+                      {room ? COPY.deleteRoom : COPY.deleteChat}
+                    </Text>
+                  </View>
                 </Pressable>
-              ) : null}
-              <Pressable
-                onPress={() => onMenu(chat.peerId, 'confirm')}
-                accessibilityRole="button"
-                accessibilityLabel={room ? COPY.deleteRoom : COPY.deleteChat}
-                testID={`chat-delete-${chat.peerId}`}
-                style={({ pressed }) => [
-                  styles.rowDrawerAction,
-                  {
-                    minHeight: t.layout.touchTarget,
-                    paddingHorizontal: t.layout.gutter,
-                    backgroundColor: pressed
-                      ? t.color.dangerWash
-                      : 'transparent',
-                  },
-                ]}
-              >
-                <Text style={[t.type.compactStrong, { color: t.color.danger }]}>
-                  {room ? COPY.deleteRoom : COPY.deleteChat}
-                </Text>
-              </Pressable>
+              </View>
             </>
           )}
+          {/* The way out that a long press again, or Back on Android, also
+              gives: here for everyone who does not know those. Last, in a
+              cell of its own, as an action sheet's Cancel is. */}
+          <View style={groupedCell(t)}>
+            <Pressable
+              onPress={() => onMenu(chat.peerId, 'none')}
+              accessibilityRole="button"
+              accessibilityLabel={COPY.closeActions}
+              testID={`chat-drawer-close-${chat.peerId}`}
+              style={({ pressed }) => [
+                groupedRow(t),
+                pressed && { backgroundColor: t.color.pineWash },
+              ]}
+            >
+              <View style={groupedRowLeading(t)}>
+                <Icon name="close" size={t.layout.icon.row} color={t.color.pine} />
+              </View>
+              <View style={groupedRowBody(t, true)}>
+                <Text style={[t.type.body, { color: t.color.inkStrong }]}>
+                  {COPY.closeActions}
+                </Text>
+              </View>
+            </Pressable>
+          </View>
         </View>
       ) : null}
 
       {menu === 'blockConfirm' ? (
-        // Paper and a slate rule, never the danger rule: this is the person's
-        // own settled decision, not an alarm about something gone wrong.
-        <View
-          accessibilityRole="alert"
-          accessibilityLiveRegion="polite"
-          testID={`chat-block-panel-${chat.peerId}`}
-          style={[
-            styles.rowConfirm,
-            {
-              backgroundColor: t.color.paperLayer,
-              borderLeftColor: t.color.warningMark,
-            },
-          ]}
-        >
-          <Text style={[t.type.compactStrong, { color: t.color.inkStrong }]}>
-            {BLOCK.confirmQuestion}
-          </Text>
-          <Text
-            style={[
-              t.type.compactBody,
-              styles.rowConfirmBody,
-              { color: t.color.inkBody },
-            ]}
+        // A cell of the grouped list the actions stood in, with the slate
+        // outlined button, never the danger one: this is the person's own
+        // settled decision, not an alarm about something gone wrong.
+        <View style={[groupedList(t), { paddingVertical: t.space.s4 }]}>
+          <View
+            accessibilityRole="alert"
+            accessibilityLiveRegion="polite"
+            testID={`chat-block-panel-${chat.peerId}`}
+            style={[groupedCell(t), { padding: t.space.s6 }]}
           >
-            {BLOCK.confirmBody}
-          </Text>
-          <View style={styles.confirmActions}>
-            <TextAction
-              label={BLOCK.cancel}
-              // Leaving the confirmation takes its failure notice with it —
-              // the step-change effect above clears it on the way out.
-              onPress={() => onMenu(chat.peerId, 'none')}
-              disabled={blockBusy}
-              testID={`chat-block-cancel-${chat.peerId}`}
-            />
-            {/* The kit's outlined button in its warning tone:
-                slate, never red — a block is the person's own settled
-                decision, not an alarm. */}
-            <OutlineButton
-              label={BLOCK.confirm}
-              tone="warning"
-              size="compact"
-              onPress={() => runBlockWrite(onBlock)}
-              disabled={blockBusy}
-              testID={`chat-block-confirm-${chat.peerId}`}
-              style={styles.confirmDelete}
-            />
+            <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
+              {BLOCK.confirmQuestion}
+            </Text>
+            <Text
+              style={[
+                t.type.body,
+                styles.rowConfirmBody,
+                { color: t.color.inkBody },
+              ]}
+            >
+              {BLOCK.confirmBody}
+            </Text>
+            <View style={styles.confirmActions}>
+              <TextAction
+                label={BLOCK.cancel}
+                // Leaving the confirmation takes its failure notice with it —
+                // the step-change effect above clears it on the way out.
+                onPress={() => onMenu(chat.peerId, 'none')}
+                disabled={blockBusy}
+                testID={`chat-block-cancel-${chat.peerId}`}
+              />
+              {/* The kit's outlined button in its warning tone:
+                  slate, never red — a block is the person's own settled
+                  decision, not an alarm. */}
+              <OutlineButton
+                label={BLOCK.confirm}
+                tone="warning"
+                size="compact"
+                onPress={() => runBlockWrite(onBlock)}
+                disabled={blockBusy}
+                testID={`chat-block-confirm-${chat.peerId}`}
+                style={styles.confirmDelete}
+              />
+            </View>
+            {blockFailed ? (
+              <InlineError
+                message={BLOCK.failed}
+                testID={`chat-block-error-${chat.peerId}`}
+                // A sheet on the panel, like every nested error in this row.
+                surface={t.color.paperSheet}
+              />
+            ) : null}
           </View>
-          {blockFailed ? (
-            <InlineError
-              message={BLOCK.failed}
-              testID={`chat-block-error-${chat.peerId}`}
-              // A sheet on the panel, like every nested error in this row.
-              surface={t.color.paperSheet}
-            />
-          ) : null}
         </View>
       ) : null}
 
       {menu === 'confirm' ? (
-        <View
-          style={[
-            styles.rowConfirm,
-            {
-              backgroundColor: t.color.paperLayer,
-              borderLeftColor: t.color.danger,
-            },
-          ]}
-        >
-          {/* Deleting is final and local, and the copy must not imply it stops
-              them reaching you: an inbound message recreates the row. The
-              room variant says the room-shaped truths — other members keep
-              their copies, and a live room you are still in can return
-              (the recreate rule, stated rather than discovered). */}
-          <Text style={[t.type.compactBody, { color: t.color.inkBody }]}>
-            {room ? COPY.roomDeleteConfirm : COPY.deleteConfirm}
-          </Text>
-          {/* What the delete also takes, said rather than
-              discovered later in Calls. A second line, because the sentence
-              above is anchored in the copy inventory. */}
-          <Text
-            testID={`chat-delete-calls-${chat.peerId}`}
-            style={[
-              t.type.compactBody,
-              styles.rowConfirmAlso,
-              { color: t.color.inkBody },
-            ]}
-          >
-            {room ? COPY.roomDeleteAlsoCalls : COPY.deleteAlsoCalls}
-          </Text>
-          <View style={styles.confirmActions}>
-            <TextAction
-              label={COPY.keep}
-              onPress={() => onMenu(chat.peerId, 'none')}
-              disabled={busy}
-              testID={`chat-keep-${chat.peerId}`}
-            />
-            <OutlineButton
-              label={COPY.delete}
-              tone="danger"
-              size="compact"
-              onPress={remove}
-              disabled={busy}
-              testID={`chat-delete-confirm-${chat.peerId}`}
-              style={styles.confirmDelete}
-            />
+        <View style={[groupedList(t), { paddingVertical: t.space.s4 }]}>
+          <View style={[groupedCell(t), { padding: t.space.s6 }]}>
+            {/* Deleting is final and local, and the copy must not imply it stops
+                them reaching you: an inbound message recreates the row. The
+                room variant says the room-shaped truths — other members keep
+                their copies, and a live room you are still in can return
+                (the recreate rule, stated rather than discovered). */}
+            <Text style={[t.type.body, { color: t.color.inkBody }]}>
+              {room ? COPY.roomDeleteConfirm : COPY.deleteConfirm}
+            </Text>
+            {/* A group's calls go too, said rather than discovered later in
+                Calls: a second line, because the group's question is anchored
+                in the copy inventory. A person's question names the calls
+                itself, so it has no second line. */}
+            {room ? (
+              <Text
+                testID={`chat-delete-calls-${chat.peerId}`}
+                style={[
+                  t.type.body,
+                  styles.rowConfirmAlso,
+                  { color: t.color.inkBody },
+                ]}
+              >
+                {COPY.roomDeleteAlsoCalls}
+              </Text>
+            ) : null}
+            <View style={styles.confirmActions}>
+              <TextAction
+                label={COPY.keep}
+                onPress={() => onMenu(chat.peerId, 'none')}
+                disabled={deleting}
+                testID={`chat-keep-${chat.peerId}`}
+              />
+              <OutlineButton
+                label={COPY.delete}
+                tone="danger"
+                size="compact"
+                onPress={remove}
+                disabled={deleting}
+                testID={`chat-delete-confirm-${chat.peerId}`}
+                style={styles.confirmDelete}
+              />
+            </View>
+            {failed ? (
+              <InlineError
+                message={COPY.deleteFailed}
+                testID={`chat-delete-error-${chat.peerId}`}
+                // A sheet on the panel, like every nested error in this row.
+                surface={t.color.paperSheet}
+              />
+            ) : null}
           </View>
-          {failed ? (
-            <InlineError
-              message={COPY.deleteFailed}
-              testID={`chat-delete-error-${chat.peerId}`}
-              // A sheet on the panel, like every nested error in this row.
-              surface={t.color.paperSheet}
-            />
-          ) : null}
         </View>
       ) : null}
     </View>
   );
 });
 
-/** Filter over rows already on this device. No lookup, so never "search". */
+/**
+ * Search over the chats already on this device. Called Search because that
+ * is the word people know; it is still a filter. It matches the private
+ * nickname, the shared name, a group's name and a run of the ID, exactly as
+ * the list always has, and it sends nothing anywhere: no request is made,
+ * so nothing outside this device learns what was typed.
+ *
+ * The shared search field: the Surface fill with no outline, at the gutters
+ * under the title. The box is the search field's height; the input and the
+ * clear control keep 44-point targets by reaching past its top and bottom,
+ * so the box does not grow when text appears.
+ */
 function FilterField({
   value,
   onChange,
@@ -1084,67 +1204,88 @@ function FilterField({
   onChange: (next: string) => void;
 }) {
   const t = useTheme();
-  const [focused, setFocused] = useState(false);
+  const glyph = searchGlyph(t);
+  const reach = -(t.layout.touchTarget - t.layout.searchHeight) / 2;
   return (
     <View style={[styles.filterWrap, { paddingHorizontal: t.layout.gutter }]}>
-      <TextInput
-        value={value}
-        onChangeText={onChange}
-        onFocus={() => setFocused(true)}
-        onBlur={() => setFocused(false)}
-        placeholder={COPY.filterLabel}
-        placeholderTextColor={t.color.inkMuted}
-        keyboardAppearance={t.scheme}
-        selectionColor={t.color.pine}
-        cursorColor={t.color.pine}
-        accessibilityLabel={COPY.filterLabel}
-        autoCapitalize="none"
-        autoCorrect={false}
-        clearButtonMode="while-editing"
-        testID="chat-filter"
-        style={[
-          t.type.input,
-          styles.filterInput,
-          {
-            minHeight: t.layout.touchTarget,
-            borderRadius: t.radius.button,
-            backgroundColor: t.color.paperSheet,
-            color: t.color.inkStrong,
-            borderWidth: focused ? 2 : 1,
-            borderColor: focused ? t.color.pine : t.color.lineField,
-          },
-        ]}
-      />
+      <View style={searchField(t)}>
+        <Icon {...glyph} />
+        <TextInput
+          value={value}
+          onChangeText={onChange}
+          placeholder={COPY.searchPlaceholder}
+          placeholderTextColor={placeholderColor(t)}
+          keyboardAppearance={t.scheme}
+          selectionColor={t.color.pine}
+          cursorColor={t.color.pine}
+          accessibilityLabel={COPY.searchLabel}
+          autoCapitalize="none"
+          autoCorrect={false}
+          testID="chat-filter"
+          style={[
+            searchInput(t),
+            { minHeight: t.layout.touchTarget, marginVertical: reach },
+          ]}
+        />
+        {/* One clear control on both platforms, so iOS's own is not added. */}
+        {value !== '' ? (
+          <Pressable
+            onPress={() => onChange('')}
+            accessibilityRole="button"
+            accessibilityLabel={COPY.searchClear}
+            testID="chat-filter-clear"
+            style={({ pressed }) => [
+              styles.filterClear,
+              {
+                width: t.layout.touchTarget,
+                height: t.layout.touchTarget,
+                marginVertical: reach,
+                // The glyph sits as far in from the end as the search glyph
+                // does from the start.
+                marginRight: -(t.layout.touchTarget - glyph.size) / 2,
+                borderRadius: t.radius.circle,
+                backgroundColor: pressed ? t.color.pineWash : 'transparent',
+              },
+            ]}
+          >
+            <Icon name="close-circle" size={glyph.size} color={glyph.color} />
+          </Pressable>
+        ) : null}
+      </View>
     </View>
   );
 }
 
 /**
- * The only way to reach someone new, and the only way out of this device.
- * Permanent furniture with no conversations (it IS the screen's job then), a
- * scrolling header once there are — never hidden behind a chevron either way.
- */
-/**
- * Zero conversations. The panel above teaches how to reach someone; this
- * teaches the half that actually blocks people — they need your id too.
+ * Zero chats: what the list is for, and the two ways to start one — New chat
+ * reaches someone else; Show my QR code lets someone reach you, because with
+ * no directory they need your ID too. The QR code, the ID written in groups
+ * of four, Copy ID and Share ID open in place, on demand. The `chats` route
+ * is covered during screen capture exactly as the profile and New chat are,
+ * the surfaces that already show the ID.
  */
 function EmptyChats({
   profile,
   onShare,
+  onStartChat,
   nudge,
 }: {
   profile: db.ProfileRow;
   /** Called with the pressed control's ref: the button lives here and the
    * share call lives in the parent, so the anchor travels with the press. */
   onShare: (anchor: ShareAnchor) => void;
+  onStartChat: () => void;
   /** The naming nudge when it is owed (null otherwise), mounted under the
-   * steps: the parent owns whether it shows, since the same card heads the
-   * list once there are conversations. */
+   * buttons: the parent owns whether it shows, since the same card heads
+   * the list once there are conversations. */
   nudge: React.ReactNode;
 }) {
   const t = useTheme();
   /** The Share ID button, so the iPad popover points at it. */
   const shareAnchor = useRef<View>(null);
+  /** Closed on every visit: the list is for reaching people, and the code
+   * is shown when someone asks for it. */
+  const [qrOpen, setQrOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
@@ -1156,26 +1297,25 @@ function EmptyChats({
   const copyId = useCallback(() => {
     // The bare id, and no pasteboard expiry (contrast pasteboard.ts): an id
     // is an address, not a secret — the whole point is that it gets pasted.
-    // A copy is not a share site (exactly four of those are pinned).
+    // A copy is not a share site (all five of those go through
+    // `shareWithAnchor`).
     Clipboard.setString(profile.userId);
     setCopied(true);
     if (copyTimer.current) clearTimeout(copyTimer.current);
     copyTimer.current = setTimeout(() => setCopied(false), COPY_NOTICE_MS);
   }, [profile.userId]);
+  const toggleQr = useCallback(() => {
+    // A confirmation belongs to the panel it confirms: closing takes it away.
+    setCopied(false);
+    setQrOpen(open => !open);
+  }, []);
   return (
     <View style={styles.emptyState}>
-      <QuietRoom
-        you={{
-          peerId: profile.userId,
-          displayName: profile.displayName,
-          photoB64: profile.avatarB64,
-        }}
-        caption={COPY.emptyCaption}
-        accessibilityLabel={COPY.emptyRoom}
-      />
+      {/* Decorative: the title below is the surface's sentence. */}
+      <QuietRoom />
       <Text
         style={[
-          t.type.sectionTitle,
+          t.type.rowTitle,
           styles.emptyTitle,
           { color: t.color.inkStrong },
         ]}
@@ -1183,70 +1323,110 @@ function EmptyChats({
       >
         {COPY.emptyTitle}
       </Text>
+      <Text
+        style={[
+          t.type.secondary,
+          styles.emptyBody,
+          { color: t.color.inkMuted },
+        ]}
+      >
+        {COPY.emptyBody}
+      </Text>
 
-      <View style={styles.steps}>
-        <View style={styles.step}>
-          <Text
-            style={[
-              t.type.utilityLabel,
-              styles.stepNumeral,
-              { color: t.color.inkMuted },
-            ]}
-          >
-            1.
-          </Text>
-          <View style={styles.stepBody}>
-            <Text style={[t.type.compactBody, { color: t.color.inkBody }]}>
-              {COPY.stepOne}
-            </Text>
-            <View style={styles.stepAction}>
-              <TextAction
-                label={COPY.copyId}
-                onPress={copyId}
-                testID="empty-copy-id"
-              />
-              <TextAction
-                ref={shareAnchor}
-                label={COPY.shareId}
-                onPress={() => onShare(shareAnchor)}
-                testID="empty-share-id"
-              />
-            </View>
-            {copied ? (
-              <InlineNotice
-                tone="pine"
-                message={COPY.copied}
-                testID="empty-id-copied"
-              />
-            ) : null}
-          </View>
-        </View>
-        <View style={[styles.step, styles.stepGap]}>
-          <Text
-            style={[
-              t.type.utilityLabel,
-              styles.stepNumeral,
-              { color: t.color.inkMuted },
-            ]}
-          >
-            2.
-          </Text>
-          <View style={styles.stepBody}>
-            <Text style={[t.type.compactBody, { color: t.color.inkBody }]}>
-              {COPY.stepTwo}
-            </Text>
-          </View>
-        </View>
-        {/* Not a numbered step — there is nothing to do yet — but the one
-            sentence that used to be missing: where a row's
-            actions live once there are rows. */}
-        <Text
-          style={[t.type.compactBody, styles.emptyHint, { color: t.color.inkMuted }]}
-          testID="empty-actions-hint"
+      <View style={styles.emptyActions}>
+        <PrimaryButton
+          label={COPY.startTitle}
+          onPress={onStartChat}
+          testID="empty-new-chat"
+        />
+        {/* An action row: the pale disc with the QR glyph, the words in
+            the accent. */}
+        <Pressable
+          onPress={toggleQr}
+          accessibilityRole="button"
+          accessibilityLabel={qrOpen ? COPY.hideQr : COPY.showQr}
+          accessibilityState={{ expanded: qrOpen }}
+          testID="empty-show-qr"
+          style={({ pressed }) => [
+            styles.emptyQrButton,
+            {
+              minHeight: t.layout.rowHeight,
+              borderRadius: t.radius.button,
+              backgroundColor: pressed ? t.color.pineWash : 'transparent',
+            },
+          ]}
         >
-          {COPY.actionsHint}
-        </Text>
+          <View
+            testID="empty-show-qr-disc"
+            style={[
+              styles.actionDisc,
+              {
+                width: t.layout.actionDisc,
+                height: t.layout.actionDisc,
+                borderRadius: t.radius.circle,
+                backgroundColor: t.color.accentTint,
+              },
+            ]}
+          >
+            <Icon
+              name="qr-code-outline"
+              size={t.layout.icon.action}
+              color={t.color.onAccentTint}
+            />
+          </View>
+          <Text
+            style={[t.type.bodyStrong, styles.emptyQrLabel, { color: t.color.pine }]}
+          >
+            {qrOpen ? COPY.hideQr : COPY.showQr}
+          </Text>
+        </Pressable>
       </View>
+
+      {qrOpen ? (
+        <View testID="empty-qr" style={styles.emptyQr}>
+          {/* The written ID first, the picture under it: the order every
+              surface that shows the ID uses, so the panel's "the ID above"
+              is true here too. Monospace, because these characters are
+              compared one by one. */}
+          <Text
+            selectable
+            testID="empty-own-id"
+            accessibilityLabel={spellId(profile.userId)}
+            maxFontSizeMultiplier={2}
+            style={[
+              t.type.idDisplay,
+              styles.emptyOwnId,
+              { color: t.color.inkStrong },
+            ]}
+          >
+            {groupIdLines(profile.userId)}
+          </Text>
+          <View style={styles.emptyIdActions}>
+            <TextAction
+              label={COPY.copyId}
+              onPress={copyId}
+              testID="empty-copy-id"
+            />
+            <TextAction
+              ref={shareAnchor}
+              label={COPY.shareId}
+              onPress={() => onShare(shareAnchor)}
+              testID="empty-share-id"
+            />
+          </View>
+          {copied ? (
+            <InlineNotice
+              tone="pine"
+              message={COPY.copied}
+              testID="empty-id-copied"
+            />
+          ) : null}
+          {/* Mounted only while open, so the code is drawn on request. Display
+              only: the first screen offers no picture to send, so nothing is
+              written to a file here. */}
+          <QrPanel id={profile.userId} shareable={false} />
+        </View>
+      ) : null}
 
       {nudge}
     </View>
@@ -1256,7 +1436,7 @@ function EmptyChats({
 /**
  * The one-time naming nudge: an account
  * registered before the naming moment existed never saw the step, so the
- * list asks once — under the steps while there is nobody here yet, and as
+ * list asks once — under the empty state while there is nobody here yet, and as
  * the list's head once there is, because an EXISTING nameless account (the
  * population the nudge exists for) already has conversations. The parent
  * owns the owed/settled state; either control here settles it durably
@@ -1279,26 +1459,20 @@ function NamingNudge({
     <View
       testID="naming-nudge"
       style={[
-        styles.nudge,
+        card(t),
         placement === 'empty'
           ? styles.nudgeEmpty
           : [styles.nudgeList, { marginHorizontal: t.layout.gutter }],
-        {
-          borderRadius: t.radius.drawer,
-          backgroundColor: t.color.paperSheet,
-          borderColor: t.color.lineSoft,
-          borderWidth: t.hairline,
-        },
       ]}
     >
       <Text
         accessibilityRole="header"
-        style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
+        style={[t.type.bodyStrong, { color: t.color.inkStrong }]}
       >
         {NAMING_COPY.title}
       </Text>
       <Text
-        style={[t.type.compactBody, styles.nudgeBody, { color: t.color.inkBody }]}
+        style={[t.type.body, styles.nudgeBody, { color: t.color.inkBody }]}
       >
         {NAMING_COPY.nudgeBody}
       </Text>
@@ -1324,30 +1498,29 @@ function NamingNudge({
 }
 
 /**
- * The one-time App Lock nudge. After the naming moment nothing ever said
- * the app can be locked: the lock lives in Settings, and a person who never
- * opens Settings never learns that their chats are exactly as private as
- * the phone's own lock. The list says it once, in the naming nudge's slot
- * and shape — a quiet card, never an alert: an InlineNotice announces on
- * every mount, and this list mounts on every return to it.
+ * The one-time App Lock invitation. Nothing else says the app can be
+ * locked: the lock lives in Settings, and a person who never opens Settings
+ * never learns that their chats are exactly as private as the phone's own
+ * lock. The list says it once, as a row under the Search field — never an
+ * alert: an InlineNotice announces on every mount, and this list mounts on
+ * every return to it. What a lock code does is explained where it is set
+ * up, not here.
  *
- * Owed while App Lock is off and nothing has answered. Either control
- * settles it durably in the Keychain — the store the lock's own state lives
- * in (lock.ts), and the store every other small device preference uses
- * (readReceipts.ts, pushConsent.ts). Device-scoped on purpose: the lock is
- * this device's, so the answer is too, and a sign-out does not re-ask.
- * Never in a duress session: one exists only under a lock that is on. */
+ * Owed while App Lock is off and nothing has answered, and shown only at
+ * the head of a list that has a chat: a first visit to an empty list is for
+ * starting one. Either control settles it durably in the Keychain — the
+ * store the lock's own state lives in (lock.ts), and the store every other
+ * small device preference uses (readReceipts.ts, pushConsent.ts).
+ * Device-scoped on purpose: the lock is this device's, so the answer is
+ * too. Never in a duress session: one exists only under a lock that is on,
+ * and the session check says so outright. */
 const LOCK_NUDGE_COPY = {
   title: 'Add a lock code',
-  body: `Your rooms are only as private as this ${DEVICE_NOUN}’s lock. A lock code of your own is asked for whenever Tacendum opens.`,
-  where: 'Turn it on in Settings → App Lock, whenever you like.',
-  open: 'Open Settings',
+  body: 'Asked for whenever Tacendum opens.',
+  where: 'Turn it on in Settings › Privacy and security › App Lock, whenever you like.',
+  open: 'Set up',
+  /** The close control's name: it draws an icon, so this is what it says. */
   skip: 'Not now',
-  infoLabel: 'What a lock code does',
-  infoLines: [
-    `With App Lock on, Tacendum asks for its own code when it opens and after it has been in the background — on top of the ${DEVICE_NOUN}’s passcode.`,
-    `The code never leaves this ${DEVICE_NOUN}. Forgetting it means setting the app up again, so pick one you will remember.`,
-  ],
 } as const;
 
 const LOCK_NUDGE_KEY = 'lockNudge.dismissed';
@@ -1420,25 +1593,19 @@ function LegacyNotice({
     <View
       testID="legacy-ai-notice"
       style={[
-        styles.nudge,
+        card(t),
         styles.nudgeList,
-        {
-          marginHorizontal: t.layout.gutter,
-          borderRadius: t.radius.drawer,
-          backgroundColor: t.color.paperSheet,
-          borderColor: t.color.lineSoft,
-          borderWidth: t.hairline,
-        },
+        { marginHorizontal: t.layout.gutter },
       ]}
     >
       <Text
         accessibilityRole="header"
-        style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
+        style={[t.type.bodyStrong, { color: t.color.inkStrong }]}
       >
         {title}
       </Text>
       <Text
-        style={[t.type.compactBody, styles.nudgeBody, { color: t.color.inkBody }]}
+        style={[t.type.body, styles.nudgeBody, { color: t.color.inkBody }]}
       >
         {body}
       </Text>
@@ -1463,6 +1630,7 @@ function LegacyNotice({
 }
 
 async function lockNudgeDue(): Promise<boolean> {
+  if (session.mode !== 'real') return false;
   if ((await lock.status()).enabled) return false;
   return (await getSecret(LOCK_NUDGE_KEY)) !== '1';
 }
@@ -1488,11 +1656,9 @@ async function softUpdateDue(): Promise<number | null> {
 }
 
 function LockNudge({
-  placement,
   onOpen,
   onSkip,
 }: {
-  placement: 'empty' | 'list';
   /** The route into Settings, when the host wired one. */
   onOpen: (() => void) | undefined;
   onSkip: () => void;
@@ -1502,44 +1668,50 @@ function LockNudge({
     <View
       testID="lock-nudge"
       style={[
-        styles.nudge,
-        placement === 'empty'
-          ? styles.nudgeEmpty
-          : [styles.nudgeList, { marginHorizontal: t.layout.gutter }],
+        styles.lockRow,
         {
-          borderRadius: t.radius.drawer,
-          backgroundColor: t.color.paperSheet,
-          borderColor: t.color.lineSoft,
-          borderWidth: t.hairline,
+          minHeight: t.layout.chatRowHeight,
+          paddingLeft: t.layout.gutter,
         },
       ]}
     >
-      <Text
-        accessibilityRole="header"
-        style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
+      {/* A settings row: the glyph in pine with no tile behind it, standing
+          where a chat's circle stands, so the words line up with the names
+          under them. */}
+      <View style={[styles.lockRowMark, { width: t.layout.avatar.row }]}>
+        <Icon
+          name="lock-closed-outline"
+          size={t.layout.icon.row}
+          color={t.color.pine}
+        />
+      </View>
+      {/* The words start where the names under them start. No line is
+          drawn under the row, as none is drawn between the chats. */}
+      <View
+        testID="lock-nudge-rest"
+        style={[
+          styles.lockRowRest,
+          {
+            marginLeft:
+              t.layout.separatorInset - t.layout.gutter - t.layout.avatar.row,
+          },
+        ]}
       >
-        {LOCK_NUDGE_COPY.title}
-      </Text>
-      <Text
-        style={[t.type.compactBody, styles.nudgeBody, { color: t.color.inkBody }]}
-      >
-        {LOCK_NUDGE_COPY.body}
-      </Text>
-      {onOpen ? null : (
-        // No button can promise a route this screen was not given, so the
-        // words carry the way instead.
-        <Text
-          style={[t.type.compactBody, styles.nudgeBody, { color: t.color.inkBody }]}
-        >
-          {LOCK_NUDGE_COPY.where}
-        </Text>
-      )}
-      <InfoDisclosure
-        label={LOCK_NUDGE_COPY.infoLabel}
-        lines={LOCK_NUDGE_COPY.infoLines}
-        testID="lock-nudge-info"
-      />
-      <View style={styles.nudgeActions}>
+        <View style={[styles.lockRowBody, { paddingVertical: t.space.s4 }]}>
+          <Text style={[t.type.body, { color: t.color.inkStrong }]}>
+            {LOCK_NUDGE_COPY.title}
+          </Text>
+          <Text style={[t.type.secondary, { color: t.color.inkMuted }]}>
+            {LOCK_NUDGE_COPY.body}
+          </Text>
+          {onOpen ? null : (
+            // No button can promise a route this screen was not given, so the
+            // words carry the way instead.
+            <Text style={[t.type.secondary, { color: t.color.inkMuted }]}>
+              {LOCK_NUDGE_COPY.where}
+            </Text>
+          )}
+        </View>
         {onOpen ? (
           <TextAction
             label={LOCK_NUDGE_COPY.open}
@@ -1547,11 +1719,27 @@ function LockNudge({
             testID="lock-nudge-open"
           />
         ) : null}
-        <TextAction
-          label={LOCK_NUDGE_COPY.skip}
+        <Pressable
           onPress={onSkip}
+          accessibilityRole="button"
+          accessibilityLabel={LOCK_NUDGE_COPY.skip}
           testID="lock-nudge-skip"
-        />
+          style={({ pressed }) => [
+            styles.lockRowClose,
+            {
+              width: t.layout.touchTarget,
+              minHeight: t.layout.touchTarget,
+              borderRadius: t.radius.circle,
+              backgroundColor: pressed ? t.color.pineWash : 'transparent',
+            },
+          ]}
+        >
+          <Icon
+            name="close"
+            size={t.layout.icon.chevron}
+            color={t.color.inkMuted}
+          />
+        </Pressable>
       </View>
     </View>
   );
@@ -1585,26 +1773,20 @@ function UpdateNudge({
     <View
       testID="update-nudge"
       style={[
-        styles.nudge,
+        card(t),
         placement === 'empty'
           ? styles.nudgeEmpty
           : [styles.nudgeList, { marginHorizontal: t.layout.gutter }],
-        {
-          borderRadius: t.radius.drawer,
-          backgroundColor: t.color.paperSheet,
-          borderColor: t.color.lineSoft,
-          borderWidth: t.hairline,
-        },
       ]}
     >
       <Text
         accessibilityRole="header"
-        style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
+        style={[t.type.bodyStrong, { color: t.color.inkStrong }]}
       >
         {UPDATE_COPY.nudgeTitle}
       </Text>
       <Text
-        style={[t.type.compactBody, styles.nudgeBody, { color: t.color.inkBody }]}
+        style={[t.type.body, styles.nudgeBody, { color: t.color.inkBody }]}
       >
         {UPDATE_COPY.nudgeBody}
       </Text>
@@ -1639,7 +1821,6 @@ export function ChatListScreen({
   onOpenChat,
   onOpenProfile,
   onStartChat,
-  onStartRoom,
   onOpenAppLock,
   onOpenSettings,
   onOpenLegacyAgents,
@@ -1700,6 +1881,8 @@ export function ChatListScreen({
     peerId: string;
     step: 'actions' | 'confirm' | 'blockConfirm';
   } | null>(null);
+  const deleteInFlight = useRef(false);
+  const [deleting, setDeleting] = useState(false);
 
   /** Read by the system-back handler, which is registered once and must see
    * what is open at the moment of the press, not at subscription. */
@@ -1731,6 +1914,7 @@ export function ChatListScreen({
       'hardwareBackPress',
       () => {
         if (menuRef.current === null) return false;
+        if (deleteInFlight.current) return true;
         setMenu(null);
         return true;
       },
@@ -1738,14 +1922,30 @@ export function ChatListScreen({
     return () => subscription.remove();
   }, []);
 
-  /** Refresh reads chats and groups asynchronously and can overlap with
-   * refreshes from writes or the coalesced notification callback. Apply a
-   * result only if no newer refresh has started, or an older snapshot can
-   * resurrect a deleted row. */
+  // Revoke the list's opening at unmount, before any late result can reach
+  // the tab. A relock also revokes it even if the list is still on screen.
+  const listOpening = useRef<(() => boolean) | null>(null);
+  useLayoutEffect(() => {
+    const { epoch, mode } = session;
+    const workspace = db.activeWorkspace();
+    listOpening.current = () =>
+      session.epoch === epoch && session.mode === mode && db.activeWorkspace() === workspace;
+    return () => {
+      listOpening.current = null;
+    };
+  }, []);
+
+  /** Apply a result only while this list still owns the opening and no
+   * newer refresh has started. */
   const refreshSeq = useRef(0);
   const refresh = useCallback(() => {
+    const opening = listOpening.current;
+    if (!opening?.()) return;
+    const sameSession = session.captureIdentity();
     const seq = ++refreshSeq.current;
-    const current = () => seq === refreshSeq.current;
+    const current = () =>
+      listOpening.current === opening && opening() &&
+      sameSession() && seq === refreshSeq.current;
     // Both reads are needed: without anchors a Room can look like a person.
     void Promise.all([db.listChats(), db.listGroups()]).then(
       ([rows, anchors]) => {
@@ -1765,7 +1965,9 @@ export function ChatListScreen({
     );
     void db.unreadCounts().then(
       counts => {
-        if (current()) setUnread(counts);
+        if (!current()) return;
+        setUnread(counts);
+        for (const listener of unreadListeners) listener(counts);
       },
       () => {
         // Marks are an enhancement: a list without them still works.
@@ -1782,6 +1984,7 @@ export function ChatListScreen({
     );
     void db.unreadRoomBodies().then(
       byRoom => {
+        if (!current()) return;
         const hit = new Set<string>();
         for (const [peerId, bodies] of Object.entries(byRoom)) {
           for (const body of bodies) {
@@ -1800,7 +2003,7 @@ export function ChatListScreen({
             }
           }
         }
-        if (current()) setMentioned(hit);
+        setMentioned(hit);
       },
       () => {
         // The unread marks' own quiet posture: a list that cannot read the
@@ -1834,6 +2037,8 @@ export function ChatListScreen({
   // screen's own mutations (delete/block/unblock) keep calling refresh()
   // directly and are not delayed.
   useCoalescedSubscribe(refresh, REFRESH_DEBOUNCE_MS);
+  // A conversation's read mark, written beside this list, reads it again.
+  useEffect(() => subscribeRead(refresh), [refresh]);
 
   // Colour alone cannot carry connection state, so the marker always travels
   // with the word.
@@ -1909,6 +2114,7 @@ export function ChatListScreen({
   }, [unread]);
   const askedInbound = useRef(new Set<string>());
   const changeMenu = useCallback((peerId: string, next: RowMenu) => {
+    if (deleteInFlight.current) return;
     setMenu(next === 'none' ? null : { peerId, step: next });
     // The one question the drawer cannot answer from what is already on
     // screen. Asked once per conversation per mount, and never for a
@@ -1987,6 +2193,10 @@ export function ChatListScreen({
 
   const deleteChat = useCallback(
     async (peerId: string) => {
+      const opening = listOpening.current;
+      if (!opening?.()) return;
+      const sameSession = session.captureIdentity();
+      const current = () => opening() && sameSession();
       let isRoom: boolean;
       try {
         // Routed on the anchor read NOW, not on render-time state: a room
@@ -1997,14 +2207,16 @@ export function ChatListScreen({
         // transmitting after the room is gone. deleteGroup finds the legs
         // through localMsgId and takes them with the room.
         isRoom = (await db.getGroup(peerId)) !== null;
+        if (!current()) return;
         await (isRoom ? db.deleteGroup(peerId) : db.deleteChat(peerId));
+        if (!current()) return;
+        // The purge erased this conversation's outbox rows; drop their
+        // in-flight entries so they do not keep the retry timer armed.
+        await messaging.pruneInflight();
       } catch {
-        return false;
+        return current() ? false : undefined;
       }
-      // The purge erased this conversation's outbox rows; drop their
-      // in-flight entries too, or the retry timer re-arms forever over a map
-      // it can never shrink (same orphan blockPeer prunes for itself).
-      await messaging.pruneInflight();
+      if (!current()) return;
       setMenu(null);
       refresh();
       // Queued so the announcement survives the row leaving the tree.
@@ -2015,6 +2227,19 @@ export function ChatListScreen({
       return true;
     },
     [refresh],
+  );
+
+  const confirmDelete = useCallback(
+    (peerId: string) => {
+      if (deleteInFlight.current) return;
+      deleteInFlight.current = true;
+      setDeleting(true);
+      return deleteChat(peerId).finally(() => {
+        deleteInFlight.current = false;
+        setDeleting(false);
+      });
+    },
+    [deleteChat],
   );
 
   /**
@@ -2219,9 +2444,7 @@ export function ChatListScreen({
               the existing nameless account is exactly who it is for. */}
           {nudge ? (
             <NamingNudge placement="list" onAdd={addName} onSkip={settleNudge} />
-          ) : lockNudge ? (
-            <LockNudge placement="list" onOpen={openAppLock} onSkip={skipLockNudge} />
-          ) : softUpdate !== null ? (
+          ) : lockNudge ? null : softUpdate !== null ? (
             // Last in the chain on purpose: naming and the lock code are
             // one-time asks about this account's own safety, and a newer
             // build on the store can wait a launch behind either.
@@ -2231,29 +2454,14 @@ export function ChatListScreen({
               onSkip={skipSoftUpdate}
             />
           ) : null}
+          {/* No list heading and no New group entry: the tab already names
+              the list, and New chat offers New group. */}
           {filtering ? <FilterField value={query} onChange={setQuery} /> : null}
-          {/* The room entry lives with the list, not behind the + : a room
-              is made from rows already here, while + reaches someone new.
-              With nobody here yet there is nobody to make a room from, so
-              the empty state carries no room entry — deliberate. */}
-          <View
-            style={[
-              styles.sectionRow,
-              { marginHorizontal: t.layout.gutter },
-            ]}
-          >
-            <Text
-              style={[t.type.utilityLabel, { color: t.color.inkMuted }]}
-              accessibilityRole="header"
-            >
-              {COPY.listLabel}
-            </Text>
-            <TextAction
-              label={COPY.newRoom}
-              onPress={onStartRoom}
-              testID="new-room"
-            />
-          </View>
+          {/* The lock code invitation is a row under the Search field, after
+              the naming nudge's answer, as before. */}
+          {!nudge && lockNudge ? (
+            <LockNudge onOpen={openAppLock} onSkip={skipLockNudge} />
+          ) : null}
         </View>
       ),
     [
@@ -2262,31 +2470,13 @@ export function ChatListScreen({
       filtering,
       lockNudge,
       nudge,
-      onStartRoom,
       openAppLock,
       query,
       settleNudge,
       skipLockNudge,
       skipSoftUpdate,
       softUpdate,
-      t,
     ],
-  );
-
-  const separator = useCallback(
-    ({ leadingItem }: { leadingItem?: db.ChatRow }) =>
-      // An open drawer already draws its own bottom hairline under that row;
-      // a second one here would double the rule.
-      leadingItem && menu?.peerId === leadingItem.peerId ? null : (
-        <View
-          style={{
-            marginLeft: t.layout.separatorInset,
-            height: t.hairline,
-            backgroundColor: t.color.lineSoft,
-          }}
-        />
-      ),
-    [menu, t],
   );
 
   // blockedIds belongs here or FlatList will not repaint the row whose time
@@ -2314,10 +2504,21 @@ export function ChatListScreen({
       inbound,
     ],
   );
+  /** Where New chat lives: Android keeps the round button at the bottom;
+   * iOS puts a button at the header's trailing edge. Read at render, like
+   * every other platform branch in the app. */
+  const composeAsFab = Platform.OS === 'android';
+  /** An empty list's own New chat button replaces both compose controls.
+   * Only a successful empty read counts: while the list loads, or after a
+   * failed read, the compose control stays so a chat can always be started. */
+  const emptyShown = listState === 'ready' && chats.length === 0;
   const listInset = useMemo(() => {
-    const clearance = FAB_BOTTOM + FAB_SIZE + t.space.s6;
+    // Only a floating button needs the list to end above it.
+    const clearance = composeAsFab
+      ? FAB_BOTTOM + FAB_SIZE + t.space.s6
+      : t.space.s6;
     return { paddingBottom: clearance, indicator: { bottom: clearance } };
-  }, [t]);
+  }, [composeAsFab, t]);
 
   /**
    * SCROLL MEMORY, in three parts.
@@ -2393,10 +2594,12 @@ export function ChatListScreen({
         chat={item}
         room={rooms.get(item.peerId)}
         unread={(unread[item.peerId] ?? 0) > 0}
+        unreadCount={unread[item.peerId] ?? 0}
         mentioned={mentioned.has(item.peerId)}
         blocked={blockedIds.has(item.peerId)}
         selected={item.peerId === selectedPeerId}
         menu={menu?.peerId === item.peerId ? menu.step : 'none'}
+        deleting={deleting && menu?.peerId === item.peerId}
         draft={drafts[item.peerId]}
         // Unread IS inbound, so the question only reaches the read rows —
         // and undefined means "not answered yet", which the row reserves the
@@ -2406,7 +2609,7 @@ export function ChatListScreen({
         }
         onOpen={openChat}
         onMenu={changeMenu}
-        onDelete={deleteChat}
+        onDelete={confirmDelete}
         onBlock={blockPeer}
         onUnblock={unblockPeer}
         onPin={pinChat}
@@ -2417,7 +2620,8 @@ export function ChatListScreen({
       blockPeer,
       blockedIds,
       changeMenu,
-      deleteChat,
+      confirmDelete,
+      deleting,
       drafts,
       inbound,
       markUnread,
@@ -2434,11 +2638,13 @@ export function ChatListScreen({
 
   return (
     <View style={[styles.root, { backgroundColor: t.color.paperGround }]}>
-      {/* The home header the Calls tab shares: one title role,
-          one height, the same profile door — only the word changes when the
-          tab does. The connection line rides under the title as before. */}
+      {/* The home header the Calls tab shares: one bar, one height. Its
+          title is the product's name in the brand's compact role, as the
+          messengers people know title their home screen. The connection
+          line rides under the bar. */}
       <HomeHeader
         title={COPY.title}
+        titleRole="brandCompact"
         statusLine={
           /* Connection status needs attention only when it is not open. Keep the
              wrapper and its ws-<state> testID mounted for observation, but
@@ -2468,7 +2674,7 @@ export function ChatListScreen({
                 />
                 <Text
                   numberOfLines={1}
-                  style={[t.type.timeStatus, { color: connection.ink }]}
+                  style={[t.type.compactBody, { color: connection.ink }]}
                 >
                   {connection.label}
                 </Text>
@@ -2499,7 +2705,7 @@ export function ChatListScreen({
               >
                 <Text
                   numberOfLines={1}
-                  style={[t.type.timeStatus, { color: t.color.pine }]}
+                  style={[t.type.compactBody, { color: t.color.pine }]}
                 >
                   {FIELD_MODE_COPY.homeLabel}
                 </Text>
@@ -2507,9 +2713,34 @@ export function ChatListScreen({
             ) : null}
           </View>
         }
-        profile={profile}
-        onOpenProfile={onOpenProfile}
-        profileLabel={COPY.profileAction}
+        right={
+          composeAsFab || emptyShown ? null : (
+            <Pressable
+              onPress={onStartChat}
+              accessibilityRole="button"
+              accessibilityLabel={COPY.startTitle}
+              testID="new-chat-header"
+              style={({ pressed }) => [
+                styles.headerCompose,
+                {
+                  width: t.layout.touchTarget,
+                  height: t.layout.touchTarget,
+                  // The glyph sits on the gutter while the target reaches
+                  // past it.
+                  marginRight: -(t.layout.touchTarget - t.layout.icon.header) / 2,
+                  borderRadius: t.radius.circle,
+                  backgroundColor: pressed ? t.color.pineWash : 'transparent',
+                },
+              ]}
+            >
+              <Icon
+                name="create-outline"
+                size={t.layout.icon.header}
+                color={t.color.pine}
+              />
+            </Pressable>
+          )
+        }
       />
 
       {/* The standing, VISIBLE form of the partial-mirror
@@ -2578,14 +2809,14 @@ export function ChatListScreen({
         style={[styles.clamp, { maxWidth: t.layout.contentMax }]}
         keyExtractor={chat => chat.peerId}
         keyboardShouldPersistTaps="handled"
-        // The + button floats over the list's bottom edge: the content ends
-        // one FAB-clearance above it, so the last row — and the Block/Delete
-        // drawer it opens — scrolls clear of the disc instead of sitting
-        // under it. The indicator is inset by the same amount.
+        // On Android the round button floats over the list's bottom edge:
+        // the content ends one FAB-clearance above it, so the last row — and
+        // the Block/Delete drawer it opens — scrolls clear of the disc
+        // instead of sitting under it. The indicator is inset by the same
+        // amount.
         contentContainerStyle={listInset}
         scrollIndicatorInsets={listInset.indicator}
         ListHeaderComponent={header}
-        ItemSeparatorComponent={separator}
         ref={listRef}
         // The place the list was left, written cheaply and restored once
         //. 100 ms is the same window the refresh coalescing holds:
@@ -2601,21 +2832,30 @@ export function ChatListScreen({
           // filter that matched nothing is a different question and only
           // reachable once there are rows, so it sits inside the gate.
           listState !== 'ready' ? null : filtering && trimmedQuery !== '' ? (
-            // The Quiet Room is reserved for genuinely having nobody; a filter
-            // that matched nothing is not that.
-            <Text
-              style={[
-                t.type.compactBody,
-                styles.noMatch,
-                { color: t.color.inkMuted },
-              ]}
-            >
-              {COPY.noMatch}
-            </Text>
+            // The empty state is reserved for genuinely having nobody; a
+            // search that matched nothing is not that. It offers the one
+            // thing that can help: starting the chat that is not here.
+            <View style={styles.noMatch} testID="chat-search-empty">
+              <Text
+                style={[
+                  t.type.body,
+                  styles.noMatchLine,
+                  { color: t.color.inkMuted },
+                ]}
+              >
+                {COPY.noMatch}
+              </Text>
+              <TextAction
+                label={COPY.startTitle}
+                onPress={onStartChat}
+                testID="chat-search-new-chat"
+              />
+            </View>
           ) : (
             <EmptyChats
               profile={profile}
               onShare={shareSelfId}
+              onStartChat={onStartChat}
               nudge={
                 nudge ? (
                   <NamingNudge
@@ -2623,13 +2863,8 @@ export function ChatListScreen({
                     onAdd={addName}
                     onSkip={settleNudge}
                   />
-                ) : lockNudge ? (
-                  <LockNudge
-                    placement="empty"
-                    onOpen={openAppLock}
-                    onSkip={skipLockNudge}
-                  />
                 ) : softUpdate !== null ? (
+                  // No App Lock card here: it waits for the first chat.
                   <UpdateNudge
                     placement="empty"
                     url={storeUrl(updateGate.policy)}
@@ -2643,35 +2878,42 @@ export function ChatListScreen({
         renderItem={renderRow}
       />
 
-      {/* The one way to reach someone new. A flat pine circle on the paper —
-          no shadow, no float; it reads as furniture, not a layer. */}
-      <Pressable
-        onPress={onStartChat}
-        accessibilityRole="button"
-        accessibilityLabel={COPY.startTitle}
-        testID="new-chat-fab"
-        style={({ pressed }) => [
-          styles.fab,
-          {
-            right: t.layout.gutter,
-            borderRadius: t.radius.circle,
-            backgroundColor: pressed ? t.color.pinePressed : t.color.pine,
-          },
-        ]}
-      >
-        {/* Frozen, like every other glyph in this file: at
-            fontSize 30 with no cap the + scales to about 93pt inside a
-            56pt disc. The label above carries the meaning at any size. */}
-        <Text
-          allowFontScaling={false}
-          style={[t.type.iconGlyph, styles.fabGlyph, { color: t.color.onPine }]}
+      {/* Android's way to reach someone new. A flat pine circle on the
+          paper — no shadow, no float; it reads as furniture, not a layer. */}
+      {composeAsFab && !emptyShown ? (
+        <Pressable
+          onPress={onStartChat}
+          accessibilityRole="button"
+          accessibilityLabel={COPY.startTitle}
+          testID="new-chat-fab"
+          style={({ pressed }) => [
+            styles.fab,
+            {
+              right: t.layout.gutter,
+              borderRadius: t.radius.circle,
+              backgroundColor: pressed ? t.color.pinePressed : t.color.pine,
+            },
+          ]}
         >
-          +
-        </Text>
-      </Pressable>
+          {/* Frozen against Dynamic Type (the Icon default): the disc is a
+              fixed 56pt, and the label carries the meaning at any size. */}
+          <Icon
+            name="create-outline"
+            size={t.layout.icon.header}
+            color={t.color.onPine}
+          />
+        </Pressable>
+      ) : null}
     </View>
   );
 }
+
+/** The Chats tab subscribes here to the counts each refresh reads. */
+ChatListScreen.subscribeUnread = subscribeUnread;
+/** A conversation calls this once its read mark is written. */
+ChatListScreen.refreshUnread = refreshUnread;
+/** Who reads the counts again when it does. */
+ChatListScreen.subscribeRead = subscribeRead;
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
@@ -2683,62 +2925,48 @@ const styles = StyleSheet.create({
   fieldMode: { marginLeft: -6, paddingHorizontal: 6, paddingVertical: 2 },
 
   filterWrap: { paddingTop: 12, paddingBottom: 12 },
-  filterInput: { paddingHorizontal: 14 },
+  filterClear: { alignItems: 'center', justifyContent: 'center' },
 
-  // Label left, the room entry right; the TextAction's own 44pt box carries
-  // the height, so the label centres against it instead of the old margins.
-  sectionRow: {
-    marginTop: 8,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-
-  row: { flexDirection: 'row', alignItems: 'center', paddingVertical: 10 },
-  rowGap: { width: 12, alignItems: 'center' },
-  unreadMark: { width: 6, height: 6 },
-  /** The pinned mark, sized to sit in the same 12pt gutter as the 6pt unread
-   * dot without widening it. Fixed, because it never scales. */
-  pinMark: { fontSize: 9, lineHeight: 11 },
+  row: { flexDirection: 'row', alignItems: 'center' },
+  rowGap: { alignItems: 'center' },
   rowBody: { flex: 1 },
+  /** The name and the time on one baseline. */
   rowTopLine: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'baseline',
     justifyContent: 'space-between',
   },
   rowName: { flexShrink: 1 },
   rowTime: { marginLeft: 8 },
-  rowPreviewLine: { flexDirection: 'row', alignItems: 'center', marginTop: 3 },
+  rowPreviewLine: { flexDirection: 'row', alignItems: 'center' },
   rowPreview: { flex: 1 },
   /** minWidth/minHeight, never a fixed box: the @ glyph scales with the
    * person's text size and the pill grows around it instead of clipping. */
   mentionBadge: {
-    minWidth: 22,
-    minHeight: 20,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 5,
+    marginLeft: 8,
+  },
+  /** A floor, never a fixed box, so the number grows with the person's text
+   * size and "99+" fits; one digit gives a round badge. */
+  unreadBadge: {
+    alignItems: 'center',
+    justifyContent: 'center',
     marginLeft: 8,
   },
 
-  /** The trailing … target: a 44pt disc at the row's edge, held in by
-   * the row's own gutter. */
-  rowMore: { alignItems: 'center', justifyContent: 'center', marginLeft: 4 },
-
   rowDrawer: { width: '100%' },
-  rowDrawerAction: { justifyContent: 'center' },
-  rowDrawerNote: { paddingBottom: 12 },
-  rowConfirm: { borderLeftWidth: 3, padding: 12 },
   /** The second confirm line sits under the first, in the same measure. */
   rowConfirmAlso: { marginTop: 6 },
   rowConfirmBody: { marginTop: 8 },
-  confirmActions: { flexDirection: 'row', alignItems: 'center', marginTop: 10 },
+  confirmActions: { flexDirection: 'row', alignItems: 'center', marginTop: 12 },
   /** The kit's compact OutlineButton beside the TextAction: only the gap
    * between them is this screen's. */
   confirmDelete: { marginLeft: 8 },
 
-  noMatch: { marginTop: 24, textAlign: 'center' },
+  noMatch: { marginTop: 24, alignItems: 'center' },
+  noMatchLine: { textAlign: 'center' },
   loadAction: { alignItems: 'flex-start' },
 
   /** Full width until contentMax caps it — CallsScreen's own expression. */
@@ -2752,25 +2980,44 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  fabGlyph: { fontSize: 30, lineHeight: 34 },
+  /** The header's New chat button. */
+  headerCompose: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
 
   emptyState: { marginTop: 40, alignItems: 'center' },
   emptyTitle: { marginTop: 20, textAlign: 'center' },
-  steps: { marginTop: 20, width: 280 },
-  step: { flexDirection: 'row' },
-  stepGap: { marginTop: 16 },
-  stepNumeral: { width: 20, marginTop: 3 },
-  stepBody: { flex: 1 },
-  stepAction: {
+  emptyBody: { marginTop: 8, width: 280, textAlign: 'center' },
+  emptyActions: { marginTop: 20, width: 280, gap: 12 },
+  /** An action row: the disc, then the words, centred under the button. */
+  emptyQrButton: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    marginLeft: -8,
+    justifyContent: 'center',
+    gap: 12,
+    paddingHorizontal: 16,
   },
-  emptyHint: { marginTop: 16 },
+  actionDisc: { alignItems: 'center', justifyContent: 'center' },
+  emptyQrLabel: { flexShrink: 1 },
+  emptyQr: { marginTop: 20, width: 280 },
+  /** The ID's own type, large enough to read out one group of four at a time. */
+  emptyOwnId: { textAlign: 'center' },
+  emptyIdActions: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    gap: 4,
+    marginTop: 4,
+  },
 
-  nudge: { padding: 16 },
-  nudgeEmpty: { marginTop: 28, width: 280 },
+  lockRow: { flexDirection: 'row', alignItems: 'stretch' },
+  lockRowMark: { alignItems: 'center', justifyContent: 'center' },
+  /** The words, Set up and Not now, beside the glyph. */
+  lockRowRest: { flex: 1, flexDirection: 'row', alignItems: 'center' },
+  lockRowBody: { flex: 1 },
+  lockRowClose: { alignItems: 'center', justifyContent: 'center' },
+
+  nudgeEmpty: { marginTop: 24, width: 280 },
   nudgeList: { marginTop: 8, marginBottom: 12 },
   nudgeBody: { marginTop: 6, marginBottom: 4 },
   nudgeActions: { flexDirection: 'row', gap: 4, marginLeft: -8, marginTop: 4 },

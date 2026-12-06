@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   // Deprecated in core but still shipped (the trade this screen made before
   // this file existed): the whole point of an ID is that it gets pasted.
@@ -14,30 +14,14 @@ import { shareIdMessage } from '../../peerId';
 import { spellId } from '../../person';
 import { groupIdLines } from '../../reachClassifier';
 import { useTheme } from '../../theme';
+import { Icon, type IconName } from '../../ui/Icon';
 import { InfoDisclosure } from '../../ui/InfoDisclosure';
 import { QrPanel } from '../../ui/QrPanel';
-import { InlineNotice, OutlineButton } from '../../ui/primitives';
+import { InlineError, InlineNotice, OutlineButton } from '../../ui/primitives';
+import * as recipes from '../../ui/recipes';
 import { shareWithAnchor } from '../../ui/shareWithAnchor';
 import { useTransientNotice } from '../../ui/useTransientNotice';
-import { ChevronGlyph, CopyGlyph, ShareGlyph } from './glyphs';
-
-/**
- * "My ID": your own ID and QR code, one tap away under a hairline, collapsed
- * on every visit — this screen is for reaching THEM. One tap shows the ID in
- * large mono type (four groups, a break, three: the lines the other person
- * compares against), Copy ID, Share ID and the QR code, which is encoded only
- * then.
- *
- * Never "code" for your own identifier: the App Lock passcode and the duress
- * code are "your code", and "share your code" is the classic social-
- * engineering line. Share sends the ID as a message only — a link would put
- * it where browsers open, log and sync it.
- *
- * Screen readers get two stops in the header, the heading and the chevron:
- * the row around them is pressable for a finger but is not itself an
- * accessibility element (Pressable is focusable by default on Android, so
- * that is switched off too).
- */
+import { CopyGlyph, ShareGlyph } from './glyphs';
 
 export interface MyIdCopy {
   title: string;
@@ -48,6 +32,7 @@ export interface MyIdCopy {
   copyId: string;
   shareId: string;
   copied: string;
+  copyFailed: string;
   infoLabel: string;
   info: readonly string[];
 }
@@ -71,21 +56,31 @@ export function MyIdSection({
   // Below the first iOS accessibility size, so the two buttons stack before
   // their labels have to wrap (the IdentityRow threshold).
   const stacked = fontScale > 1.35;
+  const [copyFailed, setCopyFailed] = useState(false);
   const { notice, seq, show, clear } = useTransientNotice(3000);
   /** The Share button, so the iPad popover points at it. */
   const shareAnchor = useRef<View>(null);
 
   // A confirmation belongs to the section it confirms: closing takes it away.
   useEffect(() => {
-    if (!open) clear();
+    if (!open) {
+      clear();
+      setCopyFailed(false);
+    }
   }, [open, clear]);
 
   const copySelfId = useCallback(() => {
     // The bare ID and no pasteboard expiry: an ID is an address, not a
     // secret — the whole point is that it gets pasted.
-    Clipboard.setString(id);
-    show(copy.copied);
-  }, [id, show, copy.copied]);
+    try {
+      Clipboard.setString(id);
+      setCopyFailed(false);
+      show(copy.copied);
+    } catch {
+      clear();
+      setCopyFailed(true);
+    }
+  }, [id, show, clear, copy.copied]);
 
   const shareSelfId = useCallback(() => {
     void (async () => {
@@ -108,56 +103,36 @@ export function MyIdSection({
     <View
       testID="my-id-section"
       onLayout={layOut}
-      style={[styles.section, { borderTopWidth: t.hairline, borderTopColor: t.color.lineSoft }]}
     >
-      <Pressable
-        testID="my-id-row"
-        onPress={onToggle}
-        accessible={false}
-        focusable={false}
-        importantForAccessibility="no"
-        style={styles.header}
-      >
-        <View style={styles.titles}>
+      <View testID="my-id-row">
+        <StartChatRow
+          testID="show-self-id"
+          label={open ? copy.hide : copy.show}
+          subtitle={open ? undefined : copy.subtitle}
+          leading={<EntryIcon name="qr-code-outline" />}
+          onPress={onToggle}
+          expanded={open}
+        />
+      </View>
+      {open ? (
+        <>
+          {/* Mounted only while open, so the QR is encoded on request. */}
+          <QrPanel id={id} />
           <Text
             testID="my-id-title"
             accessibilityRole="header"
-            style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
+            style={[recipes.groupedHeading(t), styles.idTitle]}
           >
             {copy.title}
           </Text>
-          <Text style={[t.type.compactBody, styles.subtitle, { color: t.color.inkMuted }]}>
-            {copy.subtitle}
-          </Text>
-        </View>
-        <Pressable
-          testID="show-self-id"
-          onPress={onToggle}
-          accessibilityRole="button"
-          accessibilityLabel={open ? copy.hide : copy.show}
-          accessibilityState={{ expanded: open }}
-          style={({ pressed }) => [
-            styles.chevron,
-            {
-              minWidth: t.layout.touchTarget,
-              minHeight: t.layout.touchTarget,
-              borderRadius: t.radius.button,
-            },
-            pressed && { backgroundColor: t.color.pineWash },
-          ]}
-        >
-          <ChevronGlyph up={open} color={t.color.inkMuted} />
-        </Pressable>
-      </Pressable>
-      {open ? (
-        <>
+          {/* A large, regular-weight ID to read out in groups. */}
           <Text
             selectable
             testID="self-user-id"
             accessibilityLabel={spellId(id)}
             accessibilityHint={copy.ownIdHint}
             maxFontSizeMultiplier={2}
-            style={[styles.ownId, { fontFamily: t.mono, color: t.color.inkStrong }]}
+            style={[t.type.idDisplay, styles.ownId, { color: t.color.inkStrong }]}
           >
             {groupIdLines(id)}
           </Text>
@@ -185,36 +160,120 @@ export function MyIdSection({
               />
             </View>
           </View>
+          {copyFailed ? (
+            <InlineError message={copy.copyFailed} testID="self-id-copy-error" />
+          ) : null}
           {notice ? (
             <InlineNotice tone="pine" message={notice} seq={seq} testID="self-id-copied" />
           ) : null}
           <View style={styles.info}>
             <InfoDisclosure label={copy.infoLabel} lines={copy.info} testID="my-id-info" />
           </View>
-          {/* Mounted only while open, so the QR is encoded on request. */}
-          <QrPanel id={id} />
         </>
       ) : null}
     </View>
   );
 }
 
+/** The disc at the left of an action row: the pale accent with its glyph. */
+export function EntryIcon({ name, disabled = false }: { name: IconName; disabled?: boolean }) {
+  const t = useTheme();
+  return (
+    <View
+      style={[
+        styles.icon,
+        {
+          width: t.layout.actionDisc,
+          height: t.layout.actionDisc,
+          borderRadius: t.radius.circle,
+          backgroundColor: t.color.accentTint,
+        },
+      ]}
+    >
+      <Icon
+        name={name}
+        size={t.layout.icon.action}
+        color={disabled ? t.color.inkMuted : t.color.onAccentTint}
+      />
+    </View>
+  );
+}
+
+/**
+ * A row of New chat: an action row (tone pine: the label in pine, after its
+ * disc) or a person row (tone strong: the name in body, after their circle).
+ * Rows of one list are parted by a hairline that starts at the text's left
+ * edge; the first row of a list has none above it.
+ */
+export function StartChatRow({
+  label,
+  accessibilityLabel = label,
+  subtitle,
+  tone = 'pine',
+  leading,
+  onPress,
+  disabled = false,
+  expanded,
+  first = false,
+  testID,
+}: {
+  label: string;
+  accessibilityLabel?: string;
+  subtitle?: string;
+  tone?: 'pine' | 'strong';
+  leading: React.ReactNode;
+  onPress: () => void;
+  disabled?: boolean;
+  expanded?: boolean;
+  /** The first row of its list: no hairline above it. */
+  first?: boolean;
+  testID: string;
+}) {
+  const t = useTheme();
+  return (
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityHint={subtitle}
+      accessibilityState={{ disabled, expanded }}
+      onPress={onPress}
+      disabled={disabled}
+      style={({ pressed }) => [
+        recipes.groupedRow(t),
+        {
+          gap: t.space.s5,
+          minHeight: t.layout.rowHeight,
+          minWidth: t.layout.touchTarget,
+          backgroundColor: pressed ? t.color.pineWash : 'transparent',
+        },
+      ]}
+    >
+      {leading}
+      <View testID={`${testID}-text`} style={recipes.groupedRowBody(t, first)}>
+        <View style={styles.title}>
+          <Text maxFontSizeMultiplier={tone === 'strong' ? undefined : 1.6} style={[
+            tone === 'strong' ? t.type.body : t.type.bodyStrong,
+            { color: disabled ? t.color.inkMuted : tone === 'strong' ? t.color.inkStrong : t.color.pine },
+          ]}>
+            {label}
+          </Text>
+          {subtitle ? (
+            <Text style={[t.type.secondary, { color: t.color.inkMuted }]}>{subtitle}</Text>
+          ) : null}
+        </View>
+      </View>
+    </Pressable>
+  );
+}
+
 const styles = StyleSheet.create({
-  section: { marginTop: 20 },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    minHeight: 72,
-    paddingTop: 14,
-    paddingBottom: 12,
-  },
-  titles: { flex: 1 },
-  subtitle: { marginTop: 2 },
-  // Keeps the glyph optically on the gutter despite its own hit area.
-  chevron: { alignItems: 'center', justifyContent: 'center', marginRight: -10 },
-  // Mono 22/30: large enough to read out four characters at a time.
-  ownId: { fontSize: 22, lineHeight: 30, fontWeight: '400', letterSpacing: 0.3, marginTop: 2 },
+  icon: { alignItems: 'center', justifyContent: 'center' },
+  title: { flex: 1, paddingVertical: 6 },
+
+  // The column already stands at the gutter.
+  idTitle: { marginTop: 16, marginHorizontal: 0 },
+  ownId: { marginTop: 2 },
   actions: { marginTop: 16, gap: 12 },
   actionsRow: { flexDirection: 'row' },
   actionsStacked: { flexDirection: 'column' },

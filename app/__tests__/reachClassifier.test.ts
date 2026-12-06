@@ -347,6 +347,36 @@ describe('a run of more than 26 ID characters is too long, and is never trimmed'
   });
 });
 
+test.each(['8', '9'])('a complete ID starting with %s requires a known address', first => {
+  const outOfRange = first + PEER.slice(1);
+  expect(on(outOfRange)).toEqual({
+    kind: 'id', id: null, count: 26, problem: 'chars', self: false,
+  });
+  expect(on(groupId(outOfRange))).toMatchObject({ id: null, problem: 'chars' });
+  expect(smartPastedIds(groupId(outOfRange), SELF, null).ids).toEqual([]);
+  expect(classifyReach(outOfRange, NOBODY, { ...ON, knownIds: new Set([outOfRange]) }))
+    .toMatchObject({ id: outOfRange, problem: null });
+});
+
+test('typing or pasting malformed text cannot strip characters to make an ID', () => {
+  const malformed = `${PEER.slice(0, 8)}!${PEER.slice(8)}`;
+  expect(on(malformed)).toMatchObject({ kind: 'id', id: null });
+  expect(smartPastedIds(malformed, SELF, null).ids).toEqual([]);
+});
+
+test('typing or pasting two IDs does not choose one when the other is grouped', () => {
+  for (const raw of [`${PEER} ${OTHER}`, `${PEER} ${groupId(OTHER)}`]) {
+    expect(on(raw)).toMatchObject({ kind: 'id', id: null });
+    expect(smartPastedIds(raw, SELF, null).ids).toEqual([PEER, OTHER]);
+  }
+});
+
+test('the same grouped transcription works in typing and paste', () => {
+  const raw = groupId('O' + PEER.slice(1));
+  expect(on(raw)).toMatchObject({ kind: 'id', id: PEER });
+  expect(smartPastedIds(raw, SELF, null).ids).toEqual([PEER]);
+});
+
 describe('with the class dark (pin OFF) nothing is ever a handle', () => {
   test('@alice and alice_7 are unknown', () => {
     expect(off('@alice')).toEqual({ kind: 'unknown' });
@@ -388,13 +418,14 @@ describe('"That’s you": the self keys', () => {
 });
 
 describe('smartPastedIds: the gated paste reader', () => {
-  const SHARED = `My Tacendum ID:\n${PEER}\nAdd me in Tacendum → Start a chat.`;
+  const SHARED = `My Tacendum ID\n${PEER}\nIn Tacendum, tap New chat and paste this ID to message me.`;
   const paste = (raw: string, live = true) =>
     smartPastedIds(raw, SELF, live ? normalizedUsernameOrNull : null);
 
   test('the shared three-line message, an ID in fours, a lower-case ID in prose, a bracketed or dashed token', () => {
     for (const raw of [
       SHARED,
+      PEER,
       '01BX 5ZZK BKAC TAV9 WEVG EMMV RZ',
       `here you go: ${PEER.toLowerCase()} — see you`,
       `(${PEER})`,
@@ -419,6 +450,14 @@ describe('smartPastedIds: the gated paste reader', () => {
       fill: null,
     });
   });
+
+  test.each([`host/path/${PEER}`, `/${PEER}`, `${PEER}.example`])(
+    'a schemeless address is not an ID (%s)',
+    raw => {
+      expect(on(raw)).toEqual({ kind: 'unknown' });
+      expect(paste(raw)).toEqual({ ids: [], inUriOnly: true, fill: null });
+    },
+  );
 
   test('a link wrapped in brackets or quotes is refused as a link, never read as an ID', () => {
     for (const raw of WRAPPED_LINKS) {

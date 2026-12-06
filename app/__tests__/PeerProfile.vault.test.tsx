@@ -28,12 +28,14 @@
 
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
-import { AccessibilityInfo, Clipboard, Text } from 'react-native';
+import { AccessibilityInfo, Clipboard, StyleSheet, Text } from 'react-native';
 import * as db from '../src/db';
 import { VAULT_BODY_MAX, VAULT_TITLE_MAX } from '../src/envelope';
 import { VaultItemRefusedError, messaging } from '../src/messaging';
 import { PASTEBOARD_TTL_MS, cancelPasteboardExpiry } from '../src/pasteboard';
 import { PeerProfileScreen } from '../src/screens/PeerProfileScreen';
+import { ThemeProvider, themeTokens } from '../src/theme';
+import { card, field } from '../src/ui/recipes';
 import { DISAPPEAR } from '../src/blocking';
 import { MASKED_VALUE, VAULT, VAULT_LIMITS, vaultRefusal } from '../src/vault';
 
@@ -154,11 +156,13 @@ afterEach(async () => {
   jest.restoreAllMocks();
 });
 
-async function render(): Promise<ReactTestRenderer.ReactTestRenderer> {
+async function render(mode: 'light' | 'dark' = 'light'): Promise<ReactTestRenderer.ReactTestRenderer> {
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(() => {
     tree = ReactTestRenderer.create(
-      <PeerProfileScreen peerId={PEER} me={ME} onBack={jest.fn()} />,
+      <ThemeProvider mode={mode}>
+        <PeerProfileScreen peerId={PEER} me={ME} onBack={jest.fn()} />
+      </ThemeProvider>,
     );
   });
   await ReactTestRenderer.act(async () => {});
@@ -666,6 +670,10 @@ describe('the vault section — a contested item', () => {
     // The item is still contested and the delivery still failed…
     expect(has(tree, `peer-vault-contested-panel-${ITEM}`)).toBe(true);
     expect(has(tree, `peer-vault-unsent-panel-${ITEM}`)).toBe(true);
+    for (const kind of ['contested', 'unsent']) {
+      const panel = byId(tree, `peer-vault-${kind}-panel-${ITEM}`)[0]!;
+      expect(StyleSheet.flatten(panel.props.style)).toMatchObject(card(themeTokens(), 'page'));
+    }
 
     // …and there is NO control that re-sends it. "Send again" re-dispatches
     // the stored value, which for a contested item is the collapse's
@@ -815,7 +823,7 @@ describe('the vault section — the rest of the surface', () => {
     await press(tree, `peer-vault-remove-${ITEM}`);
 
     expect(texts(tree)).toContain(VAULT.removeQuestion('Wi-Fi'));
-    expect(texts(tree)).toContain(VAULT.removeBody);
+    expect(texts(tree)).toContain('This removes the item here. The removal reaches the other device when delivered and can’t erase copies already made there. The notice in the chat stays until it is removed there or the timer takes it.');
     // Three controls, never two.
     expect(has(tree, `peer-vault-remove-confirm-${ITEM}`)).toBe(true);
     expect(has(tree, `peer-vault-remove-cancel-${ITEM}`)).toBe(true);
@@ -1024,19 +1032,16 @@ describe('the vault section — the rest of the surface', () => {
     await ReactTestRenderer.act(() => tree.unmount());
   });
 
-  test('the copy notice leaves when what it promises has happened', async () => {
+  test('the copy notice explains the running-app limit and leaves after a minute', async () => {
     slots = [slot()];
     const tree = await render();
     // Armed under fake timers, so the minute can pass without waiting one.
     jest.spyOn(Clipboard, 'getString').mockResolvedValue('');
-    jest.useFakeTimers();
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'clearImmediate'] });
 
     await press(tree, `peer-vault-copy-${ITEM}`);
-    expect(texts(tree)).toContain(VAULT.copied);
+    expect(texts(tree)).toContain('Copied. If Tacendum is still running, it tries to clear the clipboard after a minute.');
 
-    // "Tacendum clears the pasteboard in a minute" stops being true a minute
-    // later, so the sentence goes with it rather than sitting there in the
-    // present tense over an empty pasteboard.
     await ReactTestRenderer.act(async () => {
       jest.advanceTimersByTime(PASTEBOARD_TTL_MS);
     });
@@ -1172,10 +1177,32 @@ describe('the same surfaces for a person', () => {
     expect(has(tree, 'peer-vault')).toBe(true);
     expect(has(tree, 'peer-vault-add')).toBe(true);
     const shown = texts(tree);
-    expect(shown).toContain(DISAPPEAR.shared);
-    expect(shown).toContain(DISAPPEAR.limit);
+    // That it changes for both, and what it does to both devices, stand in
+    // the open as one paragraph; what the timer cannot do is one tap away.
+    const paragraph = shown.find(line => line.startsWith(`${DISAPPEAR.shared} `))!;
+    expect(paragraph).toBeDefined();
+    const reach = paragraph.slice(DISAPPEAR.shared.length + 1);
+    expect(DISAPPEAR.limit.startsWith(`${reach} `)).toBe(true);
+    const limit = DISAPPEAR.limit.slice(reach.length + 1);
+    expect(shown).not.toContain(limit);
+    await ReactTestRenderer.act(async () => {
+      byId(tree, 'peer-disappear-info')
+        .find(n => typeof n.props.onPress === 'function')!
+        .props.onPress();
+    });
+    expect(texts(tree)).toContain(limit);
     expect(shown).not.toContain(DISAPPEAR.thisDeviceOnly);
 
     await ReactTestRenderer.act(() => tree.unmount());
   });
+});
+
+test.each(['light', 'dark'] as const)('in %s, the vault composer fields stand directly on the grouped ground', async mode => {
+  const tree = await render(mode);
+  await press(tree, 'peer-vault-add');
+  for (const id of ['peer-vault-name-input', 'peer-vault-value-input']) {
+    expect(StyleSheet.flatten(byId(tree, id)[0]!.props.style).backgroundColor)
+      .toBe(field(themeTokens(mode), 'grouped').backgroundColor);
+  }
+  await ReactTestRenderer.act(() => tree.unmount());
 });

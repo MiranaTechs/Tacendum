@@ -25,10 +25,10 @@ export const AGENT_TAG = {
    * class changes how the account is treated, never a message's tag. Any
    * sender can set the label, so it is no proof of who wrote the message.
    */
-  info: `The AI tag shows on a message that arrived with an AI label, or that came from an account this ${DEVICE_NOUN} recorded as one of your machines. Any sender can add that label, so it doesn’t prove who wrote a message. Tacendum no longer works with AI agents; these messages stay as history.`,
+  info: `The AI tag shows on a message that arrived with an AI label, or that came from an account this ${DEVICE_NOUN} recorded as one of your machines. Any sender can add that label, so it doesn’t prove who wrote a message. Tacendum no longer works with AI agents. These messages stay in the chat.`,
   /** Behind the room's roster ⓘ, shown only when a member wears it. "The
    * account" because the one that runs the room can be a person or a
    * machine account; either way only it can remove a member. */
   rosterInfo:
-    'The AI agent tag marks a member that took part as an AI agent. Tacendum no longer works with AI agents. The account that runs the room can remove it.',
+    'The AI agent tag marks a member that took part as an AI agent. Tacendum no longer works with AI agents. The group creator can remove it.',
 } as const;

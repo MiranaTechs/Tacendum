@@ -25,7 +25,9 @@ import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import * as accountsUsername from '../src/accountsUsername';
 import { ACCOUNTS_USERNAME_COPY } from '../src/accountsUsernameCopy';
+import * as relay from '../src/api';
 import * as db from '../src/db';
+import * as reauth from '../src/reauth';
 import { AccountUsernameScreen } from '../src/screens/AccountUsernameScreen';
 
 jest.mock('../src/registration', () => ({
@@ -88,6 +90,44 @@ beforeEach(() => {
 
 afterEach(() => {
   jest.restoreAllMocks();
+});
+
+test('removing a username dispatches once and Keep cannot close the pending question', async () => {
+  let username: db.UsernameIdentifierRow | null = HELD;
+  jest.spyOn(db, 'loadUsernameIdentifier').mockImplementation(async () => username);
+  jest.spyOn(db, 'loadUsernameNotice').mockResolvedValue(null);
+  jest.spyOn(db, 'loadAccountIdentifier').mockResolvedValue(EMAIL_ROW);
+  jest.spyOn(db, 'loadPhoneIdentifier').mockResolvedValue(null);
+  jest.spyOn(db, 'loadUsernameUnlink').mockResolvedValue(null);
+  jest.spyOn(db, 'loadUsernameCooldown').mockResolvedValue(null);
+  jest.spyOn(db, 'saveUsernameUnlink').mockResolvedValue(undefined);
+  jest.spyOn(db, 'saveUsernameCooldown').mockResolvedValue(undefined);
+  jest.spyOn(db, 'clearUsernameIdentifier').mockImplementation(async () => { username = null; });
+  jest.spyOn(accountsUsername, 'getIdentifierState').mockImplementation(async () => ({
+    ...STATE_ELIGIBLE, holdsUsername: username !== null,
+  }));
+  jest.spyOn(reauth, 'currentToken').mockResolvedValue('session');
+  let finish!: () => void;
+  const held = new Promise<void>(resolve => { finish = resolve; });
+  const remove = jest.spyOn(relay, 'apiUnlinkUsername').mockReturnValue(held);
+  const tree = await render(<AccountUsernameScreen onBack={jest.fn()} />);
+  await press(tree, 'account-username-unlink');
+  const action = (id: string) => tree.root.findAllByProps({ testID: id })
+    .find(n => n.props.accessibilityRole === 'button')!;
+  const confirm = action('account-username-unlink-confirm').props.onPress;
+  const keep = action('account-username-unlink-cancel').props.onPress;
+  await ReactTestRenderer.act(async () => { confirm(); confirm(); });
+  const disabled = action('account-username-unlink-cancel').props.accessibilityState.disabled;
+  await ReactTestRenderer.act(async () => keep());
+  const stillOpen = has(tree, 'account-username-unlink-confirm');
+  const prematureError = has(tree, 'account-username-error');
+  expect(username).toBe(HELD);
+  await ReactTestRenderer.act(async () => finish());
+  expect({ calls: remove.mock.calls.length, disabled, stillOpen, prematureError }).toEqual({
+    calls: 1, disabled: true, stillOpen: true, prematureError: false,
+  });
+  expect(username).toBeNull();
+  expect(has(tree, 'account-username-input')).toBe(true);
 });
 
 describe('the claim form after an unlink on THIS device (the simulator report: thirteen refusals, one sentence)', () => {

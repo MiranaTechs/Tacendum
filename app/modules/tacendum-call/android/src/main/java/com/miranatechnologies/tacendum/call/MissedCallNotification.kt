@@ -48,13 +48,20 @@ object MissedCallNotification {
     val manager = context.getSystemService(NotificationManager::class.java) ?: return false
     val old = manager.getNotificationChannel(LEGACY_CHANNEL)
     if (manager.getNotificationChannel(CHANNEL) == null) {
-      val importance =
-          if (old?.importance == NotificationManager.IMPORTANCE_NONE) NotificationManager.IMPORTANCE_NONE
-          else NotificationManager.IMPORTANCE_DEFAULT
-      val channel = NotificationChannel(CHANNEL, "Missed calls", importance)
+      val settings = replacementSettings(old?.let {
+        ChannelSettings(
+            it.importance, it.lockscreenVisibility, it.canShowBadge(), it.shouldVibrate(), it.shouldShowLights())
+      })
+      val channel = NotificationChannel(CHANNEL, "Missed calls", settings.importance)
       channel.description = "Tells you about calls you did not answer."
-      channel.setShowBadge(true)
-      channel.lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+      channel.setShowBadge(settings.badge)
+      channel.lockscreenVisibility = settings.lockscreenVisibility
+      if (old != null) {
+        // An app sets a channel's alerts only when it creates it, so these start as the old one's.
+        channel.setSound(old.sound, old.audioAttributes)
+        channel.enableVibration(settings.vibrate)
+        channel.enableLights(settings.lights)
+      }
       manager.createNotificationChannel(channel)
     }
     val replacement = manager.getNotificationChannel(CHANNEL) ?: return false
@@ -71,6 +78,35 @@ object MissedCallNotification {
       manager.deleteNotificationChannel(LEGACY_CHANNEL)
     }
     return true
+  }
+
+  /** What a person can set on a missed-call channel, as plain values. */
+  internal data class ChannelSettings(
+      val importance: Int,
+      val lockscreenVisibility: Int,
+      val badge: Boolean,
+      val vibrate: Boolean,
+      val lights: Boolean,
+  )
+
+  /**
+   * How the replacement channel is created, given the channel it replaces. With
+   * no old channel, the defaults. Otherwise the old one's settings as the person
+   * left them: a channel switched off stays off, a quiet one stays quiet, and its
+   * vibration, lights and dot carry over. On the lock screen it is private, or
+   * hidden where the person hid the old one there.
+   */
+  internal fun replacementSettings(old: ChannelSettings?): ChannelSettings {
+    if (old == null) {
+      return ChannelSettings(
+          NotificationManager.IMPORTANCE_DEFAULT, NotificationCompat.VISIBILITY_PRIVATE,
+          badge = true, vibrate = false, lights = false)
+    }
+    val levels = NotificationManager.IMPORTANCE_NONE..NotificationManager.IMPORTANCE_HIGH
+    val importance = if (old.importance in levels) old.importance else NotificationManager.IMPORTANCE_DEFAULT
+    val hidden = old.lockscreenVisibility == NotificationCompat.VISIBILITY_SECRET
+    val visibility = if (hidden) NotificationCompat.VISIBILITY_SECRET else NotificationCompat.VISIBILITY_PRIVATE
+    return ChannelSettings(importance, visibility, old.badge, old.vibrate, old.lights)
   }
 
   internal fun post(context: Context, peerId: String, displayName: String) {

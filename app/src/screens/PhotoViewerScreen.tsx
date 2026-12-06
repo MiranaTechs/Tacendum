@@ -25,6 +25,7 @@ import { subscribePhotoParentDeletion } from '../photoParentDeletion';
 import { messaging } from '../messaging';
 import { sanitizeDisplayName, shortId } from '../person';
 import { useTheme } from '../theme';
+import { Icon } from '../ui/Icon';
 import { clockLabel, dayLabel } from '../time';
 import { useReduceMotion } from '../useReduceMotion';
 import { usePaneWidth } from '../windowClass';
@@ -425,6 +426,8 @@ export function PhotoViewerScreen({
   }, [direction, msgId, peerId]);
 
   const barHeight = t.layout.headerHeight;
+  const target = [styles.target, { width: t.layout.touchTarget, height: t.layout.touchTarget }];
+  const action = [styles.action, { minHeight: t.layout.touchTarget, minWidth: t.layout.touchTarget }];
   const chromeStyle = {
     opacity: chromeFade,
     backgroundColor: t.color.mediaBlack,
@@ -488,10 +491,10 @@ export function PhotoViewerScreen({
           ) : null}
 
           {loading ? (
-            <View style={styles.center}>
+            <View style={[styles.center, { gap: t.space.s4, paddingHorizontal: t.layout.gutter }]}>
               {reduceMotion ? (
                 <Text
-                  style={[t.type.timeStatus, { color: t.color.mediaInkMuted }]}
+                  style={[t.type.compactBody, { color: t.color.mediaInkMuted }]}
                 >
                   Loading photo…
                 </Text>
@@ -502,22 +505,8 @@ export function PhotoViewerScreen({
           ) : null}
 
           {failed ? (
-            <View style={styles.center}>
-              <View
-                style={[
-                  styles.alertSquare,
-                  { borderColor: t.color.dangerOnMedia },
-                ]}
-              >
-                <Text
-                  style={[
-                    t.type.utilityLabel,
-                    { color: t.color.dangerOnMedia },
-                  ]}
-                >
-                  !
-                </Text>
-              </View>
+            <View style={[styles.center, { gap: t.space.s4, paddingHorizontal: t.layout.gutter }]}>
+              <Icon name="information-circle-outline" size={t.layout.icon.row} color={t.color.dangerOnMedia} />
               <Text
                 style={[
                   t.type.compactBody,
@@ -531,9 +520,10 @@ export function PhotoViewerScreen({
                 onPress={retry}
                 accessibilityRole="button"
                 testID="photo-retry"
-                style={styles.action}
+                style={action}
               >
                 <Text
+                  maxFontSizeMultiplier={1.6}
                   style={[t.type.buttonCompact, { color: t.color.mediaInk }]}
                 >
                   Try again
@@ -554,10 +544,10 @@ export function PhotoViewerScreen({
           styles.topBar,
           chromeStyle,
           {
-            height: barHeight + insets.top,
+            minHeight: barHeight + insets.top,
             paddingTop: insets.top,
-            paddingLeft: insets.left + 8,
-            paddingRight: insets.right + 8,
+            paddingLeft: insets.left + t.layout.gutter,
+            paddingRight: insets.right + t.layout.gutter,
             borderBottomWidth: t.hairline,
             borderBottomColor: t.color.mediaLine,
           },
@@ -567,35 +557,30 @@ export function PhotoViewerScreen({
           onPress={close}
           accessibilityRole="button"
           accessibilityLabel="Close photo"
-          accessibilityHint="Returns to the room"
+          accessibilityHint="Returns to the chat"
           testID="photo-close"
-          style={styles.target}
+          style={target}
         >
-          <Text
-            allowFontScaling={false}
-            style={[
-              t.type.iconGlyph,
-              styles.closeGlyph,
-              { color: t.color.mediaInk },
-            ]}
-          >
-            ×
-          </Text>
+          <Icon name="close" size={t.layout.icon.header} color={t.color.mediaInk} />
         </Pressable>
 
         <View style={styles.context} testID="photo-context">
           <Text
             numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.7}
             maxFontSizeMultiplier={1.6}
-            style={[t.type.compactStrong, { color: t.color.mediaInk }]}
+            style={[t.type.rowTitle, { color: t.color.mediaInk }]}
           >
             {direction === 'out' ? 'You' : name || 'Photo'}
           </Text>
           {context ? (
             <Text
               numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.7}
               maxFontSizeMultiplier={1.6}
-              style={[t.type.timeStatus, { color: t.color.mediaInkMuted }]}
+              style={[t.type.secondary, { color: t.color.mediaInkMuted }]}
             >
               {context}
             </Text>
@@ -603,7 +588,7 @@ export function PhotoViewerScreen({
         </View>
 
         {/* Balances the close control so the context stays optically centred. */}
-        <View style={styles.target} />
+        <View style={target} />
       </Animated.View>
 
       <Animated.View
@@ -616,10 +601,10 @@ export function PhotoViewerScreen({
           styles.bottomBar,
           chromeStyle,
           {
-            height: barHeight + insets.bottom,
+            minHeight: barHeight + insets.bottom,
             paddingBottom: insets.bottom,
-            paddingLeft: insets.left + 8,
-            paddingRight: insets.right + 8,
+            paddingLeft: insets.left + t.layout.gutter,
+            paddingRight: insets.right + t.layout.gutter,
             borderTopWidth: t.hairline,
             borderTopColor: t.color.mediaLine,
           },
@@ -633,9 +618,9 @@ export function PhotoViewerScreen({
             accessibilityRole="button"
             accessibilityLabel="Rotate photo"
             testID="photo-rotate"
-            style={styles.action}
+            style={action}
           >
-            <Text style={[t.type.buttonCompact, { color: t.color.mediaInk }]}>
+            <Text maxFontSizeMultiplier={1.6} style={[t.type.buttonCompact, { color: t.color.mediaInk }]}>
               Rotate
             </Text>
           </Pressable>
@@ -656,28 +641,16 @@ const styles = StyleSheet.create({
     bottom: 0,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
-  },
-  alertSquare: {
-    width: 24,
-    height: 24,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   failedText: { textAlign: 'center' },
   target: {
-    width: 44,
-    height: 44,
     alignItems: 'center',
     justifyContent: 'center',
   },
   action: {
-    minHeight: 44,
-    minWidth: 44,
+    alignItems: 'center',
     justifyContent: 'center',
   },
-  closeGlyph: { fontSize: 26, lineHeight: 28 },
   topBar: {
     position: 'absolute',
     top: 0,

@@ -400,6 +400,8 @@ describe('the copy gate (honesty, display posture, refusal render)', () => {
 
   it('the revocation copy is FIXED and reasonless — it names what is unchanged and never a cause', () => {
     expect(ACCOUNTS_USERNAME_COPY.revokedBody).toContain('only the name is gone');
+    // The way forward uses the words of the claim screen itself.
+    expect(ACCOUNTS_USERNAME_COPY.revokedBody.endsWith(' You can choose a different username.')).toBe(true);
     expect(ACCOUNTS_USERNAME_COPY.revokedBody.toLowerCase()).not.toMatch(/because|impersonat|reason|violat/);
   });
 

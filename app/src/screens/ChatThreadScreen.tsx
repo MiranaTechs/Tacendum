@@ -27,6 +27,7 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   type ViewToken,
+  type ViewProps,
 } from 'react-native';
 import { BLOCK_COPY as BLOCK, disappearLabel } from '../blocking';
 import { CallLogRow } from '../components/CallLogRow';
@@ -109,28 +110,26 @@ import {
 } from '../safety';
 import { clockLabel, dayLabel, sameDay } from '../time';
 import { useTheme, type Theme } from '../theme';
+import { Icon } from '../ui/Icon';
 import { useReduceMotion } from '../useReduceMotion';
 import { usePaneWidth } from '../windowClass';
 import { Avatar } from '../ui/Avatar';
 import { PhoneGlyph, VideoGlyph } from '../ui/CallGlyph';
 import { InfoDisclosure } from '../ui/InfoDisclosure';
-// `tickLabel` is deliberately NOT imported: this screen announces delivery
-// state through STATUS_WORD, which is folded into the whole bubble's
-// accessibility label, and the glyph itself is hidden from VoiceOver so the
-// state is not read out twice. Two mappings for one fact is one too many.
-import { ReplyGlyph } from '../ui/ReplyGlyph';
-import { TickGlyph } from '../ui/TickGlyph';
+import { MessageMeta, MessageWords, type MessageMetaProps } from '../thread/MessageMeta';
+import { TrayInsetGround } from '../thread/TrayInsetGround';
 import {
   InlineError,
   InlineNotice,
   OutlineButton,
-  RuledLabel,
   ScreenHeader,
   TextAction,
 } from '../ui/primitives';
 import { LEGACY_AGENTS_COPY } from '../ui/LegacyAgentsSection';
+import { field, groupedCell, groupedList, groupedRowBody, placeholderColor } from '../ui/recipes';
 import { QuietRoom } from '../ui/QuietRoom';
 import { RoomMark } from '../ui/RoomMark';
+import { ChatListScreen } from './ChatListScreen';
 // The membership fold: the header's people count folds
 // the same authenticated roster slots the send path folds — never a payload
 // field, never a guess. GROUP_MAX_MEMBERS bounds what the mention picker can
@@ -191,7 +190,6 @@ import {
   newestInboundOf,
   quiet,
   safeFileName,
-  tickStatusOf,
   type InboundMark,
 } from '../thread/format';
 import { sendErrorFor, type SendError } from '../thread/errors';
@@ -274,7 +272,7 @@ interface Props {
 /** People-facing copy. A raw exception must never reach the screen. */
 const COPY = {
   /** The back control names the list it returns to, by that list's title. */
-  backToRooms: 'Back to Rooms',
+  backToRooms: 'Back to Chats',
   backToCalls: 'Back to Calls',
   /** The composer's "+" opens photos, the camera, documents and location —
    * it is not a photo button. */
@@ -291,22 +289,22 @@ const COPY = {
   voiceFailed:
     'The voice message wasn’t sent. Check your connection and try again.',
   micDenied:
-    'Microphone access is off. Turn it on in Settings to record a voice message.',
+    'Microphone access is off. Turn it on in the system settings to record a voice message.',
   micBusyCall: 'You can’t record while you’re on a call.',
   fileTooLarge: 'That document is too large to send. The limit is about 7 MB.',
   locationFailed: 'Your location couldn’t be shared. Try again.',
   locationDenied:
-    'Location access is off. Turn it on in Settings to share where you are.',
+    'Location access is off. Turn it on in the system settings to share where you are.',
   reactionFailed: 'Your reaction wasn’t sent. Try again.',
   // Mirrors SAFETY_COPY.changed.blocked. Restated rather than unwrapped because
   // the copy deck types that field nullable.
   safetyBlocked: 'Nothing will send until you review this change.',
   noAccount:
-    'Nobody is using that ID yet. Check it with them — or they may not have finished setting up Tacendum.',
+    'No account was found for that Tacendum ID. Check it with the person who gave it to you. They may still be setting up their account.',
   cameraDenied:
-    'Tacendum doesn’t have access to your camera. You can turn it on in Settings.',
+    'Tacendum doesn’t have access to your camera. You can turn it on in the system settings.',
   libraryDenied:
-    'Tacendum doesn’t have access to your photos. You can turn it on in Settings.',
+    'Tacendum doesn’t have access to your photos. You can turn it on in the system settings.',
   // The device is named in the
   // platform's own words via the token, here and in the strings below.
   cameraUnavailable: `This ${DEVICE_NOUN} doesn’t have a camera available.`,
@@ -328,7 +326,7 @@ const COPY = {
   // friend's hand-off vouches for the account — the comparison does. One
   // line, until this phone records a match.
   serverIntroduced:
-    'You found this account through the server. Verify the safety number in person to be sure.',
+    'You found this account through the server. Compare safety numbers in person to make sure it’s them.',
   // Screenshot notices are events in the room, not speech. iOS cannot block a
   // screenshot; it can only be disclosed — so the disclosure is plain and
   // symmetrical: both sides see the same sentence.
@@ -380,26 +378,26 @@ const COPY = {
   // one: a room containing someone you blocked is read-only for you, because
   // sending around them silently is itself the tell blocking exists to
   // prevent.
-  roomBlocked: `Someone in this room is blocked on this ${DEVICE_NOUN}. You can read, but nothing sends until you unblock them or leave.`,
-  roomNotIn: 'You aren’t in this room any more, so nothing sends here.',
+  roomBlocked: `Someone in this group is blocked on this ${DEVICE_NOUN}. You can read messages, but you can’t send any until you unblock them or leave the group.`,
+  roomNotIn: 'You’re no longer in this group, so you can’t send messages here.',
   /** The outsider tag: a message from someone the roster says is out
    * renders visibly tagged and attributed — never as a member's bubble,
    * never silently dropped. Some of these are honest words from someone who
    * has not yet seen their removal. */
-  outsiderTag: (name: string) => `${name} isn’t in this room.`,
+  outsiderTag: (name: string) => `${name} isn’t in this group.`,
   /** The second-hand tag (history sharing). Says WHO is making the claim,
    * because that is the only party the ratchet actually authenticated. */
   sharedTag: (relayer: string, author: string) =>
     `${relayer} shared this. ${author} wrote it, if ${relayer}’s copy is right.`,
   /** The loud skip: named, persistent, and the room does NOT pause. */
   roomSkip: (names: string) =>
-    `${names} isn’t receiving messages in this room until you review their safety number change.`,
+    `${names} isn’t receiving messages in this group until you review their safety number change.`,
   roomSkipMany: (names: string) =>
-    `${names} aren’t receiving messages in this room until you review their safety number changes.`,
+    `${names} aren’t receiving messages in this group until you review their safety number changes.`,
   /** one sentence louder for the owner: their identity governs the
    * roster, so their roster changes also sit unreviewed. */
   roomSkipOwner:
-    'They run this room, so changes to who’s in it also wait until you review.',
+    'They’re the group creator. Changes to who’s in the group also wait until you review.',
   /**
    * Mentions inside a reply are OUT OF SCOPE, deliberately (the mentions
    * contract): ReplyEnvelope also carries `text`, and composing the two
@@ -428,7 +426,7 @@ const COPY = {
    * no-directory story is worth more than the familiar verb. "No message
    * *here*" is the honest scope. No device noun in any of these.
    */
-  find: 'Find in this room',
+  find: 'Find in this chat',
   findPlaceholder: 'Find a message',
   findClose: 'Close find',
   findNext: 'Next match',
@@ -443,6 +441,8 @@ const COPY = {
   ],
 };
 
+type ReplyAccess = Pick<ViewProps, 'accessibilityActions' | 'onAccessibilityAction'>;
+
 /**
  * A document bubble: name, size, state. The bytes never render — tapping a
  * READY row hands them to QuickLook, whose temp file dies with the preview.
@@ -456,6 +456,9 @@ function FileContent({
   attachment,
   out,
   onRetry,
+  speakContent,
+  replyAccess,
+  onLongPress,
 }: {
   theme: Theme;
   msgId: string;
@@ -465,8 +468,20 @@ function FileContent({
   attachment?: AttachmentMeta;
   out: boolean;
   onRetry(): void;
+  speakContent(content: string): string;
+  replyAccess?: ReplyAccess;
+  onLongPress?: () => void;
 }): React.JSX.Element {
   const [previewRefused, setPreviewRefused] = useState(false);
+  /** False once this row has left the screen (Back, another chat, a relock):
+   * bytes read for a tap after that are never presented. */
+  const shown = useRef(true);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
   const state = attachment?.state ?? 'pending';
   const shownName = safeFileName(name);
   // TRUTH OVER CLAIM. `size` is the sender's word; once the bytes are here,
@@ -477,7 +492,8 @@ function FileContent({
     state === 'ready' && attachment?.b64len
       ? Math.floor((attachment.b64len * 3) / 4)
       : size;
-  const ink = out ? t.color.onBubbleOut : t.color.inkStrong;
+  const ink = out ? t.color.bubbleOutText : t.color.bubbleInText;
+  const glyphInk = out ? t.color.onBubbleOut : t.color.inkStrong;
   const sub = out ? t.color.onBubbleOutMuted : t.color.inkMuted;
   const open = () => {
     if (state === 'failed') return onRetry();
@@ -486,7 +502,7 @@ function FileContent({
     const epoch = session.epoch;
     void (async () => {
       const row = await db.getAttachment(msgId, direction).catch(() => null);
-      if (row?.dataB64 && session.epoch === epoch) {
+      if (row?.dataB64 && session.epoch === epoch && shown.current) {
         try {
           await previewFile(row.dataB64, shownName);
           if (session.epoch === epoch) setPreviewRefused(false);
@@ -502,18 +518,23 @@ function FileContent({
   return (
     <Pressable
       onPress={open}
+      onLongPress={onLongPress}
+      delayLongPress={t.motion.longPress}
       accessibilityRole="button"
-      accessibilityLabel={`Document, ${shownName}, ${formatBytes(shownSize)}${
+      {...replyAccess}
+      accessibilityLabel={speakContent(`Document, ${shownName}, ${formatBytes(shownSize)}${
         state === 'failed' || previewRefused ? ', tap to retry' : state === 'ready' ? '' : ', downloading'
-      }`}
-      style={{ flexDirection: 'row', alignItems: 'center', gap: 10, minWidth: 0 }}
+      }`)}
+      disabled={state === 'pending'}
+      accessibilityState={{ disabled: state === 'pending' }}
+      style={{ flexDirection: 'row', alignItems: 'center', gap: t.space.s4, minWidth: 0, minHeight: t.layout.touchTarget }}
     >
-      <DocumentGlyph size={26} color={ink} />
+      <DocumentGlyph size={t.layout.icon.row} color={glyphInk} />
       <View style={{ flexShrink: 1, minWidth: 0 }}>
-        <Text numberOfLines={2} style={[t.type.message, { color: ink }]}>
+        <Text numberOfLines={2} style={[t.type.body, { color: ink }]}>
           {shownName}
         </Text>
-        <Text style={[t.type.compactBody, { color: sub }]}>
+        <Text style={[t.type.secondary, { color: sub }]}>
           {state === 'failed' || previewRefused
             ? 'Tap to retry'
             : state === 'ready'
@@ -544,6 +565,9 @@ function VoiceContent({
   elapsed,
   onToggle,
   onRetry,
+  speakContent,
+  replyAccess,
+  onLongPress,
 }: {
   theme: Theme;
   msgId: string;
@@ -556,18 +580,26 @@ function VoiceContent({
   elapsed: number;
   onToggle(): void;
   onRetry(): void;
+  speakContent(content: string): string;
+  replyAccess?: ReplyAccess;
+  onLongPress?: () => void;
 }): React.JSX.Element {
   const styles = stylesFor(t);
   const state = attachment?.state ?? 'pending';
-  const ink = out ? t.color.onBubbleOut : t.color.inkStrong;
+  const ink = out ? t.color.bubbleOutText : t.color.bubbleInText;
+  const glyphInk = out ? t.color.onBubbleOut : t.color.inkStrong;
   const sub = out ? t.color.onBubbleOutMuted : t.color.inkMuted;
   const Glyph = playing ? PauseGlyph : PlayGlyph;
   return (
     <Pressable
       onPress={state === 'failed' ? onRetry : onToggle}
       disabled={state === 'pending'}
+      accessibilityState={{ disabled: state === 'pending' }}
+      onLongPress={onLongPress}
+      delayLongPress={t.motion.longPress}
       accessibilityRole="button"
-      accessibilityLabel={`Voice message, ${clockDuration(seconds)}${
+      {...replyAccess}
+      accessibilityLabel={speakContent(`Voice message, ${clockDuration(seconds)}${
         state === 'ready'
           ? playing
             ? `, playing, ${clockDuration(elapsed)} in`
@@ -575,16 +607,16 @@ function VoiceContent({
           : state === 'failed'
             ? ', tap to retry'
             : ', downloading'
-      }`}
-      style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}
+      }`)}
+      style={{ flexDirection: 'row', alignItems: 'center', gap: t.space.s4, minHeight: t.layout.touchTarget }}
       testID={`voice-${msgId}-${direction}`}
     >
       {state === 'ready' ? (
-        <Glyph size={24} color={ink} />
+        <Glyph size={t.layout.icon.row} color={glyphInk} />
       ) : (
-        <MicGlyph size={24} color={sub} />
+        <MicGlyph size={t.layout.icon.row} color={sub} />
       )}
-      <View style={{ flex: 1, minWidth: 132, gap: 4 }}>
+      <View style={styles.voiceBody}>
         {/* The track fills as the note plays, and stands empty when it is
             not playing — so the row says "how far in am I" at a glance,
             which a bare duration never could. Identical on both sides;
@@ -601,7 +633,7 @@ function VoiceContent({
             style={[
               styles.voiceTrackFill,
               {
-                backgroundColor: ink,
+                backgroundColor: glyphInk,
                 width: `${
                   playing && seconds > 0
                     ? Math.round(Math.max(0, Math.min(1, elapsed / seconds)) * 100)
@@ -617,7 +649,7 @@ function VoiceContent({
           <Text style={[t.type.compactStrong, { color: ink }]}>
             {clockDuration(playing ? elapsed : seconds)}
           </Text>
-          <Text style={[t.type.compactBody, { color: sub }]}>
+          <Text style={[t.type.secondary, styles.voiceLabel, { color: sub }]}>
             {state === 'ready'
               ? playing
                 ? clockDuration(seconds)
@@ -645,13 +677,20 @@ function LocationContent({
   lat,
   lng,
   out,
+  speakContent,
+  replyAccess,
+  onLongPress,
 }: {
   theme: Theme;
   lat: number;
   lng: number;
   out: boolean;
+  speakContent(content: string): string;
+  replyAccess?: ReplyAccess;
+  onLongPress?: () => void;
 }): React.JSX.Element {
-  const ink = out ? t.color.onBubbleOut : t.color.inkStrong;
+  const ink = out ? t.color.bubbleOutText : t.color.bubbleInText;
+  const glyphInk = out ? t.color.onBubbleOut : t.color.inkStrong;
   const sub = out ? t.color.onBubbleOutMuted : t.color.inkMuted;
   return (
     <Pressable
@@ -662,14 +701,17 @@ function LocationContent({
             : `https://maps.apple.com/?ll=${lat.toFixed(6)},${lng.toFixed(6)}&q=Shared%20location`,
         ).catch(() => undefined)
       }
+      onLongPress={onLongPress}
+      delayLongPress={t.motion.longPress}
       accessibilityRole="button"
-      accessibilityLabel="Shared location, opens in Maps"
-      style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}
+      {...replyAccess}
+      accessibilityLabel={speakContent('Shared location, opens in Maps')}
+      style={{ flexDirection: 'row', alignItems: 'center', gap: t.space.s4, minHeight: t.layout.touchTarget }}
     >
-      <LocationGlyph size={26} color={ink} />
-      <View>
-        <Text style={[t.type.message, { color: ink }]}>Location</Text>
-        <Text style={[t.type.compactBody, { color: sub }]}>Open in Maps</Text>
+      <LocationGlyph size={t.layout.icon.row} color={glyphInk} />
+      <View style={{ flexShrink: 1 }}>
+        <Text style={[t.type.body, { color: ink }]}>Location</Text>
+        <Text style={[t.type.secondary, { color: sub }]}>Open in Maps</Text>
       </View>
     </Pressable>
   );
@@ -948,6 +990,12 @@ export function ChatThreadScreen({
    * dials straight through and never sees a picker. */
   const [callPicker, setCallPicker] = useState<'audio' | 'video' | null>(null);
   const [safety, setSafety] = useState<string | null>(null);
+  const chatReads = useRef({ version: 0 });
+  const [singlePairCheck, setSinglePairCheck] = useState<{
+    peerId: string;
+    checkedAt: number;
+    isCurrent: () => boolean;
+  } | null>(null);
   const [drawer, setDrawerValue] = useState<Drawer>('none');
   const setDrawer = useCallback((next: React.SetStateAction<Drawer>) => {
     const value = typeof next === 'function' ? next(drawerRef.current) : next;
@@ -989,6 +1037,8 @@ export function ChatThreadScreen({
   const dragging = useRef(false);
   const railOpenRef = useRef(false);
   const railForRef = useRef<db.MessageRow | null>(null);
+  const railLayoutKnown = useRef(false);
+  const railRevealFrame = useRef<number | null>(null);
   /**
    * Whether the thread is still ANCHORED to its newest message.
    *
@@ -1076,7 +1126,7 @@ export function ChatThreadScreen({
   photoReviewRef.current = photoReview;
   rowsRef.current = rows;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     railForRef.current = railFor;
     railOpenRef.current = railFor !== null;
   }, [railFor]);
@@ -1117,13 +1167,38 @@ export function ChatThreadScreen({
   }, [liveCallName]);
 
   const refresh = useCallback(() => {
-    // Guarded by the peer the query was asked about, like every per-peer
-    // read below (five of these callbacks had no guard, so a slow read
-    // racing a thread switch could paint the previous conversation into
-    // this one).
-    quiet(db.getChat(peerId), row => {
-      if (peerIdRef.current !== peerId) return;
+    const sequence = ++chatReads.current.version;
+    const sameWorkspace = session.captureIdentity();
+    const isCurrent = () =>
+      sameWorkspace() && chatReads.current.version === sequence && peerIdRef.current === peerId;
+    void db.getChat(peerId).then(row => {
+      if (!isCurrent()) return;
       setChat(row);
+      const checkedAt = row?.safetyCheckedAt;
+      if (checkedAt == null || row?.identityChangedAt != null || row?.safetyMismatchAt != null) {
+        setSinglePairCheck(null);
+        return;
+      }
+      // A match for the anchor alone says nothing about a contact's other
+      // devices. Only show it here when the anchor is the sole pair.
+      void db.listPeerDevices(peerId).then(devices => {
+        if (!isCurrent()) return;
+        const hasOtherPair = devices.some(
+          device => device.userId !== peerId &&
+            (device.state === 'linked' || device.state === 'pending'),
+        );
+        setSinglePairCheck(prev => {
+          if (hasOtherPair) return null;
+          if (prev?.peerId === peerId && prev.checkedAt === checkedAt && prev.isCurrent()) {
+            return prev;
+          }
+          return { peerId, checkedAt, isCurrent: sameWorkspace };
+        });
+      }, () => {
+        if (isCurrent()) setSinglePairCheck(null);
+      });
+    }, () => {
+      if (isCurrent()) setSinglePairCheck(null);
     });
     // ONE profile read per refresh.
     quiet(db.loadProfile(), setMe);
@@ -1393,6 +1468,7 @@ export function ChatThreadScreen({
   }, [nextExpiry, peerId, refresh, sweepThread]);
 
   useEffect(() => {
+    const reads = chatReads.current;
     refresh();
     // A burst of attachment downloads, receipts and reactions must cost one
     // requery, not one per event.
@@ -1405,6 +1481,7 @@ export function ChatThreadScreen({
       }, REFRESH_DEBOUNCE_MS);
     });
     return () => {
+      reads.version++;
       if (timer) clearTimeout(timer);
       off();
     };
@@ -1549,16 +1626,31 @@ export function ChatThreadScreen({
     const openedAt = Date.now();
     let closed = false;
     quiet(
-      db.getChat(peerId).then(chatRow => {
+      Promise.all([
+        db.getChat(peerId),
+        // The chat list's own count, read before the write like the stamp:
+        // the conversation opens at its first unread message only when the
+        // list shows it unread, and otherwise at its newest, by one rule in
+        // either workspace. A count that cannot be read claims nothing new.
+        db.unreadCounts().catch(() => null),
+      ]).then(([chatRow, counts]) => {
         if (closed) return;
         if (peerIdRef.current === peerId) {
+          const listedUnread = (counts?.[peerId] ?? 0) > 0;
           setUnreadWindow(
             chatRow
-              ? { since: chatRow.lastOpenedAt ?? 0, until: openedAt }
+              ? {
+                  since: listedUnread ? (chatRow.lastOpenedAt ?? 0) : openedAt,
+                  until: openedAt,
+                }
               : null,
           );
         }
-        return db.markChatOpened(peerId, openedAt);
+        // Once the mark is written, the chat list beside this conversation
+        // (a wide window) reads its badges and the tab count again.
+        return db
+          .markChatOpened(peerId, openedAt)
+          .then(ChatListScreen.refreshUnread);
       }),
     );
     // Sibling sync 'read': siblings clear their badge for this thread too —
@@ -1568,7 +1660,7 @@ export function ChatThreadScreen({
     return () => {
       closed = true;
       clearFocusedConversation(peerId);
-      quiet(db.markChatOpened(peerId, Date.now()));
+      quiet(db.markChatOpened(peerId, Date.now()), ChatListScreen.refreshUnread);
     };
   }, [peerId, coveredByCall]);
 
@@ -1638,7 +1730,7 @@ export function ChatThreadScreen({
   /** How to refer to them in a sentence: `them` when nobody shared a name. */
   const peerRef = personRef(peerId, chat?.displayName, chat?.localName);
   // Agrees with `name` above: a card that sanitizes to nothing is
-  // not a name, so the header falls to the id face exactly as personName
+  // not a name, so the header says "their profile" exactly as personName
   // falls to the id.
   const named =
     (sanitizeDisplayName(chat?.localName) ||
@@ -1937,8 +2029,8 @@ export function ChatThreadScreen({
       .filter(id => id !== me?.userId && !roomAgents.has(id))
       .map(id => {
         // The disc gets the raw stored name, not nameFor's resolved label:
-        // a monogram sliced from the label's id-fragment fallback reads
-        // "…K" where the disc's documented nameless fallback is the id tail.
+        // the label's id-fragment fallback would give the disc "…" for an
+        // initial, where a person with no name gets the person icon.
         const entry = names.get(id);
         return {
           id,
@@ -2025,13 +2117,14 @@ export function ChatThreadScreen({
   const hasSession = rows.length > 0;
   useEffect(() => {
     let live = true;
-    quiet(messaging.getSafetyNumber(peerId), value => {
-      if (live) setSafety(value);
+    const sameWorkspace = session.captureIdentity();
+    void messaging.getSafetyNumber(peerId).catch(() => null).then(value => {
+      if (live && sameWorkspace()) setSafety(value);
     });
     return () => {
       live = false;
     };
-  }, [peerId, blocked, hasSession]);
+  }, [peerId, blocked, hasSession, chat?.safetyCheckedAt]);
 
   // `peerBlocked` is deliberately absent from this object and must stay absent.
   // `blocked` here means an unaccepted identity change and nothing else;
@@ -2043,6 +2136,12 @@ export function ChatThreadScreen({
     checkedAt: chat?.safetyCheckedAt ?? null,
     mismatchAt: chat?.safetyMismatchAt ?? null,
   });
+  const safetyCheckedLabel = 'Safety number checked';
+  const showSafetyChecked = groupKnown && !isRoom && typingLabel === null &&
+    safetyState === 'matched' && chat?.identityChangedAt == null &&
+    singlePairCheck?.peerId === peerId && singlePairCheck.checkedAt === chat?.safetyCheckedAt &&
+    singlePairCheck.isCurrent();
+  const peerSubtitle = typingLabel ?? (isRoom ? (roomPeople ? `Group · ${roomPeople}` : 'Group') : null);
 
   // Accepting is not verifying, but a recorded match makes the reminder moot.
   useEffect(() => {
@@ -2201,6 +2300,7 @@ export function ChatThreadScreen({
     () => () => {
       if (flashTimer.current) clearTimeout(flashTimer.current);
       if (scrollRetryTimer.current) clearTimeout(scrollRetryTimer.current);
+      if (railRevealFrame.current !== null) cancelAnimationFrame(railRevealFrame.current);
     },
     [],
   );
@@ -2328,8 +2428,7 @@ export function ChatThreadScreen({
    * one step — a quoted message far up, the unread divider in a long
    * thread. Land near it by the average row height, then ask once more when
    * that region has rendered; once only, so an index the list can never
-   * measure does not loop. The rail's own scroll is to a cell just pressed,
-   * so it never arrives here.
+   * measure does not loop. The rail scrolls once its own cell has laid out.
    */
   const onScrollToIndexFailed = useCallback(
     (info: { index: number; averageItemLength: number }) => {
@@ -2459,17 +2558,43 @@ export function ChatThreadScreen({
     dragging.current = false;
   }, []);
 
+  const revealRail = useCallback((row: db.MessageRow) => {
+    const { msgId, direction, peerId: peer } = row;
+    const isOpen = () =>
+      peerIdRef.current === peer &&
+      railForRef.current?.msgId === msgId &&
+      railForRef.current?.direction === direction;
+    if (!isOpen()) return;
+
+    railLayoutKnown.current = true;
+    if (railRevealFrame.current !== null) cancelAnimationFrame(railRevealFrame.current);
+    // Run after the list has recorded the expanded cell and viewport layouts.
+    // Their measured sizes include wrapped actions and the space above the composer.
+    railRevealFrame.current = requestAnimationFrame(() => {
+      railRevealFrame.current = null;
+      if (!isOpen() || dragging.current) return;
+      const index = itemsRef.current.findIndex(item =>
+        !item.call && item.divider == null &&
+        item.row.msgId === msgId && item.row.direction === direction,
+      );
+      if (index >= 0) listRef.current?.scrollToIndex({ index, viewPosition: 1, animated: !reduceMotion });
+    });
+  }, [reduceMotion]);
+
   // The keyboard, the error strip and the jump bar all change the list's
-  // height; re-anchor instead of pushing the newest message out of view.
+  // height. Keep the open actions, or the newest message, above that edge.
   const onListLayout = useCallback(() => {
-    if (atBottom.current && !railOpenRef.current && reactionDetailRef.current === null) {
+    const selected = railForRef.current;
+    if (selected) {
+      if (railLayoutKnown.current) revealRail(selected);
+    } else if (atBottom.current && reactionDetailRef.current === null) {
       listRef.current?.scrollToEnd({ animated: false });
     }
-  }, []);
+  }, [revealRail]);
 
   const onContentSizeChange = useCallback(() => {
-    // An open rail is 92pt of content the person is reading: growing the list
-    // must not yank it out from under them.
+    // The selected cell's layout keeps its actions in view. A generic
+    // scroll to the newest message would pull those actions off screen.
     if (railOpenRef.current || reactionDetailRef.current !== null) return;
     // The unread divider's one landing: the first resize that has it on
     // glass opens the thread THERE rather than at the end, and hands the
@@ -2744,7 +2869,7 @@ export function ChatThreadScreen({
   );
 
   const toggleRail = useCallback(
-    (row: db.MessageRow, index: number, intent: RailIntent = 'react') => {
+    (row: db.MessageRow, intent: RailIntent = 'react') => {
       setReactionDetail(null);
       railScrollOrigin.current = scrollOffset.current;
       const current = railForRef.current;
@@ -2753,21 +2878,11 @@ export function ChatThreadScreen({
       // Only the plain (long-press / React) entry toggles. An explicit intent
       // has somewhere to arrive at, so it must never close what it asked for.
       const closing = same && intent === 'react';
+      if (!same || closing) railLayoutKnown.current = false;
       setRailIntent(intent);
       setRailFor(closing ? null : row);
-      if (closing) return;
-      // The rail plus its action strip is 92pt below a bubble that may be at
-      // the bottom edge; bring the whole block into view. dragging.current is
-      // false here, so this scroll cannot dismiss what it was called to show.
-      requestAnimationFrame(() =>
-        listRef.current?.scrollToIndex({
-          index,
-          viewPosition: 1,
-          animated: !reduceMotion,
-        }),
-      );
     },
-    [reduceMotion],
+    [],
   );
 
   const openReactionDetail = useCallback(
@@ -3218,9 +3333,20 @@ export function ChatThreadScreen({
     };
   }, [peerId]);
 
+  /** False once this visit has ended (Back, another chat, a relock): bytes
+   * read for a tap after that never start the player. */
+  const visitShown = useRef(true);
+  useEffect(() => {
+    visitShown.current = true;
+    return () => {
+      visitShown.current = false;
+    };
+  }, []);
+
   const onToggleVoice = useCallback(
     (row: db.MessageRow) => {
       const key = `${row.msgId}:${row.direction}`;
+      const sameSession = session.captureIdentity();
       void (async () => {
         if (playingVoice === key) {
           setPlayingVoice(null);
@@ -3231,7 +3357,7 @@ export function ChatThreadScreen({
         try {
           // Loaded on tap, never held in list state (see VoiceContent).
           const att = await db.getAttachment(row.msgId, row.direction);
-          if (!att?.dataB64) return;
+          if (!att?.dataB64 || !visitShown.current || !sameSession()) return;
           const decoded = await startPlayback(att.dataB64);
           setVoiceElapsed(0);
           setPlayingVoice(key);
@@ -3322,12 +3448,8 @@ export function ChatThreadScreen({
     setDrawer(current => (current === next ? 'none' : next));
   }, [setDrawer]);
 
-  /** The composer taking focus: the drawers close (the keyboard takes their
-   * place) and so does an open reaction rail. The rail is revealed at the
-   * BOTTOM of the viewport — exactly the edge the keyboard then covers — and
-   * the re-anchor is deliberately skipped while a rail is open, so it sat
-   * open off glass. The person has moved on to typing; a selection they
-   * cannot see is not a selection. */
+  /** Focusing the composer clears the drawers and message actions so the
+   * keyboard does not compete with them for space. */
   const focusComposer = useCallback(() => {
     setDrawer('none');
     setRailFor(null);
@@ -3435,7 +3557,7 @@ export function ChatThreadScreen({
   const threadEmpty = rowsLoaded && rows.length === 0;
   /** Whether a message on screen wears the AI tag, by the same rule the
    * rows themselves use. The tag is explained once, under the encryption
-   * rule, and only where it appears. */
+   * note, and only where it appears. */
   const showsAiTag = useMemo(
     () =>
       rows.some(row =>
@@ -3443,18 +3565,26 @@ export function ChatThreadScreen({
       ),
     [rows, isRoom, isAgentId, peerIsAgent],
   );
-  const meUserId = me?.userId;
-  const meDisplayName = me?.displayName;
-  const meAvatar = me?.avatarB64;
+  const offersCalls = isRoom ? roomCallOffered : groupKnown && !!onStartCall && !sendsNothing;
+  const encryptionNotice = isRoom
+    ? offersCalls
+      ? 'Messages and calls in this group are end-to-end encrypted.'
+      : 'Messages in this group are end-to-end encrypted.'
+    : offersCalls
+      ? 'Messages and calls in this chat are end-to-end encrypted.'
+      : 'Messages in this chat are end-to-end encrypted.';
   const listHeader = useMemo(
     () => (
       <View>
-        <RuledLabel
-          label="End-to-end encrypted"
-          minHeight={31}
-          marginTop={8}
-          marginBottom={12}
-        />
+        <View testID="thread-encryption-chip" style={styles.encryptionNotice}>
+          <Icon name="lock-closed-outline" size={t.layout.icon.chevron} color={t.color.bubbleInMeta} />
+          <Text
+            testID="thread-encryption-notice"
+            style={[t.type.compactBody, styles.encryptionText, { color: t.color.bubbleInMeta }]}
+          >
+            {encryptionNotice}
+          </Text>
+        </View>
         {showsAiTag ? (
           <View style={styles.aiTagInfo}>
             <InfoDisclosure
@@ -3466,25 +3596,7 @@ export function ChatThreadScreen({
         ) : null}
         {threadEmpty ? (
           <View style={styles.emptyThread}>
-            <QuietRoom
-              {...(meUserId
-                ? {
-                    you: {
-                      peerId: meUserId,
-                      displayName: meDisplayName,
-                      photoB64: meAvatar,
-                    },
-                  }
-                : {})}
-              them={{
-                peerId,
-                displayName:
-                  sanitizeDisplayName(chat?.localName) ||
-                  sanitizeDisplayName(chat?.displayName),
-                photoB64: chat?.avatarB64,
-              }}
-              accessibilityLabel={`A private room for you and ${peerRef}`}
-            />
+            <QuietRoom />
             <Text
               accessibilityRole="header"
               style={[
@@ -3493,7 +3605,7 @@ export function ChatThreadScreen({
                 { color: t.color.inkStrong },
               ]}
             >
-              This room is ready.
+              No messages yet
             </Text>
             <Text
               style={[
@@ -3512,15 +3624,8 @@ export function ChatThreadScreen({
     ),
     [
       threadEmpty,
+      encryptionNotice,
       showsAiTag,
-      meUserId,
-      meDisplayName,
-      meAvatar,
-      peerId,
-      chat?.localName,
-      chat?.displayName,
-      chat?.avatarB64,
-      peerRef,
       named,
       name,
       t,
@@ -3529,7 +3634,7 @@ export function ChatThreadScreen({
   );
 
   const renderItem = useCallback(
-    ({ item, index }: { item: ThreadItem; index: number }) => {
+    ({ item }: { item: ThreadItem }) => {
       const quoted = quotedFor(item);
       // "You", or my name for them: the quoted ROW's authorship, resolved as
       // every author label is — in a room the authenticated author, in a 1:1
@@ -3541,32 +3646,33 @@ export function ChatThreadScreen({
             ? nameFor(quoted.authorId)
             : name
         : undefined;
+      const railOpen = !item.call && item.divider == null &&
+        railFor?.msgId === item.row.msgId && railFor.direction === item.row.direction;
       return (
-      <View>
+      <View
+        testID={railOpen ? `thread-action-cell-${item.row.msgId}` : undefined}
+        onLayout={railOpen ? () => revealRail(item.row) : undefined}
+      >
         {item.newDay ? (
-          <RuledLabel
-            label={dayLabel(item.row.ts)}
-            role="timeStatus"
-            marginTop={16}
-            marginBottom={8}
-          />
+          <Text
+            testID={`thread-date-${item.row.msgId}`}
+            style={[t.type.compactStrong, styles.dayChip, { color: t.color.bubbleInMeta }]}
+          >
+            {dayLabel(item.row.ts)}
+          </Text>
         ) : null}
         {item.divider != null ? (
-          // The unread divider: the date divider's ruled line, spoken as
-          // one header so a screen reader can jump to where the new
-          // messages start.
+          // The unread divider is spoken as one header so a screen reader
+          // can jump to where the new messages start.
           <View
             testID="unread-divider"
             accessible
             accessibilityRole="header"
             accessibilityLabel={COPY.newMessages(item.divider)}
           >
-            <RuledLabel
-              label={COPY.newMessages(item.divider)}
-              minHeight={31}
-              marginTop={8}
-              marginBottom={8}
-            />
+            <Text style={[styles.eventText, styles.unreadLine]}>
+              {COPY.newMessages(item.divider)}
+            </Text>
           </View>
         ) : item.call ? (
           <CallLogChip
@@ -3580,7 +3686,6 @@ export function ChatThreadScreen({
         <>
         <MessageRow
           item={item}
-          index={index}
           theme={t}
           viewportWidth={paneWidth}
           reduceMotion={reduceMotion}
@@ -3615,10 +3720,7 @@ export function ChatThreadScreen({
                 )
               : null
           }
-          railOpen={
-            railFor?.msgId === item.row.msgId &&
-            railFor?.direction === item.row.direction
-          }
+          railOpen={railOpen}
           railIntent={railIntent}
           onLongPress={toggleRail}
           onReact={onReact}
@@ -3665,7 +3767,7 @@ export function ChatThreadScreen({
                 includesMine={selected.includesMine}
                 disabled={blocked || peerBlocked}
                 onClose={closeReactionDetail}
-                onChange={() => toggleRail(item.row, index)}
+                onChange={() => toggleRail(item.row)}
                 onRemove={() => {
                   const own = reactionsRef.current.get(`${item.row.msgId}:${item.row.direction}`)
                     ?.find(reaction => reaction.direction === 'out');
@@ -3683,6 +3785,9 @@ export function ChatThreadScreen({
     },
     [
       t,
+      styles.dayChip,
+      styles.eventText,
+      styles.unreadLine,
       name,
       revealQuoted,
       flashKey,
@@ -3705,6 +3810,7 @@ export function ChatThreadScreen({
       closeReactionDetail,
       fanoutFailures,
       railFor,
+      revealRail,
       onStartCall,
       startDirectCall,
       startRoomCall,
@@ -3774,6 +3880,7 @@ export function ChatThreadScreen({
                 : onOpenPeerProfile
             }
             disabled={isRoom && !onOpenGroupProfile}
+            accessibilityState={{ disabled: isRoom && !onOpenGroupProfile }}
             accessibilityRole="button"
             // A room's label carries what the header SHOWS — the name, the
             // word, the head count — because an explicit label silences the
@@ -3782,9 +3889,7 @@ export function ChatThreadScreen({
             accessibilityLabel={
               isRoom
                 ? `${roomName}, group${roomPeopleSpoken ? `, ${roomPeopleSpoken}` : ''}`
-                : named
-                  ? `Open ${name}’s profile`
-                  : 'Open their profile'
+                : `${named ? `Open ${name}’s profile` : 'Open their profile'}${showSafetyChecked ? `, ${safetyCheckedLabel}` : ''}`
             }
             {...(isRoom ? { accessibilityHint: 'Opens group details' } : {})}
             testID={isRoom ? 'thread-room-header' : 'thread-peer-header'}
@@ -3794,10 +3899,10 @@ export function ChatThreadScreen({
               pressed && { backgroundColor: t.color.pineWash },
             ]}
           >
-            {/* A person is a circle; a room is the walled square with a
-                doorway — the same signal the chat list row carries, in the
-                same slot. Its monogram derives from the room's NAME, with
-                the ULID-tail fallback the design blesses for a nameless room. */}
+            {/* A person's circle carries initials; a room's carries the
+                people icon (RoomMark) — the same signal the chat list row
+                carries, in the same slot. The mark draws no letters, so a
+                room with no name needs no fallback in it. */}
             {isRoom ? (
               <RoomMark
                 roomId={peerId}
@@ -3819,34 +3924,50 @@ export function ChatThreadScreen({
             <View style={styles.peerText}>
               <Text
                 numberOfLines={1}
+                maxFontSizeMultiplier={1.6}
+                adjustsFontSizeToFit
+                minimumFontScale={0.7}
                 style={[
-                  // An id fragment is data, not a name — the chat list shows
-                  // it the same way. A room always has a name-shaped label.
-                  isRoom || named ? t.type.rowTitle : t.type.utilityData,
+                  // A person who shared no name is the tail of their ID in
+                  // the face a name has, as the chat list and New chat draw
+                  // it: the monospace face is for IDs compared one character
+                  // at a time.
+                  t.type.rowTitle,
                   { color: t.color.inkStrong },
                 ]}
               >
                 {isRoom ? roomName : name}
               </Text>
-              <Text style={[t.type.timeStatus, { color: t.color.inkMuted }]}>
-                {/* "Just you two" is a two-seat commitment in the product's
-                    own words and may not appear over a roster; the
-                    room says how many seats its fold actually holds, in the
-                    idiom the calls tab already uses (" · "). While someone
-                    is typing, the narration takes the slot and gives it
-                    back. */}
-                {typingLabel ??
-                  (isRoom
-                    ? roomPeople
-                      ? `Group · ${roomPeople}`
-                      : 'Group'
-                    : 'Just you two')}
-              </Text>
+              {peerSubtitle ? (
+                <Text
+                  numberOfLines={1}
+                  maxFontSizeMultiplier={1.6}
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.7}
+                  style={[t.type.compactBody, { color: t.color.inkMuted }]}
+                >
+                  {peerSubtitle}
+                </Text>
+              ) : showSafetyChecked ? (
+                <View style={styles.safetySubtitle}>
+                  <Icon name="shield-checkmark-outline" size={t.layout.icon.chevron} color={t.color.inkMuted} />
+                  <Text
+                    testID="thread-safety-checked"
+                    numberOfLines={1}
+                    maxFontSizeMultiplier={1.6}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.7}
+                    style={[t.type.compactBody, styles.safetySubtitleText, { color: t.color.inkMuted }]}
+                  >
+                    {safetyCheckedLabel}
+                  </Text>
+                </View>
+              ) : null}
             </View>
           </Pressable>
         }
         right={
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+          <View style={styles.headerActions}>
             {/* FIND COMES FIRST, before the call glyphs: the call buttons
                 keep the outermost corner they have always had, so nothing a
                 person already knows moves. The glyph does not scale (the
@@ -3864,7 +3985,7 @@ export function ChatThreadScreen({
                 pressed && { backgroundColor: t.color.pineWash },
               ]}
             >
-              <FindGlyph color={t.color.inkStrong} />
+              <FindGlyph size={t.layout.icon.header} color={t.color.pine} />
             </Pressable>
             {/* Two buttons, not one with a hidden long-press. A long-press
                 that is the ONLY way to reach audio is a feature most people
@@ -3887,7 +4008,7 @@ export function ChatThreadScreen({
 
                 Both shapes keep the onStartCall doctrine: an unwired callback
                 or an unfolded roster offers no button at all. */}
-            {(isRoom ? roomCallOffered : groupKnown && !!onStartCall && !sendsNothing)
+            {offersCalls
               ? ([
                   // Audio first, video second. The order is the ORDER ON
                   // SCREEN, left to right — there is no separate layout to
@@ -3957,8 +4078,8 @@ export function ChatThreadScreen({
                     ]}
                   >
                     <Glyph
-                      size={24}
-                      color={stopped ? t.color.inkMuted : t.color.inkStrong}
+                      size={t.layout.icon.header}
+                      color={stopped ? t.color.inkMuted : t.color.pine}
                     />
                   </Pressable>
                   );
@@ -3968,6 +4089,11 @@ export function ChatThreadScreen({
         }
       />
       )}
+      <View
+        testID="thread-header-edge"
+        pointerEvents="none"
+        style={{ height: t.hairline, backgroundColor: t.color.barLine }}
+      />
 
       {callRefusal ? (
         <View style={{ paddingHorizontal: t.layout.gutter }}>
@@ -3978,7 +4104,7 @@ export function ChatThreadScreen({
           />
           {callRefusal.openSettings ? (
             <TextAction
-              label="Open Settings"
+              label="Open system settings"
               onPress={() => quiet(Linking.openSettings())}
               testID="call-open-settings"
             />
@@ -4025,6 +4151,7 @@ export function ChatThreadScreen({
       <FlatList
         ref={listRef}
         testID="thread-list"
+        style={styles.list}
         data={items}
         keyExtractor={threadKey}
         onScroll={onScroll}
@@ -4101,12 +4228,7 @@ export function ChatThreadScreen({
             },
           ]}
         >
-          <Text
-            allowFontScaling={false}
-            style={[t.type.iconGlyph, { color: t.color.inkStrong }]}
-          >
-            ↓
-          </Text>
+          <Icon name="chevron-down" size={20} color={t.color.inkStrong} />
           <Text style={[t.type.compactStrong, { color: t.color.pine }]}>
             {hasNew ? 'New messages' : 'Latest messages'}
           </Text>
@@ -4192,7 +4314,7 @@ export function ChatThreadScreen({
                   ]}
                 >
                   <Text style={[t.type.buttonCompact, { color: t.color.pine }]}>
-                    Open Settings
+                    Open system settings
                   </Text>
                 </Pressable>
               ) : null}
@@ -4423,10 +4545,11 @@ export function ChatThreadScreen({
         <View
           testID="photo-review"
           style={[
-            styles.voiceBar,
+            styles.composerWrap,
             { flexDirection: 'column', alignItems: 'stretch', gap: t.space.s4 },
           ]}
         >
+          <TrayInsetGround theme={t} />
           <Image
             source={{
               uri: `data:image/jpeg;base64,${photoReview.picked.base64}`,
@@ -4441,7 +4564,7 @@ export function ChatThreadScreen({
               width: '100%',
               maxHeight: PHOTO_REVIEW_MAX_HEIGHT,
               aspectRatio: photoAspect(photoReview.picked),
-              borderRadius: t.radius.bubble,
+              borderRadius: t.radius.photo,
               backgroundColor: t.color.paperSheet,
               borderWidth: t.hairline,
               borderColor: t.color.lineSoft,
@@ -4458,16 +4581,17 @@ export function ChatThreadScreen({
             style={{
               flexDirection: 'row',
               alignItems: 'center',
-              gap: t.space.s5,
+              flexWrap: 'wrap',
+              gap: t.space.s2,
             }}
           >
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <Text style={[t.type.compactStrong, { color: t.color.inkStrong }]}>
+            <View style={{ flex: 1, minWidth: t.layout.touchTarget }}>
+              <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
                 {COPY.photoReview}
               </Text>
               {/* The size it will ARRIVE at: the picker re-encoded the
                   original, so the base64 on hand is the honest number. */}
-              <Text style={[t.type.timeStatus, { color: t.color.inkMuted }]}>
+              <Text style={[t.type.secondary, { color: t.color.inkMuted }]}>
                 {COPY.photoSize(photoKilobytes(photoReview.picked.base64))}
               </Text>
             </View>
@@ -4485,7 +4609,7 @@ export function ChatThreadScreen({
               style={styles.composerIcon}
             >
               <CloseGlyph
-                size={20}
+                size={t.layout.icon.action}
                 color={
                   photoReview.kind === 'sending'
                     ? t.color.inkMuted
@@ -5298,13 +5422,6 @@ function Composer({
 }) {
   const styles = stylesFor(t);
   const canSend = draft.trim().length > 0;
-  // The chip is attached to the composer exactly like a drawer, so it flattens
-  // the same seam: two stacked slabs with rounded corners between them would
-  // read as floating cards. The mention PICKER is such a slab and joins it;
-  // the mention chip strip is bare pills on the ground, so it does not — a
-  // squared corner under nothing solid reads as a glitch.
-  const open =
-    drawer !== 'none' || chip !== null || mention.choices.length > 0;
   // A ref, not state: the input stays uncontrolled with respect to selection,
   // so a programmatic cursor can never fight the person typing.
   const selection = useRef({ start: 0, end: 0 });
@@ -5335,14 +5452,10 @@ function Composer({
 
   return (
     <View
-      style={[
-        styles.composerWrap,
-        {
-          backgroundColor: t.color.paperGround,
-          borderTopColor: t.color.lineSoft,
-        },
-      ]}
+      testID="composer-tray"
+      style={styles.composerWrap}
     >
+      <TrayInsetGround theme={t} />
       {/* What this message is about to do to another one, attached to the
           composer so the answer and the thing answered stay together. */}
       {chip ? (
@@ -5382,7 +5495,6 @@ function Composer({
             accessibilityRole="button"
             accessibilityLabel="Cancel"
             testID="composer-chip-cancel"
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
             style={({ pressed }) => [
               styles.chipCancel,
               {
@@ -5391,7 +5503,7 @@ function Composer({
               },
             ]}
           >
-            <CloseGlyph size={16} color={t.color.inkMuted} />
+            <CloseGlyph size={t.layout.icon.chevron} color={t.color.inkMuted} />
           </Pressable>
         </View>
       ) : null}
@@ -5416,18 +5528,8 @@ function Composer({
       ) : null}
 
       {drawer === 'attach' ? (
-        <View
-          style={[
-            styles.drawer,
-            {
-              backgroundColor: t.color.paperLayer,
-              borderColor: t.color.lineStrong,
-              borderTopLeftRadius: t.radius.drawer,
-              borderTopRightRadius: t.radius.drawer,
-            },
-          ]}
-        >
-          <View style={styles.drawerGrid}>
+        <View testID="composer-attach-drawer" style={[groupedList(t), styles.attachDrawer]}>
+          <View testID="composer-attach-actions" style={[groupedCell(t), styles.drawerGrid]}>
             <DrawerAction
               theme={t}
               label="Photos"
@@ -5523,7 +5625,7 @@ function Composer({
                 testID="voice-discard"
                 style={styles.composerIcon}
               >
-                <CloseGlyph size={20} color={t.color.danger} />
+                <CloseGlyph size={t.layout.icon.action} color={t.color.danger} />
               </Pressable>
               {/* The level is a fact about the microphone, so it is drawn
                   rather than described: a bar that does not move is how a
@@ -5549,7 +5651,7 @@ function Composer({
                 testID="voice-stop"
                 style={styles.composerIcon}
               >
-                <PauseGlyph size={20} color={t.color.inkStrong} />
+                <PauseGlyph size={t.layout.icon.action} color={t.color.pine} />
               </Pressable>
             </>
           ) : (
@@ -5561,7 +5663,7 @@ function Composer({
                 testID="voice-discard"
                 style={styles.composerIcon}
               >
-                <CloseGlyph size={20} color={t.color.danger} />
+                <CloseGlyph size={t.layout.icon.action} color={t.color.danger} />
               </Pressable>
               <Pressable
                 onPress={voice.onPreview}
@@ -5573,9 +5675,9 @@ function Composer({
                 style={styles.composerIcon}
               >
                 {voice.previewing ? (
-                  <PauseGlyph size={20} color={t.color.inkStrong} />
+                  <PauseGlyph size={t.layout.icon.action} color={t.color.pine} />
                 ) : (
-                  <PlayGlyph size={20} color={t.color.inkStrong} />
+                  <PlayGlyph size={t.layout.icon.action} color={t.color.pine} />
                 )}
               </Pressable>
               {/* Said plainly, because the whole point of this state is that
@@ -5600,9 +5702,6 @@ function Composer({
                     style={[
                       styles.sendDisc,
                       {
-                        width: t.layout.sendDisc,
-                        height: t.layout.sendDisc,
-                        borderRadius: t.layout.sendDisc / 2,
                         backgroundColor: pressed
                           ? t.color.pinePressed
                           : t.color.pine,
@@ -5612,12 +5711,7 @@ function Composer({
                       },
                     ]}
                   >
-                    <Text
-                      allowFontScaling={false}
-                      style={[t.type.iconGlyph, { color: t.color.onPine }]}
-                    >
-                      ↑
-                    </Text>
+                    <Icon name="arrow-up" size={t.layout.icon.action} color={t.color.onPine} />
                   </View>
                 )}
               </Pressable>
@@ -5649,7 +5743,7 @@ function Composer({
             style={{ maxHeight: MENTION_PICKER_MAX_HEIGHT }}
             keyboardShouldPersistTaps="always"
           >
-            {mention.choices.map(m => (
+            {mention.choices.map((m, i) => (
               <Pressable
                 key={m.id}
                 onPress={() => mention.onPick(m.id)}
@@ -5658,25 +5752,25 @@ function Composer({
                 testID={`mention-pick-${m.id}`}
                 style={({ pressed }) => [
                   styles.mentionRow,
-                  { minHeight: t.layout.touchTarget },
+                  { minHeight: t.layout.rowHeight },
                   pressed && { backgroundColor: t.color.pineWash },
                 ]}
               >
                 <Avatar
                   peerId={m.id}
                   displayName={m.rawName}
-                  size={t.layout.avatar.room}
+                  size={t.layout.avatar.person}
                 />
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    t.type.compactStrong,
-                    styles.mentionName,
-                    { color: t.color.inkStrong },
-                  ]}
-                >
-                  {m.name}
-                </Text>
+                <View style={groupedRowBody(t, i === 0)}>
+                  <Text
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.7}
+                    style={[t.type.body, styles.mentionName, { color: t.color.inkStrong }]}
+                  >
+                    {m.name}
+                  </Text>
+                </View>
               </Pressable>
             ))}
           </ScrollView>
@@ -5703,7 +5797,7 @@ function Composer({
               ]}
             >
               <Text
-                style={[t.type.compactStrong, { color: t.color.pine }]}
+                style={[t.type.compactStrong, { color: t.color.pine, flexShrink: 1 }]}
               >
                 @{chipItem.name}
               </Text>
@@ -5712,32 +5806,15 @@ function Composer({
                 accessibilityRole="button"
                 accessibilityLabel={`Remove the mention of ${chipItem.name}`}
                 testID={`mention-chip-remove-${chipItem.start}`}
-                hitSlop={{ top: 8, bottom: 8, left: 4, right: 8 }}
                 style={styles.mentionChipCancel}
               >
-                <Text style={[t.type.iconGlyph, { color: t.color.inkMuted }]}>
-                  ✕
-                </Text>
+                <Icon name="close" size={t.layout.icon.chevron} color={t.color.inkMuted} />
               </Pressable>
             </View>
           ))}
         </View>
       ) : null}
-      <View
-        style={[
-          styles.composer,
-          {
-            backgroundColor: t.color.paperSheet,
-            // In light the pill is white on a white bar and has only its edge,
-            // so the edge is the field boundary ink (3:1 against the ground),
-            // not a soft line.
-            borderColor: t.color.lineField,
-            borderRadius: t.radius.composer,
-            borderTopLeftRadius: open ? 0 : t.radius.composer,
-            borderTopRightRadius: open ? 0 : t.radius.composer,
-          },
-        ]}
-      >
+      <View style={styles.composer}>
         <Pressable
           onPress={() => onOpenDrawer('attach')}
           accessibilityRole="button"
@@ -5745,28 +5822,16 @@ function Composer({
           accessibilityHint={COPY.attachHint}
           accessibilityState={{ expanded: drawer === 'attach' }}
           testID="composer-attach"
-          style={({ pressed }) => [
-            styles.composerIcon,
-            { borderRadius: t.radius.circle },
-            pressed && { backgroundColor: t.color.pineWash },
-          ]}
+          style={[styles.composerIcon, styles.composerAttach]}
         >
-          <Text
-            allowFontScaling={false}
-            style={[t.type.iconGlyph, { color: t.color.inkMuted }]}
-          >
-            +
-          </Text>
+          <Icon name="add" size={t.layout.icon.action} color={t.color.onAccentTint} />
         </Pressable>
 
         <TextInput
-          style={[
-            t.type.input,
-            styles.composerInput,
-            { color: t.color.inkStrong },
-          ]}
+          style={[field(t, 'grouped'), styles.composerInput]}
           placeholder={name ? `Message ${name}` : 'Message'}
-          placeholderTextColor={t.color.inkMuted}
+          accessibilityLabel={name ? `Message ${name}` : 'Message'}
+          placeholderTextColor={placeholderColor(t)}
           // The system keyboard follows the palette: with nothing said here
           // iOS raised a light keyboard over the dark thread. `scheme` is
           // the token set's own name for itself — the one place a platform
@@ -5802,12 +5867,7 @@ function Composer({
             pressed && { backgroundColor: t.color.pineWash },
           ]}
         >
-          <Text
-            allowFontScaling={false}
-            style={[t.type.iconGlyph, { color: t.color.inkMuted }]}
-          >
-            ☺
-          </Text>
+          <Icon name="happy-outline" size={t.layout.icon.action} color={t.color.pine} />
         </Pressable>
 
         {/* The mic takes this slot only when the send control would be
@@ -5822,24 +5882,12 @@ function Composer({
             accessibilityRole="button"
             accessibilityLabel="Record a voice message"
             testID="composer-mic"
-            style={styles.composerIcon}
+            style={({ pressed }) => {
+              const fill = pressed ? t.color.pinePressed : t.color.pine;
+              return [styles.sendDisc, { backgroundColor: fill, borderColor: fill }];
+            }}
           >
-            {({ pressed }) => (
-              <View
-                style={[
-                  styles.sendDisc,
-                  {
-                    width: t.layout.sendDisc,
-                    height: t.layout.sendDisc,
-                    borderRadius: t.layout.sendDisc / 2,
-                    backgroundColor: pressed ? t.color.pineWash : 'transparent',
-                    borderColor: t.color.pineLine,
-                  },
-                ]}
-              >
-                <MicGlyph size={20} color={t.color.pine} />
-              </View>
-            )}
+            <MicGlyph size={t.layout.icon.action} color={t.color.onPine} />
           </Pressable>
         ) : (
         <Pressable
@@ -5849,45 +5897,17 @@ function Composer({
           accessibilityLabel="Send message"
           accessibilityState={{ disabled: !canSend }}
           testID="composer-send"
-          style={styles.composerIcon}
+          style={({ pressed }) => {
+            const fill = pressed ? t.color.pinePressed : t.color.pine;
+            return [
+              styles.sendDisc,
+              canSend
+                ? { backgroundColor: fill, borderColor: fill }
+                : { borderColor: t.color.lineSoft },
+            ];
+          }}
         >
-          {/* A filled forest disc with a white arrow once there is something
-              to send. The mic that holds this slot while there is nothing to
-              send is an outlined forest ring, so outlined turning filled is
-              what says "ready to send"; a disabled send recedes to a soft
-              ring and a muted arrow. */}
-          {({ pressed }) => (
-            <View
-              style={[
-                styles.sendDisc,
-                {
-                  width: t.layout.sendDisc,
-                  height: t.layout.sendDisc,
-                  borderRadius: t.layout.sendDisc / 2,
-                  backgroundColor: !canSend
-                    ? 'transparent'
-                    : pressed
-                      ? t.color.pinePressed
-                      : t.color.pine,
-                  borderColor: !canSend
-                    ? t.color.lineSoft
-                    : pressed
-                      ? t.color.pinePressed
-                      : t.color.pine,
-                },
-              ]}
-            >
-              <Text
-                allowFontScaling={false}
-                style={[
-                  t.type.iconGlyph,
-                  { color: canSend ? t.color.onPine : t.color.inkMuted },
-                ]}
-              >
-                ↑
-              </Text>
-            </View>
-          )}
+          <Icon name="arrow-up" size={t.layout.icon.action} color={canSend ? t.color.onPine : t.color.inkMuted} />
         </Pressable>
         )}
       </View>
@@ -5896,18 +5916,14 @@ function Composer({
 }
 
 /**
- * One attach choice: a disc of line art with its name underneath.
- *
- * The description each row used to carry moved to `accessibilityHint`, not
- * to nothing — a screen reader still hears "Not saved to your Photos", and
- * the sighted version of the one disclosure that matters sits under the grid
- * where it is said once instead of four times.
+ * One attach choice, with a disc and a label. The disclosure under the grid
+ * explains the choices and each control keeps its own accessibility hint.
  */
 function DrawerAction({
   theme: t,
   label,
   hint,
-  icon: Icon,
+  icon: Glyph,
   onPress,
   testID,
 }: {
@@ -5930,22 +5946,23 @@ function DrawerAction({
     >
       {({ pressed }) => (
         <>
-          {/* A secondary choice, so charcoal line art on a white disc with
-              a gray ring; the press darkens the disc. */}
           <View
             style={[
               styles.drawerDisc,
               {
-                backgroundColor: pressed ? t.color.paperInset : t.color.paperSheet,
-                borderColor: t.color.lineSoft,
+                backgroundColor: t.color.accentTint,
+                opacity: pressed ? 0.8 : 1,
               },
             ]}
           >
-            <Icon size={22} color={t.color.inkStrong} />
+            <Glyph size={t.layout.icon.action} color={t.color.onAccentTint} />
           </View>
           <Text
             numberOfLines={1}
-            style={[t.type.utilityLabel, styles.drawerLabel, { color: t.color.inkBody }]}
+            adjustsFontSizeToFit
+            minimumFontScale={0.7}
+            maxFontSizeMultiplier={1.6}
+            style={[t.type.bodyStrong, styles.drawerLabel, { color: t.color.pine }]}
           >
             {label}
           </Text>
@@ -5957,7 +5974,6 @@ function DrawerAction({
 
 interface MessageRowProps {
   item: ThreadItem;
-  index: number;
   theme: Theme;
   viewportWidth: number;
   reduceMotion: boolean;
@@ -5999,7 +6015,7 @@ interface MessageRowProps {
   deliveryNotice: string | null;
   railOpen: boolean;
   railIntent: RailIntent;
-  onLongPress: (row: db.MessageRow, index: number, intent?: RailIntent) => void;
+  onLongPress: (row: db.MessageRow, intent?: RailIntent) => void;
   onReact: (row: db.MessageRow, emoji: string) => void;
   onOpenReaction: (row: db.MessageRow, emoji: string) => void;
   onOpenPhoto: (row: db.MessageRow) => void;
@@ -6039,7 +6055,6 @@ interface MessageRowProps {
  */
 function sameRowProps(a: MessageRowProps, b: MessageRowProps): boolean {
   if (
-    a.index !== b.index ||
     a.theme !== b.theme ||
     a.viewportWidth !== b.viewportWidth ||
     a.reduceMotion !== b.reduceMotion ||
@@ -6191,7 +6206,6 @@ const MessageRow = memo(function MessageRowWithProvenance(
 
 function MessageRowInner({
   item,
-  index,
   theme: t,
   viewportWidth,
   reduceMotion,
@@ -6230,6 +6244,15 @@ function MessageRowInner({
   const styles = stylesFor(t);
   const { row, envelope } = item;
   const out = row.direction === 'out';
+  const clock = clockLabel(row.ts);
+  const meta = {
+    theme: t,
+    msgId: row.msgId,
+    clock,
+    out,
+    status: row.status,
+    edited: row.editedAt ? COPY.edited : undefined,
+  };
   const revealQuote =
     quoted && !quoted.deletedAt ? () => onReveal(quoted) : undefined;
   const inRoom = room !== null;
@@ -6262,6 +6285,77 @@ function MessageRowInner({
    */
   const aiSender = aiSenderOf(row, { inRoom, isAgentId, peerIsAgent });
 
+  const noticeLine = (
+    testID: string,
+    sentence: string | null,
+    failure?: string | null,
+    unreadable = false,
+  ) => {
+    const removeLabel = unreadable ? 'Remove this message' : 'Remove this notice';
+    // My line while its change is still sending is what that change's
+    // delivery hangs off, and the store will not remove it until the change
+    // is delivered or has failed: nothing here offers Remove until then.
+    const removable = !(out && row.status === 'pending');
+    const remove = () => {
+      if (removable) onRemove(row);
+    };
+    const toggleActions = () => onLongPress(row);
+    return (
+      <View testID={testID} style={styles.eventLine}>
+        <Pressable
+          testID={`${testID}-control`}
+          style={styles.noticeTarget}
+          onLongPress={removable ? toggleActions : undefined}
+          delayLongPress={t.motion.longPress}
+          onPress={railOpen ? toggleActions : undefined}
+          accessible
+          accessibilityRole="text"
+          accessibilityLabel={[sentence, failure].filter(Boolean).join(' ')}
+          accessibilityActions={removable ? [{ name: 'remove', label: removeLabel }] : undefined}
+          onAccessibilityAction={e => {
+            if (e.nativeEvent.actionName === 'remove') remove();
+          }}
+        >
+          <Text style={[styles.eventText, unreadable && { color: t.color.danger }]}>
+            {sentence}
+            {failure ? (
+              <>
+                {sentence ? ' ' : ''}
+                <Text
+                  testID={`fanout-notice-${row.msgId}`}
+                  style={[t.type.timeStatus, { color: t.color.danger }]}
+                >
+                  {failure}
+                </Text>
+              </>
+            ) : null}
+          </Text>
+        </Pressable>
+        {railOpen && removable ? (
+          <View
+            testID={`message-action-strip-${row.msgId}`}
+            style={[
+              styles.actionStrip,
+              { backgroundColor: t.color.paperLayer, borderBottomColor: t.color.lineSoft },
+            ]}
+          >
+            <Pressable
+              testID={`remove-${row.msgId}`}
+              onPress={remove}
+              accessibilityRole="button"
+              accessibilityLabel={removeLabel}
+              style={styles.actionButton}
+            >
+              <Text maxFontSizeMultiplier={1.6} style={[t.type.buttonCompact, { color: t.color.inkMuted }]}>
+                Remove
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </View>
+    );
+  };
+
   if (row.deletedAt) {
     // Retracted, but not erased from the conversation: a hole where a message
     // was is indistinguishable from one that never arrived. Checked first —
@@ -6278,7 +6372,7 @@ function MessageRowInner({
             ? 0
             : item.firstInGroup
               ? t.space.s5
-              : t.space.s2,
+              : t.space.s1,
           alignItems: out ? 'flex-end' : 'flex-start',
         }}
       >
@@ -6286,7 +6380,7 @@ function MessageRowInner({
           testID={`tombstone-${row.msgId}`}
           accessible
           accessibilityRole="text"
-          accessibilityLabel={sentence}
+          accessibilityLabel={`${sentence} ${clock}`}
           style={[
             styles.bubble,
             styles.tombstone,
@@ -6296,7 +6390,8 @@ function MessageRowInner({
                 viewportWidth * t.layout.bubbleMaxRatio,
               ),
               borderRadius: t.radius.bubble,
-              borderColor: t.color.lineSoft,
+              borderWidth: 0,
+              backgroundColor: out ? t.color.bubbleOut : t.color.bubbleIn,
             },
           ]}
         >
@@ -6304,11 +6399,12 @@ function MessageRowInner({
             style={[
               t.type.message,
               styles.tombstoneText,
-              { color: t.color.inkMuted },
+              { color: out ? t.color.bubbleOutText : t.color.bubbleInText },
             ]}
           >
             {sentence}
           </Text>
+          <MessageMeta {...meta} status={undefined} edited={undefined} />
         </View>
       </View>
     );
@@ -6323,8 +6419,7 @@ function MessageRowInner({
     // The consent announcement rides the same full-width event geometry: a sharing change is an event in the room, not speech.
     envelope?.tcm === 'grp.consent'
   ) {
-    // A membership event is an event in the room, not speech: the notices' full-width ruled geometry, no clock, no
-    // rail. BEFORE the error branch for the same reason shot/timer/vault
+    // A membership event is not speech: its line has no clock. BEFORE the error branch for the same reason shot/timer/vault
     // are — a row of this kind must never print its envelope JSON in a
     // failed bubble with a retry. The whole sentence derives from
     // `row.authorId` (authenticated) against the anchor's owner (constant);
@@ -6337,65 +6432,8 @@ function MessageRowInner({
       selfId,
       nameFor,
     });
-    return (
-      <View
-        testID={`room-event-${row.msgId}`}
-        style={[
-          styles.corruptRow,
-          {
-            borderTopColor: t.color.lineSoft,
-            borderBottomColor: t.color.lineSoft,
-          },
-        ]}
-      >
-        <Text
-          accessible
-          accessibilityRole="text"
-          accessibilityLabel={sentence ?? ''}
-          style={[t.type.compactBody, { color: t.color.inkMuted }]}
-        >
-          {sentence}
-        </Text>
-        {deliveryNotice ? (
-          // The failure line's EVENT-ROW variant: these
-          // rows return before the bubble's notice
-          // block, so a failed leg behind an announcement — the hold
-          // defect's one visible surface — rendered NOWHERE while
-          // renderItem computed the sentence and this branch discarded it.
-          // Same testID family and danger meta type as the bubble variant;
-          // compact, under the sentence, quiet like the row it annotates.
-          <Text
-            testID={`fanout-notice-${row.msgId}`}
-            style={[
-              t.type.timeStatus,
-              styles.eventNotice,
-              { color: t.color.danger },
-            ]}
-          >
-            {deliveryNotice}
-          </Text>
-        ) : null}
-        {/* Removable like every other persistent row. Local only: clearing
-            the announcement never touches the roster, which lives in the
-            slot store. */}
-        <Pressable
-          onPress={() => onRemove(row)}
-          accessibilityRole="button"
-          accessibilityLabel="Remove this notice"
-          testID={`remove-${row.msgId}`}
-          style={({ pressed }) => [
-            styles.textAction,
-            styles.corruptAction,
-            { borderRadius: t.radius.button },
-            pressed && { backgroundColor: t.color.paperInset },
-          ]}
-        >
-          <Text style={[t.type.compactStrong, { color: t.color.inkMuted }]}>
-            Remove
-          </Text>
-        </Pressable>
-      </View>
-    );
+    // Show a failed delivery alongside the event rather than hiding it.
+    return noticeLine(`room-event-${row.msgId}`, sentence, deliveryNotice);
   }
 
   if (!out && row.outsider) {
@@ -6472,9 +6510,8 @@ function MessageRowInner({
   }
 
   if (envelope?.tcm === 'shot') {
-    // The corrupt row's full-width ruled geometry, without the danger: a
-    // notice is information, not an accusation. No rail — but Remove, like
-    // every other persistent row. Checked BEFORE the error branch: a notice
+    // A screenshot notice is information, not an accusation.
+    // Checked BEFORE the error branch: a notice
     // whose wire send never receipted is still true ('You took a
     // screenshot.'), and must never render its envelope JSON in a failed
     // bubble with a retry.
@@ -6497,43 +6534,7 @@ function MessageRowInner({
           ? 'They'
           : peerRef;
     const sentence = out ? COPY.shotOut : COPY.shotIn(subject);
-    return (
-      <View
-        testID={`shot-${row.msgId}`}
-        style={[
-          styles.corruptRow,
-          {
-            borderTopColor: t.color.lineSoft,
-            borderBottomColor: t.color.lineSoft,
-          },
-        ]}
-      >
-        <Text
-          accessible
-          accessibilityRole="text"
-          accessibilityLabel={sentence}
-          style={[t.type.compactBody, { color: t.color.inkMuted }]}
-        >
-          {sentence}
-        </Text>
-        <Pressable
-          onPress={() => onRemove(row)}
-          accessibilityRole="button"
-          accessibilityLabel="Remove this notice"
-          testID={`remove-${row.msgId}`}
-          style={({ pressed }) => [
-            styles.textAction,
-            styles.corruptAction,
-            { borderRadius: t.radius.button },
-            pressed && { backgroundColor: t.color.paperInset },
-          ]}
-        >
-          <Text style={[t.type.compactStrong, { color: t.color.inkMuted }]}>
-            Remove
-          </Text>
-        </Pressable>
-      </View>
-    );
+    return noticeLine(`shot-${row.msgId}`, sentence);
   }
 
   if (envelope?.tcm === 'timer') {
@@ -6569,45 +6570,7 @@ function MessageRowInner({
         : out
           ? COPY.timerOut(label)
           : COPY.timerIn(subject, label);
-    return (
-      <View
-        testID={`timer-${row.msgId}`}
-        style={[
-          styles.corruptRow,
-          {
-            borderTopColor: t.color.lineSoft,
-            borderBottomColor: t.color.lineSoft,
-          },
-        ]}
-      >
-        <Text
-          accessible
-          accessibilityRole="text"
-          accessibilityLabel={sentence}
-          style={[t.type.compactBody, { color: t.color.inkMuted }]}
-        >
-          {sentence}
-        </Text>
-        {/* Removable like every other persistent row. Local only: clearing the
-            notice never touches the setting, which lives on the chat row. */}
-        <Pressable
-          onPress={() => onRemove(row)}
-          accessibilityRole="button"
-          accessibilityLabel="Remove this notice"
-          testID={`remove-${row.msgId}`}
-          style={({ pressed }) => [
-            styles.textAction,
-            styles.corruptAction,
-            { borderRadius: t.radius.button },
-            pressed && { backgroundColor: t.color.paperInset },
-          ]}
-        >
-          <Text style={[t.type.compactStrong, { color: t.color.inkMuted }]}>
-            Remove
-          </Text>
-        </Pressable>
-      </View>
-    );
+    return noticeLine(`timer-${row.msgId}`, sentence);
   }
 
   if (envelope?.tcm === 'vault') {
@@ -6641,45 +6604,7 @@ function MessageRowInner({
         : out
           ? COPY.vaultSetOut(envelope.title ?? '')
           : COPY.vaultSetIn(subject, envelope.title ?? '');
-    return (
-      <View
-        testID={`vault-${row.msgId}`}
-        style={[
-          styles.corruptRow,
-          {
-            borderTopColor: t.color.lineSoft,
-            borderBottomColor: t.color.lineSoft,
-          },
-        ]}
-      >
-        <Text
-          accessible
-          accessibilityRole="text"
-          accessibilityLabel={sentence}
-          style={[t.type.compactBody, { color: t.color.inkMuted }]}
-        >
-          {sentence}
-        </Text>
-        {/* Removable like every other persistent row. Local only: clearing the
-            notice never touches the item, which lives in vault_items. */}
-        <Pressable
-          onPress={() => onRemove(row)}
-          accessibilityRole="button"
-          accessibilityLabel="Remove this notice"
-          testID={`remove-${row.msgId}`}
-          style={({ pressed }) => [
-            styles.textAction,
-            styles.corruptAction,
-            { borderRadius: t.radius.button },
-            pressed && { backgroundColor: t.color.paperInset },
-          ]}
-        >
-          <Text style={[t.type.compactStrong, { color: t.color.inkMuted }]}>
-            Remove
-          </Text>
-        </Pressable>
-      </View>
-    );
+    return noticeLine(`vault-${row.msgId}`, sentence);
   }
 
   if (row.status === 'error') {
@@ -6700,6 +6625,7 @@ function MessageRowInner({
               behind a danger outline: a failed message must not look
               delivered, so it never takes the pine fill. */}
           <View
+            testID={`failed-bubble-${row.msgId}`}
             style={[
               styles.bubble,
               styles.failedBubble,
@@ -6709,10 +6635,10 @@ function MessageRowInner({
                   viewportWidth * t.layout.bubbleMaxRatio,
                 ),
                 minWidth: t.layout.bubbleMinWidth,
-                paddingHorizontal: 12,
-                paddingVertical: 9,
-                borderRadius: t.radius.bubble,
-                borderBottomRightRadius: t.radius.tail,
+                paddingHorizontal: t.space.s5,
+                paddingVertical: t.space.s4,
+                borderTopRightRadius: item.firstInGroup ? t.radius.bubble : t.radius.tail,
+                borderBottomRightRadius: item.lastInGroup ? t.radius.bubble : t.radius.tail,
                 backgroundColor: t.color.paperSheet,
                 borderColor: t.color.danger,
               },
@@ -6734,6 +6660,7 @@ function MessageRowInner({
                   )
                 : previewFor(row.body) || row.body}
             </Text>
+            <MessageMeta {...meta} edited={undefined} standalone />
           </View>
           <Text
             style={[
@@ -6780,37 +6707,8 @@ function MessageRowInner({
         </View>
       );
     }
-    return (
-      <View
-        testID={`error-${row.msgId}`}
-        style={[
-          styles.corruptRow,
-          { borderTopColor: t.color.danger, borderBottomColor: t.color.danger },
-        ]}
-      >
-        <Text style={[t.type.compactBody, { color: t.color.danger }]}>
-          {COPY.corrupt(peerRef)}
-        </Text>
-        {/* The `seen` row deliberately survives the delete, so a redelivery of
-            the same poison frame cannot bring this back. */}
-        <Pressable
-          onPress={() => onRemove(row)}
-          accessibilityRole="button"
-          accessibilityLabel="Remove this message"
-          testID={`remove-${row.msgId}`}
-          style={({ pressed }) => [
-            styles.textAction,
-            styles.corruptAction,
-            { borderRadius: t.radius.button },
-            pressed && { backgroundColor: t.color.dangerWash },
-          ]}
-        >
-          <Text style={[t.type.compactStrong, { color: t.color.danger }]}>
-            Remove
-          </Text>
-        </Pressable>
-      </View>
-    );
+    // Removing the notice leaves the seen record, so redelivery does not bring it back.
+    return noticeLine(`error-${row.msgId}`, COPY.corrupt(peerRef), null, true);
   }
 
   const isPhoto = envelope?.tcm === 'image';
@@ -6823,60 +6721,45 @@ function MessageRowInner({
     envelope?.tcm === 'file' ||
     envelope?.tcm === 'loc' ||
     envelope?.tcm === 'voice';
-  /** A gesture, not a sentence: plain words that are one to three emoji
-   * draw at display size with no bubble. Plain words ONLY — a reply keeps
-   * its quote box and a mention its marks, and each of those needs the
-   * surface. */
+  /** A message of up to three emoji uses display size, without enlarging replies or mentions. */
   const jumbo = envelope === null && isEmojiOnly(displayText(row.body));
   /** A tapped quote led to YOUR words on the slab: they flash the pressed
    * slab; every other flashed row takes the highlight layer instead. */
-  const flashOwnWords = flashed && out && !isPhoto && !jumbo;
+  const flashOwnWords = flashed && out;
   const bubbleMax = Math.min(
     t.layout.bubbleMaxWidth,
     viewportWidth * t.layout.bubbleMaxRatio,
   );
 
-  // Corner logic: the corner nearest this bubble's own screen edge tightens
-  // where the group continues, so a run reads as one block of speech.
-  const near = item.firstInGroup ? t.radius.bubble : t.radius.tail;
+  // The corners where adjacent bubbles meet are tighter than the outer corners of a run.
+  const above = item.firstInGroup ? t.radius.bubble : t.radius.tail;
+  const below = item.lastInGroup ? t.radius.bubble : t.radius.tail;
   const corners = out
     ? {
         borderTopLeftRadius: t.radius.bubble,
         borderBottomLeftRadius: t.radius.bubble,
-        borderTopRightRadius: near,
-        borderBottomRightRadius: t.radius.tail,
+        borderTopRightRadius: above,
+        borderBottomRightRadius: below,
       }
     : {
         borderTopRightRadius: t.radius.bubble,
         borderBottomRightRadius: t.radius.bubble,
-        borderTopLeftRadius: near,
-        borderBottomLeftRadius: t.radius.tail,
+        borderTopLeftRadius: above,
+        borderBottomLeftRadius: below,
       };
-  // The photo mat is 3pt of padding plus a 1pt border, so the inner radius has
-  // to follow the bubble's own varying corners or the mat looks thicker on the
-  // tail corner than on the other three.
-  const inset = (v: number) => Math.max(2, v - 4);
-  const inner = {
-    borderTopLeftRadius: inset(corners.borderTopLeftRadius),
-    borderTopRightRadius: inset(corners.borderTopRightRadius),
-    borderBottomLeftRadius: inset(corners.borderBottomLeftRadius),
-    borderBottomRightRadius: inset(corners.borderBottomRightRadius),
-  };
-  /** The quote-jump flash's layer: the whole bubble inside its 1pt border,
-   * so each corner is one point tighter than the bubble's own. */
+  /** A neutral highlight follows the bubble's corners. */
   const flashLayer = {
     position: 'absolute' as const,
     top: 0,
     left: 0,
     right: 0,
     bottom: 0,
-    borderTopLeftRadius: Math.max(0, corners.borderTopLeftRadius - 1),
-    borderTopRightRadius: Math.max(0, corners.borderTopRightRadius - 1),
-    borderBottomLeftRadius: Math.max(0, corners.borderBottomLeftRadius - 1),
-    borderBottomRightRadius: Math.max(0, corners.borderBottomRightRadius - 1),
+    borderTopLeftRadius: corners.borderTopLeftRadius,
+    borderTopRightRadius: corners.borderTopRightRadius,
+    borderBottomLeftRadius: corners.borderBottomLeftRadius,
+    borderBottomRightRadius: corners.borderBottomRightRadius,
   };
 
-  const clock = clockLabel(row.ts);
   // In a room the speaker is the AUTHENTICATED author, never the room's own
   // ref and never anything a payload could carry.
   // (`inRoom` and `aiSender` are derived at the TOP of this component, above
@@ -6933,33 +6816,19 @@ function MessageRowInner({
   }, said: ${spokenWords}${detail !== null ? `. ${detail}` : ''}${mentionClause}, ${clock}${
     out ? `, ${STATUS_WORD[row.status] ?? ''}` : ''
   }`;
-  const photoLabel = `Photo from ${out ? 'you' : speaker}, ${clock}`;
+  const delivery = out && STATUS_WORD[row.status] ? `, ${STATUS_WORD[row.status]}` : '';
+  const photoLabel = `Photo from ${out ? 'you' : speaker}, ${clock}${delivery}`;
+  const speakContent = (content: string) =>
+    `${out ? 'You' : speaker}, ${content}, ${clock}${delivery}`;
   /** The per-author label over the first bubble of an inbound run. */
   const showAuthor = inRoom && !out && item.firstInGroup && !!row.authorId;
 
-  /**
-   * The visible reply shortcut: an arrow beside every inbound CONTENT row,
-   * the WhatsApp affordance. It calls the SAME `onReply` the rail's Reply
-   * button calls, so the two routes can never diverge in what they compose —
-   * the arrow is a faster way to reach the rail's action, not a second one.
-   *
-   * Inbound only: replying to yourself is the rail's edge case, not a thing
-   * to advertise on every send. Withdrawn with everything else when
-   * interactions are off — the arrow arms the same composer the rail does,
-   * and the rail is withdrawn. And CONTENT only, structurally: tombstones,
-   * room events, the outsider row, shot/timer/vault notices and the error
-   * rows all returned above this line, so none of them can grow an arrow —
-   * those are events in the conversation, not things you answer.
-   */
-  const replyAffordance = !out && !interactionsOff && !sendsNothing;
-  /**
-   * Spoken like the bubble's own label: who, then what. A structured row has
-   * no words (`displayText` yields ''), so it borrows `previewFor`'s noun —
-   * "Photo", "Voice message", "Document", "Location" — never raw JSON.
-   */
-  const replyArrowLabel = `Reply to ${speaker}: ${
-    spokenWords || previewFor(row.body)
-  }`;
+  // Structured messages have no display text, so name the attachment in
+  // the action rather than reading its envelope.
+  const replyAction = sendsNothing ? [] : [{
+    name: 'reply',
+    label: `Reply to ${out ? 'yourself' : speaker}: ${spokenWords || previewFor(row.body)}`,
+  }];
 
   /**
    * The addresses in this row's words. The bubble is one
@@ -6978,6 +6847,7 @@ function MessageRowInner({
         // A room reaction references the target message by author ID and
         // message ID. The action is not offered where nothing is sent.
         ...(sendsNothing ? [] : [{ name: 'react', label: 'React' }]),
+        ...replyAction,
         ...(isStructured ? [] : [{ name: 'copy', label: 'Copy' }]),
         // One per address, for the same reason the quote gets one below.
         ...bodyLinks.map((run, i) => ({
@@ -6992,7 +6862,8 @@ function MessageRowInner({
         { name: 'delete', label: 'Delete for me' },
       ];
   const onA11yAction = (name: string) => {
-    if (name === 'react') onLongPress(row, index);
+    if (name === 'react') onLongPress(row);
+    if (name === 'reply' && !interactionsOff && !sendsNothing) onReply(row);
     if (name === 'reveal') revealQuote?.();
     if (name.startsWith('link:')) {
       const link = bodyLinks[Number(name.slice('link:'.length))];
@@ -7011,15 +6882,23 @@ function MessageRowInner({
     }
     // Never deletes directly: the rail opens on its confirm step, because a
     // delete is irreversible and there is no server copy to restore from.
-    if (name === 'delete') onLongPress(row, index, 'delete');
+    if (name === 'delete') onLongPress(row, 'delete');
   };
+  const replyAccess: ReplyAccess | undefined = !interactionsOff && replyAction.length > 0
+    ? {
+        accessibilityActions: replyAction,
+        onAccessibilityAction: e => onA11yAction(e.nativeEvent.actionName),
+      }
+    : undefined;
+
+
+  const openMessageMenu = interactionsOff ? undefined : () => onLongPress(row);
 
   return (
     <View
       style={{
-        // The date divider already contributes its own 8pt below itself, so a
-        // group opening right under one must not add the 14pt as well.
-        marginTop: item.newDay ? 0 : item.firstInGroup ? 14 : 3,
+        // A date chip already supplies the gap above the next bubble.
+        marginTop: item.newDay ? 0 : item.firstInGroup ? t.space.s5 : t.space.s1,
       }}
     >
       {(showAuthor && row.authorId) || aiSender ? (
@@ -7039,7 +6918,9 @@ function MessageRowInner({
               accessibilityElementsHidden
               importantForAccessibility="no-hide-descendants"
               numberOfLines={1}
-              style={[t.type.utilityLabel, styles.authorLabel, { color: t.color.inkBody }]}
+              adjustsFontSizeToFit
+              minimumFontScale={0.7}
+              style={[t.type.secondary, styles.authorLabel, { color: t.color.inkBody }]}
             >
               {nameFor(row.authorId)}
             </Text>
@@ -7049,15 +6930,9 @@ function MessageRowInner({
           ) : null}
         </View>
       ) : null}
-      {/* Inert for rows without the arrow (no style, so the column passes
-          straight through); for inbound content rows it lays the bubble and
-          its reply arrow on one line. */}
-      <View style={replyAffordance ? styles.replyRow : null}>
       <Pressable
-        onPress={railOpen ? () => onLongPress(row, index) : undefined}
-        onLongPress={
-          interactionsOff ? undefined : () => onLongPress(row, index)
-        }
+        onPress={railOpen ? () => onLongPress(row) : undefined}
+        onLongPress={openMessageMenu}
         delayLongPress={t.motion.longPress}
         // A Pressable is one accessibility element on iOS: leaving it
         // accessible over a photo removes the image button and the retry
@@ -7077,69 +6952,26 @@ function MessageRowInner({
         style={({ pressed }) => [
           styles.bubble,
           corners,
-          // Beside the arrow the bubble must be the one that yields: the
-          // arrow is a fixed box, so at Dynamic Type XXL the words reflow
-          // to a narrower measure rather than pushing the arrow off-screen.
-          replyAffordance && styles.bubbleShrink,
           {
             maxWidth: bubbleMax,
             minWidth: t.layout.bubbleMinWidth,
             alignSelf: out ? 'flex-end' : 'flex-start',
-            paddingHorizontal: isPhoto ? 3 : 12,
-            paddingVertical: isPhoto ? 3 : 9,
-            // A photo is the same object whichever way it travelled: direction
-            // is already carried by alignment, corners and the status glyph,
-            // so it does not also need a green slab — which was also what made
-            // the loading and failed states unreadable.
-            backgroundColor: isPhoto
-              ? pressed
-                ? t.color.paperInset
-                : t.color.paperSheet
-              : out
-                ? pressed
-                  ? t.color.bubbleOutPressed
-                  : t.color.bubbleOut
-                : pressed
-                  ? t.color.paperInset
-                  : t.color.paperSheet,
-            borderColor: isPhoto
-              ? out
-                ? t.color.pineLine
-                : pressed
-                  ? t.color.lineStrong
-                  : t.color.lineSoft
-              : out
-                ? pressed
-                  ? t.color.bubbleOutLinePressed
-                  : t.color.bubbleOutLine
-                : pressed
-                  ? t.color.lineStrong
-                  : t.color.lineSoft,
-          },
-          // No surface under jumbo emoji: the glyphs are the message. The
-          // press wash survives, so a long-press still shows it took.
-          jumbo && {
-            backgroundColor: pressed ? t.color.pineWash : 'transparent',
-            borderColor: 'transparent',
-          },
-          // The row a tapped quote just led here: your own words flash the
-          // pressed slab, because the neutral highlight under white words
-          // would all but erase them. Every other row flashes the highlight
-          // OVER its own surface (the layer below).
-          out && !isPhoto && !jumbo && flashed && {
-            backgroundColor: t.color.bubbleOutPressed,
+            paddingHorizontal: isPhoto ? 0 : t.space.s5,
+            paddingVertical: isPhoto ? 0 : t.space.s4,
+            borderWidth: 0,
+            backgroundColor: out
+              ? pressed || flashOwnWords
+                ? t.color.bubbleOutPressed
+                : t.color.bubbleOut
+              : t.color.bubbleIn,
           },
         ]}
       >
-        {/* The neutral highlight for a moment, so the eye finds the row after
-            the scroll. Drawn over the bubble's own fill, never in place of
-            it: in place, the translucent highlight sat on the thread's ground,
-            and a dark incoming bubble went DARKER (#232323 to #212121,
-            1.02:1) for the very moment it was meant to stand out. Over the
-            sheet it is a step up in dark and the same faint gray in light. */}
-        {flashed && !flashOwnWords ? (
+        {({ pressed }) => (
+          <>
+        {!out && (pressed || flashed) ? (
           <View
-            testID={`msg-flash-${row.msgId}`}
+            testID={flashed ? `msg-flash-${row.msgId}` : undefined}
             pointerEvents="none"
             style={[flashLayer, { backgroundColor: t.color.pineWash }]}
           />
@@ -7147,6 +6979,7 @@ function MessageRowInner({
         {isPhoto && envelope?.tcm === 'image' ? (
           <PhotoContent
             theme={t}
+            corners={corners}
             msgId={row.msgId}
             direction={row.direction}
             attachment={attachment}
@@ -7154,19 +6987,19 @@ function MessageRowInner({
             // is pixel-identical to the photo that replaces it instead of
             // twitching the thread from a 4:3 box to the real height.
             dims={{ w: envelope.w, h: envelope.h }}
-            inner={inner}
             viewportWidth={viewportWidth}
             reduceMotion={reduceMotion}
             a11yLabel={photoLabel}
+            meta={meta}
+            replyAccess={replyAccess}
             {...(a11yActions ? { a11yActions, onA11yAction } : {})}
-            onLongPress={
-              interactionsOff ? undefined : () => onLongPress(row, index)
-            }
+            onLongPress={openMessageMenu}
             longPressDelay={t.motion.longPress}
             onOpen={() => onOpenPhoto(row)}
             onRetry={() => onRetryPhoto(row)}
           />
         ) : envelope?.tcm === 'voice' ? (
+          <>
           <VoiceContent
             theme={t}
             msgId={row.msgId}
@@ -7180,8 +7013,14 @@ function MessageRowInner({
             elapsed={voiceElapsed}
             onToggle={() => onToggleVoice(row)}
             onRetry={() => onRetryPhoto(row)}
+            speakContent={speakContent}
+              replyAccess={replyAccess}
+              onLongPress={openMessageMenu}
           />
+          <MessageMeta {...meta} />
+          </>
         ) : envelope?.tcm === 'file' ? (
+          <>
           <FileContent
             theme={t}
             msgId={row.msgId}
@@ -7191,16 +7030,24 @@ function MessageRowInner({
             attachment={attachment}
             out={out}
             onRetry={() => onRetryPhoto(row)}
+            speakContent={speakContent}
+              replyAccess={replyAccess}
+              onLongPress={openMessageMenu}
           />
+          <MessageMeta {...meta} />
+          </>
         ) : envelope?.tcm === 'loc' ? (
-          <LocationContent theme={t} lat={envelope.lat} lng={envelope.lng} out={out} />
+          <>
+            <LocationContent
+              theme={t} lat={envelope.lat} lng={envelope.lng} out={out}
+              speakContent={speakContent}
+              replyAccess={replyAccess}
+              onLongPress={openMessageMenu}
+            />
+            <MessageMeta {...meta} />
+          </>
         ) : (
-          // flexShrink: Yoga defaults to 0 (unlike CSS), so a wrapped message
-          // measures at the full bubble width and lays the delivery tick out
-          // past the border onto the paper beside it. The bubble itself is a
-          // row (the tick sits beside the last line), so a quote and its
-          // answer need this column of their own.
-          <View style={styles.bubbleBody}>
+          <>
             {envelope?.tcm === 'reply' ? (
               // The quote goes to the message it quotes when tapped — the
               // messenger convention. Inert when the original is gone: there
@@ -7210,6 +7057,7 @@ function MessageRowInner({
                 testID={`quote-${row.msgId}`}
                 onPress={revealQuote}
                 disabled={!revealQuote}
+                accessibilityState={{ disabled: !revealQuote }}
                 accessibilityRole={revealQuote ? 'button' : undefined}
                 accessibilityLabel={
                   revealQuote && quotedAuthor
@@ -7220,6 +7068,7 @@ function MessageRowInner({
                   styles.quote,
                   {
                     borderRadius: t.radius.small,
+                    minHeight: revealQuote ? t.layout.touchTarget : undefined,
                     backgroundColor: out
                       ? t.color.bubbleOutPressed
                       : t.color.paperLayer,
@@ -7234,9 +7083,10 @@ function MessageRowInner({
                   <Text
                     testID={`quote-author-${row.msgId}`}
                     numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.7}
                     style={[
                       t.type.compactStrong,
-                      styles.quoteAuthor,
                       { color: out ? t.color.onBubbleOut : t.color.pine },
                     ]}
                   >
@@ -7247,7 +7097,6 @@ function MessageRowInner({
                   numberOfLines={1}
                   style={[
                     t.type.compactBody,
-                    styles.quoteText,
                     { color: out ? t.color.onBubbleOutMuted : t.color.inkMuted },
                   ]}
                 >
@@ -7263,186 +7112,112 @@ function MessageRowInner({
                 </Text>
               </Pressable>
             ) : null}
-            <Text
-              style={[
-                jumbo ? t.type.display : t.type.message,
-                styles.messageText,
-                { color: out ? t.color.onBubbleOut : t.color.inkStrong },
-              ]}
-            >
-              {/* THE LAST RENDERER, so it must be the safest one. Every
-                  branch above is keyed on `parseEnvelope` SUCCEEDING — shot,
-                  timer, vault, photo all test `envelope?.tcm` — so a body that
-                  DECLARES structure this build cannot parse matches none of
-                  them and lands here. That is not hypothetical: VAULT_BODY_MAX
-                  was raised 2048 -> 8192 precisely because real values are that
-                  big, so a peer on the older build receiving a 3 KB item, or a
-                  hostile peer sending 8193 bytes, produces exactly such a row —
-                  and printing `row.body` put the whole envelope, CREDENTIAL
-                  INCLUDED, in a bubble. `displayText` is the same function the
-                  clipboard (3037/3485) and the VoiceOver label (3022) already
-                  go through: raw text passes unchanged, a reply yields its
-                  words, and declared-but-unreadable structure yields
-                  UNSUPPORTED_TEXT instead of JSON.
+            {(() => {
+              const words = (
+                <Text
+                  testID={`message-words-${row.msgId}`}
+                  maxFontSizeMultiplier={jumbo ? 1.3 : undefined}
+                  style={[
+                    jumbo ? t.type.display : t.type.message,
+                    styles.messageText,
+                    { color: out ? t.color.bubbleOutText : t.color.bubbleInText },
+                  ]}
+                >
+                  {/* THE LAST RENDERER, so it must be the safest one. Every
+                      branch above is keyed on `parseEnvelope` SUCCEEDING — shot,
+                      timer, vault, photo all test `envelope?.tcm` — so a body that
+                      DECLARES structure this build cannot parse matches none of
+                      them and lands here. That is not hypothetical: VAULT_BODY_MAX
+                      was raised 2048 -> 8192 precisely because real values are that
+                      big, so a peer on the older build receiving a 3 KB item, or a
+                      hostile peer sending 8193 bytes, produces exactly such a row —
+                      and printing `row.body` put the whole envelope, CREDENTIAL
+                      INCLUDED, in a bubble. `displayText` is the same function the
+                      clipboard (3037/3485) and the VoiceOver label (3022) already
+                      go through: raw text passes unchanged, a reply yields its
+                      words, and declared-but-unreadable structure yields
+                      UNSUPPORTED_TEXT instead of JSON.
 
-                  A MENTION renders its runs instead: each mark becomes
-                  `@<the name this phone uses>` — `@you` for me — set apart
-                  by weight and (inbound) pine, never by colour alone: the
-                  `@` glyph and the spoken label both carry the distinction.
-                  Parse-permissive per mentionRuns: a mark with no id draws
-                  nothing, an id with no mark is ignored, and no branch of
-                  this can ever print a raw ULID. */}
-              {mentionEnvelope
-                ? mentionSegments(
-                    mentionEnvelope.text,
-                    mentionEnvelope.who,
-                  ).map((segment, i) =>
-                    segment.kind === 'text' ? (
-                      linkedText(
-                        segment.text,
-                        out ? t.color.onBubbleOut : t.color.pine,
-                        `l-${row.msgId}-${i}`,
-                        t,
+                      A MENTION renders its runs instead: each mark becomes
+                      `@<the name this phone uses>` — `@you` for me — set apart
+                      by weight and (inbound) pine, never by colour alone: the
+                      `@` glyph and the spoken label both carry the distinction.
+                      Parse-permissive per mentionRuns: a mark with no id draws
+                      nothing, an id with no mark is ignored, and no branch of
+                      this can ever print a raw ULID. */}
+                  {mentionEnvelope
+                    ? mentionSegments(
+                        mentionEnvelope.text,
+                        mentionEnvelope.who,
+                      ).map((segment, i) =>
+                        segment.kind === 'text' ? (
+                          linkedText(
+                            segment.text,
+                            out ? t.color.onBubbleOut : t.color.pine,
+                            `l-${row.msgId}-${i}`,
+                            t,
+                          )
+                        ) : (
+                          <Text
+                            key={`m-${i}`}
+                            testID={`mention-${row.msgId}-${i}`}
+                            style={[
+                              styles.mentionSpan,
+                              {
+                                color: out
+                                  ? t.color.onBubbleOut
+                                  : segment.id === selfId ? t.color.pinePressed : t.color.pine,
+                              },
+                              segment.id === selfId && {
+                                backgroundColor: out
+                                  ? t.color.bubbleOutPressed
+                                  : t.color.pineWash,
+                              },
+                            ]}
+                          >
+                            @{mentionLabelFor(segment.id)}
+                          </Text>
+                        ),
                       )
-                    ) : (
+                    : linkedText(
+                        displayText(row.body),
+                        out ? t.color.onBubbleOut : t.color.pine,
+                        `l-${row.msgId}`,
+                        t,
+                      )}
+                </Text>
+              );
+              return (
+                <>
+                  {detail === null ? null : words}
+                  <MessageWords
+                    key={row.body}
+                    meta={meta}
+                    maxWidth={Math.max(0, bubbleMax - 2 * t.space.s5)}
+                    words={detail === null ? words : (
                       <Text
-                        key={`m-${i}`}
-                        testID={`mention-${row.msgId}-${i}`}
-                        style={[
-                          styles.mentionSpan,
-                          {
-                            color: out ? t.color.onBubbleOut : t.color.pine,
-                          },
-                          segment.id === selfId && {
-                            backgroundColor: out
-                              ? t.color.bubbleOutPressed
-                              : t.color.pineWash,
-                          },
-                        ]}
-                      >
-                        @{mentionLabelFor(segment.id)}
-                      </Text>
-                    ),
-                  )
-                : linkedText(
-                    displayText(row.body),
-                    out ? t.color.onBubbleOut : t.color.pine,
-                    `l-${row.msgId}`,
-                    t,
-                  )}
-            </Text>
-            {row.editedAt ? (
-              // Never silent: an edit that leaves no trace is a rewrite of
-              // history. Inside the bubble, not on the group's clock line —
-              // that line only prints for the last message in a run.
-              <Text
-                testID={`edited-${row.msgId}`}
-                style={[
-                  t.type.timeStatus,
-                  styles.editedMark,
-                  {
-                    // Same switch as the tick below: on the transparent
-                    // jumbo surface the in-bubble gray is near-white on the
-                    // white ground, so a jumbo row takes the muted ink.
-                    color:
-                      out && !jumbo ? t.color.onBubbleOutMuted : t.color.inkMuted,
-                  },
-                ]}
-              >
-                {COPY.edited}
-              </Text>
-            ) : null}
-            {detail !== null ? (
-              // THE FULL ANSWER, inside the bubble and UNDER the words: the
-              // words and the detail are one message from one sender, so the
-              // detail belongs to the bubble rather than beside it. Shown in
-              // full and selectable, exactly as it arrived — never trimmed
-              // or re-wrapped here.
-              <Text
-                testID={`detail-body-${row.msgId}`}
-                selectable
-                style={[
-                  t.type.compactBody,
-                  {
-                    marginTop: t.space.s3,
-                    color: out ? t.color.onBubbleOut : t.color.inkBody,
-                  },
-                ]}
-              >
-                {detail}
-              </Text>
-            ) : null}
-          </View>
+                      testID={`detail-body-${row.msgId}`}
+                      selectable
+                      style={[
+                        t.type.compactBody,
+                        {
+                          marginTop: t.space.s3,
+                          color: out ? t.color.bubbleOutText : t.color.inkBody,
+                        },
+                      ]}
+                    >
+                      {detail}
+                    </Text>
+                    )}
+                  />
+                </>
+              );
+            })()}
+          </>
         )}
-
-        {out && !isPhoto ? (
-          <View
-            testID={`status-${row.msgId}-${row.status}`}
-            accessibilityElementsHidden
-            importantForAccessibility="no-hide-descendants"
-            style={styles.statusGlyph}
-          >
-            {/* On the forest bubble the accent cannot be forest — it would
-                vanish. Read is the white ink and sent and delivered are a pure
-                gray, onBubbleOutTick: the two differ in LUMINANCE, so the
-                read tick never rests on colour alone, which is the same "this
-                one is different" the light-bubble convention gets from turning
-                blue.
-
-                A JUMBO row has no forest under it: the surface went
-                transparent, so the in-bubble pair would be white on the white
-                thread ground, and the read tick invisible. It takes the
-                off-bubble pair the photo status below uses, for the same
-                reason: read in forest, delivered in tickMuted, a gray set apart
-                from the forest by luminance, not only by hue. */}
-            <TickGlyph
-              status={tickStatusOf(row.status)}
-              color={jumbo ? t.color.tickMuted : t.color.onBubbleOutTick}
-              readColor={jumbo ? t.color.pine : t.color.onBubbleOut}
-              size={13}
-            />
-          </View>
-        ) : null}
+          </>
+        )}
       </Pressable>
-      {replyAffordance ? (
-        <Pressable
-          onPress={() => onReply(row)}
-          accessibilityRole="button"
-          accessibilityLabel={replyArrowLabel}
-          testID={`reply-arrow-${row.msgId}`}
-          // The 28pt disc stays quiet while its touch target reaches 44pt.
-          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-          style={({ pressed }) => [
-            styles.replyArrow,
-            {
-              borderRadius: t.radius.circle,
-              backgroundColor: pressed ? t.color.pineWash : t.color.paperLayer,
-              borderColor: t.color.lineSoft,
-            },
-          ]}
-        >
-          <ReplyGlyph size={15} color={t.color.inkMuted} />
-        </Pressable>
-      ) : null}
-      </View>
-
-      {/* A photo used to be the ONLY message with a status, and it drew one
-          with text glyphs (`✓`, `✓✓`). Same drawn tick as everything else
-          now — one indicator, one meaning, whatever the message carries. */}
-      {out && isPhoto ? (
-        <View
-          testID={`status-${row.msgId}-${row.status}`}
-          accessibilityLabel={STATUS_WORD[row.status] ?? ''}
-          style={styles.photoStatus}
-        >
-          <TickGlyph
-            status={tickStatusOf(row.status)}
-            color={t.color.tickMuted}
-            readColor={t.color.pine}
-          />
-        </View>
-      ) : null}
-
       {deliveryNotice ? (
         // The room's honest failure line: an aggregate
         // sentence under the bubble, never a red bubble — in a room a red
@@ -7487,9 +7262,8 @@ function MessageRowInner({
                 style={[
                   styles.reactionChip,
                   {
-                    borderRadius: t.radius.small,
-                    // White either way: one of mine is told by the forest
-                    // outline (and the spoken "including you"), not a fill.
+                    borderRadius: t.radius.circle,
+                    // The outline and the spoken label identify your reaction.
                     backgroundColor: t.color.paperSheet,
                     borderColor: group.includesMine ? t.color.pineLine : t.color.lineSoft,
                   },
@@ -7504,12 +7278,13 @@ function MessageRowInner({
       ) : null}
 
       {railOpen ? (
-        <View style={{ alignSelf: out ? 'flex-end' : 'flex-start' }}>
+        <View style={{ alignSelf: out ? 'flex-end' : 'flex-start', maxWidth: '100%' }}>
           {/* The same rail in a room as in a 1:1: the
               reaction fans through room-aware sendReaction, addressed by
               this row's own key. */}
           {sendsNothing ? null : (
           <View
+            testID={`message-reaction-rail-${row.msgId}`}
             style={[
               styles.rail,
               {
@@ -7566,19 +7341,6 @@ function MessageRowInner({
         </View>
       ) : null}
 
-      {item.showClock ? (
-        <Text
-          accessibilityElementsHidden
-          importantForAccessibility="no-hide-descendants"
-          style={[
-            styles.messageClock,
-            out ? styles.metaRight : styles.metaLeft,
-            { color: t.color.inkMuted },
-          ]}
-        >
-          {clock}
-        </Text>
-      ) : null}
     </View>
   );
 }
@@ -7652,6 +7414,7 @@ function MessageActions({
 
   return (
     <View
+      testID={`message-action-strip-${row.msgId}`}
       style={[
         styles.actionStrip,
         {
@@ -7667,7 +7430,7 @@ function MessageActions({
           under the question instead of squeezing it. */}
       <Text
         style={[
-          t.type.timeStatus,
+          t.type.compactBody,
           styles.actionDetail,
           { color: copied ? t.color.pine : t.color.inkMuted },
         ]}
@@ -7688,10 +7451,9 @@ function MessageActions({
             accessibilityRole="button"
             accessibilityLabel="Delete for me"
             testID={`delete-mine-${row.msgId}`}
-            hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
             style={styles.actionButton}
           >
-            <Text style={[t.type.compactStrong, { color: t.color.danger }]}>
+            <Text maxFontSizeMultiplier={1.6} style={[t.type.buttonCompact, { color: t.color.danger }]}>
               For me
             </Text>
           </Pressable>
@@ -7703,10 +7465,9 @@ function MessageActions({
               accessibilityRole="button"
               accessibilityLabel="Delete for everyone"
               testID={`delete-everyone-${row.msgId}`}
-              hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
               style={styles.actionButton}
             >
-              <Text style={[t.type.compactStrong, { color: t.color.danger }]}>
+              <Text maxFontSizeMultiplier={1.6} style={[t.type.buttonCompact, { color: t.color.danger }]}>
                 For everyone
               </Text>
             </Pressable>
@@ -7715,10 +7476,9 @@ function MessageActions({
             onPress={() => setConfirming(false)}
             accessibilityRole="button"
             testID={`delete-keep-${row.msgId}`}
-            hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
             style={styles.actionButton}
           >
-            <Text style={[t.type.compactStrong, { color: t.color.pine }]}>
+            <Text maxFontSizeMultiplier={1.6} style={[t.type.buttonCompact, { color: t.color.pine }]}>
               Keep
             </Text>
           </Pressable>
@@ -7730,10 +7490,9 @@ function MessageActions({
               onPress={onReply}
               accessibilityRole="button"
               testID={`reply-${row.msgId}`}
-              hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
               style={styles.actionButton}
             >
-              <Text style={[t.type.compactStrong, { color: t.color.pine }]}>
+              <Text maxFontSizeMultiplier={1.6} style={[t.type.buttonCompact, { color: t.color.pine }]}>
                 Reply
               </Text>
             </Pressable>
@@ -7746,10 +7505,9 @@ function MessageActions({
               }}
               accessibilityRole="button"
               testID={`copy-${row.msgId}`}
-              hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
               style={styles.actionButton}
             >
-              <Text style={[t.type.compactStrong, { color: t.color.pine }]}>
+              <Text maxFontSizeMultiplier={1.6} style={[t.type.buttonCompact, { color: t.color.pine }]}>
                 Copy
               </Text>
             </Pressable>
@@ -7764,10 +7522,9 @@ function MessageActions({
               onPress={onEdit}
               accessibilityRole="button"
               testID={`edit-${row.msgId}`}
-              hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
               style={styles.actionButton}
             >
-              <Text style={[t.type.compactStrong, { color: t.color.pine }]}>
+              <Text maxFontSizeMultiplier={1.6} style={[t.type.buttonCompact, { color: t.color.pine }]}>
                 Edit
               </Text>
             </Pressable>
@@ -7777,10 +7534,9 @@ function MessageActions({
             accessibilityRole="button"
             accessibilityLabel="Delete"
             testID={`delete-${row.msgId}`}
-            hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
             style={styles.actionButton}
           >
-            <Text style={[t.type.compactStrong, { color: t.color.danger }]}>
+            <Text maxFontSizeMultiplier={1.6} style={[t.type.buttonCompact, { color: t.color.danger }]}>
               Delete
             </Text>
           </Pressable>
@@ -7790,23 +7546,18 @@ function MessageActions({
   );
 }
 
-interface Corners {
-  borderTopLeftRadius: number;
-  borderTopRightRadius: number;
-  borderBottomLeftRadius: number;
-  borderBottomRightRadius: number;
-}
-
 function PhotoContent({
   theme: t,
+  corners,
   msgId,
   direction,
   attachment,
   dims,
-  inner,
   viewportWidth,
   reduceMotion,
   a11yLabel,
+  meta,
+  replyAccess,
   a11yActions,
   onA11yAction,
   onLongPress,
@@ -7815,15 +7566,25 @@ function PhotoContent({
   onRetry,
 }: {
   theme: Theme;
+  /** The bubble's corners. The photo, and what stands in for it, takes them
+   * so no fill of the bubble shows beside it. */
+  corners: Record<
+    | 'borderTopLeftRadius'
+    | 'borderTopRightRadius'
+    | 'borderBottomLeftRadius'
+    | 'borderBottomRightRadius',
+    number
+  >;
   msgId: string;
   direction: 'in' | 'out';
   attachment: AttachmentMeta | undefined;
   /** Envelope dimensions, known before the blob lands. */
   dims: { w: number; h: number } | undefined;
-  inner: Corners;
   viewportWidth: number;
   reduceMotion: boolean;
   a11yLabel: string;
+  meta: MessageMetaProps;
+  replyAccess?: ReplyAccess;
   a11yActions?: { name: string; label: string }[];
   onA11yAction?: (name: string) => void;
   onLongPress?: (() => void) | undefined;
@@ -7906,7 +7667,7 @@ function PhotoContent({
           // Top-anchored: `cover` on a clamped tall crop shows the middle band
           // of a screenshot and the chest of a portrait. The frame stays the
           // tap target because the Pressable wraps the clipping View.
-          <View style={[{ width, height, overflow: 'hidden' }, inner]}>
+          <View style={[{ width, height, overflow: 'hidden' }, corners]}>
             <Image
               source={source}
               style={{
@@ -7922,42 +7683,30 @@ function PhotoContent({
         ) : (
           <Image
             source={source}
-            style={[{ width, height }, inner]}
+            style={[{ width, height }, corners]}
             resizeMode="cover"
           />
         )}
+        <MessageMeta {...meta} placement="media" />
       </Pressable>
     );
   }
 
   if (attachment?.state === 'failed') {
     return (
+      <>
       <View
         style={[
           styles.photoFallback,
-          inner,
-          // minHeight: the block is all scaling text plus a 24pt square, so a
-          // fixed 120 clips the retry action at large text sizes. No fill:
-          // the photo frame's own border edges it, and the red square and
-          // words carry the failure.
-          { width, minHeight: 120, backgroundColor: 'transparent' },
+          corners,
+          { width, minHeight: t.layout.photoMinHeight, backgroundColor: t.color.paperSheet },
         ]}
       >
-        <View
-          style={[styles.alertSquare, { borderColor: t.color.danger }]}
-          accessibilityElementsHidden
-          importantForAccessibility="no-hide-descendants"
-        >
-          <Text
-            allowFontScaling={false}
-            style={[t.type.utilityLabel, { color: t.color.danger }]}
-          >
-            !
-          </Text>
-        </View>
+        <Icon name="information-circle-outline" size={t.layout.icon.row} color={t.color.danger} />
         <Text
           accessible
           accessibilityLabel="Photo couldn’t load"
+          {...replyAccess}
           style={[
             t.type.compactBody,
             styles.photoFallbackText,
@@ -7980,27 +7729,33 @@ function PhotoContent({
           </Text>
         </Pressable>
       </View>
+      <MessageMeta {...meta} standalone />
+      </>
     );
   }
 
   return (
+    <>
     <View
       accessible
       accessibilityRole="image"
       accessibilityLabel="Photo, loading"
+      {...replyAccess}
       style={[
         styles.photoFallback,
-        inner,
-        { width, height, backgroundColor: t.color.pineWashFaint },
+        corners,
+        { width, height, backgroundColor: t.color.paperSheet },
       ]}
     >
       {reduceMotion ? (
-        <Text style={[t.type.utilityData, { color: t.color.inkMuted }]}>
+        <Text style={[t.type.compactBody, { color: t.color.inkMuted }]}>
           Loading photo…
         </Text>
       ) : (
         <ActivityIndicator size="small" color={t.color.inkMuted} />
       )}
     </View>
+    <MessageMeta {...meta} standalone />
+    </>
   );
 }

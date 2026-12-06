@@ -1,3 +1,4 @@
+import { foldRoster, ownerOnlyPolicy } from '@tacendum/shared/group-fold';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
@@ -16,10 +17,8 @@ import { ACCOUNTS_COPY } from '../accountsCopy';
 import { ACCOUNTS_PHONE_COPY } from '../accountsPhoneCopy';
 import { ACCOUNTS_USERNAME_COPY } from '../accountsUsernameCopy';
 import * as db from '../db';
-import { DEVICE_NOUN } from '../deviceNoun';
 import { useKeyboardInset } from '../keyboardInset';
 import { LINKING_COPY } from '../linkingCopy';
-import { messaging } from '../messaging';
 import {
   PickCancelled,
   PickDenied,
@@ -29,7 +28,7 @@ import {
   withPhotoPick,
 } from '../media';
 import { ID_LENGTH, idAttempt, idProblem } from '../peerId';
-import { sanitizeDisplayName, spellId } from '../person';
+import { personName, spellId, spokenPersonName } from '../person';
 import { PHONE_UI_ENABLED } from '../phoneUi';
 import * as qr from '../qr';
 import {
@@ -40,24 +39,27 @@ import {
   smartPastedIds,
   type Reach,
 } from '../reachClassifier';
+import { session } from '../session';
 import { useTheme } from '../theme';
 import { useReduceMotion } from '../useReduceMotion';
 import { USERNAME_UI_ENABLED } from '../usernameUi';
 import { usePaneWidth } from '../windowClass';
+import { Avatar } from '../ui/Avatar';
+import { Icon } from '../ui/Icon';
 import { InfoDisclosure } from '../ui/InfoDisclosure';
+import { useCoalescedSubscribe } from '../ui/useCoalescedSubscribe';
 import {
   InlineError,
   InlineNotice,
   OutlineButton,
   PrimaryButton,
-  RuledLabel,
-  ScreenHeader,
   TextAction,
 } from '../ui/primitives';
+import * as recipes from '../ui/recipes';
 import { askCameraAgainAndroid, cameraAfterEmptyScan } from './startChat/cameraAccess';
 import { FoundCard } from './startChat/FoundCard';
-import { ClearGlyph, ScanGlyph } from './startChat/glyphs';
-import { MyIdSection, type MyIdCopy } from './startChat/MyIdSection';
+import { ClearGlyph } from './startChat/glyphs';
+import { EntryIcon, MyIdSection, StartChatRow, type MyIdCopy } from './startChat/MyIdSection';
 import { ReachHint, type ReachHintProps } from './startChat/ReachHint';
 import { LOOKUPS_PER_DAY, useReachLookup, type FindPhase, type PreflightFailure } from './startChat/useReachLookup';
 
@@ -65,6 +67,7 @@ interface Props {
   profile: db.ProfileRow;
   onBack: () => void;
   onOpenChat: (peerId: string) => void;
+  onStartRoom?: () => void;
   /** "Link an email" from a find answer. Receives the field's text, so the
    * way back can put it in the field again. */
   onOpenAccountEmail?: (draft: string) => void;
@@ -81,19 +84,20 @@ interface Props {
  * the same words for showing and hiding the QR code.
  */
 export const COPY = {
-  title: 'Open a room',
-  reachHeading: 'Who do you want to reach?',
-  // Short enough that the last word is never cut off at 360 dp or at larger
-  // text; the field's accessible name below is the full sentence.
-  fieldPlaceholder: 'Paste their ID or email',
-  fieldLabel: 'Their Tacendum ID or email',
-  fieldHint: 'Paste or type it. You can also scan their QR code.',
+  title: 'New chat',
+  cancel: 'Cancel',
+  fieldLabel: 'ID or email',
+  fieldLabelWithUsername: 'Username, ID or email',
+  fieldHint: 'Type it exactly as they gave it to you.',
+  newRoom: 'New group',
+  people: 'People in your chats',
   clear: 'Clear',
 
   kindId: 'Tacendum ID',
+  theirIdTitle: 'Their ID',
   kindEmail: 'Email',
   kindSelf: 'That’s you',
-  selfStatusId: 'Your ID',
+  selfStatusId: 'My ID',
   selfStatusEmail: 'Your email',
   idCounter: (n: number) => `${n} of ${ID_LENGTH}`,
   idCompleteA11y: 'complete',
@@ -101,31 +105,28 @@ export const COPY = {
   idHasU: 'An ID never has the letter U',
   emailUnfinished: 'Finish the address',
   unknownHint: 'Not an ID or email yet',
-  existingChat: (name: string) => `You already have a room with ${name}`,
+  existingChat: (name: string) => `You already have a chat with ${name}`,
   existingRoom: (name: string | null) =>
     name ? `Your group “${name}”` : 'One of your groups',
 
-  // Every action's accessible name opens with its visible label, unbroken,
-  // so a person who says the words on the button ("Open room", "Find")
-  // reaches it by voice.
-  startButton: 'Open room',
-  openChat: 'Open room',
-  openChatA11y: (name: string) => `Open room with ${name}`,
-  openRoom: 'Open room',
-  openRoomA11y: (name: string | null) => (name ? `Open room ${name}` : 'Open room'),
+  startButton: 'Message',
+  openChat: 'Message',
+  openChatA11y: (name: string) => `Message ${name}`,
+  openRoom: 'Message',
+  openRoomA11y: (name: string | null) => (name ? `Message the group ${name}` : 'Message'),
   findButton: 'Find',
   findA11yEmail: 'Find this email',
   findBusy: 'Finding…',
   checkingBusy: 'Checking…',
 
-  pasteFilled: 'Found one ID in what you pasted. Check it with them, then open the room.',
-  qrFilled: 'Read from their QR code. Check the ID with them, then open the room.',
+  pasteFilled: 'Found one ID in what you pasted. Check it with them before you tap Message.',
+  qrFilled: 'Read from their QR code. Check the ID with them before you tap Message.',
   pasteMultiple:
     'That text has more than one Tacendum ID. Tacendum won’t guess which one is theirs — paste a message with a single ID.',
   pasteNotAnId:
     'That’s a web link, not a Tacendum ID. An ID is never part of a link — ask them to send it on its own.',
   selfNotice: 'Ask them for theirs, or let them scan your QR code.',
-  showMyId: 'Show my ID',
+  showMyId: 'Show my QR code',
 
   errorOwnId: 'That’s your own ID. Ask them for theirs.',
   errorOwnEmail: 'That’s your own email. Ask them for theirs.',
@@ -136,14 +137,13 @@ export const COPY = {
   errorU:
     'A Tacendum ID never contains the letter U. Check that character with them.',
   errorIncomplete: 'Enter the full ID exactly as it was shared with you.',
-  errorLocal: 'We couldn’t open this room. Try again.',
+  errorLocal: 'Couldn’t open this chat. Try again.',
   errorUnknown: 'That isn’t an ID or an email. Check what they sent you.',
   errorEmailShape: 'That email address isn’t complete. Check it with them.',
 
   // ── Reading their QR ────────────────────────────────────────
-  or: 'or',
-  qrScan: 'Scan their QR code',
-  qrPick: 'Choose a photo of their QR code',
+  qrScan: 'Scan a QR code',
+  qrPick: 'Scan from a photo',
   qrNone:
     'There’s no QR code in that photo. Choose the picture they sent you, or type their ID instead.',
   qrMultiple:
@@ -155,58 +155,42 @@ export const COPY = {
   // Byte-identical to ProfileScreen.tsx — the same iOS condition must never
   // get two different sentences.
   qrPhotosDenied:
-    'Tacendum doesn’t have access to your photos. You can turn it on in Settings.',
+    'Tacendum doesn’t have access to your photos. You can turn it on in the system settings.',
   qrUnreadable: 'Tacendum couldn’t read that photo. Choose another one.',
-  openSettings: 'Open Settings',
+  openSettings: 'Open system settings',
   // The Link-device sentence for the same condition, imported, never retyped.
   cameraFailed: LINKING_COPY.cameraFailed,
   cameraBroken: 'Tacendum couldn’t open the camera. Choose a photo of their QR code instead.',
   cameraRetry: 'Try again',
 
-  // ── How people find each other (the ⓘ) ──────────────────────
+  // ── How people find each other ──────────────────────────────
   reachInfoLabel: 'How people find each other',
   infoNoDirectory:
-    'Tacendum has no public directory. A room starts with a Tacendum ID one person hands the other — or with the email of someone who chose to be found.',
-  reachInfoLine2: 'Their QR code is under My ID, on this screen in their app.',
+    'Tacendum has no public directory. Start with a Tacendum ID or the exact email of someone who chose to be found.',
+  infoNoDirectoryWithUsername:
+    'Tacendum has no public directory. Start with a Tacendum ID, or use the exact username or email of someone who chose to be found.',
+  reachInfoLine2: 'Ask them to open New chat and tap Show my QR code.',
   reachInfoLine3:
-    'Scanning or pasting only fills in the field. Check the ID with them before you start — one wrong character reaches nobody, or someone else.',
+    'Scanning or pasting only fills in the field. Check the ID with them before you tap Message.',
   reachInfoScopeEmail:
     'An email finds only someone who verified it and chose to be found. Searches are limited each day.',
 
   // ── Find answers ────────────────────────────────────────────
-  foundDevices: (n: number) => (n === 1 ? 'Found · 1 device' : `Found · ${n} devices`),
-  foundStartA11y: (label: string) => `Open room with ${label}`,
+  foundDevices: (n: number) => (n === 1 ? 'Account found · 1 device' : `Account found · ${n} devices`),
+  foundStartA11y: (label: string) => `Message ${label}`,
   foundAnnounce: (label: string) => `Found ${label}`,
+  foundNickname: (name: string) => `Private nickname · ${name}`,
   foundInfoLabel: 'Is this really them?',
   foundInfoEmail: [
     'Finding someone by email shows that an account answers to that address. It doesn’t prove who is holding it.',
     'To be sure it’s them, compare safety numbers in person or on a call. Being found changes who you can reach, never how much they are trusted.',
   ],
-  // The budget clause (D3, 2026-10-08): the day's searches are shared by
-  // the account's linked devices and reset at midnight UTC, so fast testing
-  // on two devices reads as what it is, not as "broken".
-  missLine:
-    'No match — or you’ve used today’s searches. Tacendum cannot tell you which, by design. Searches are shared by your linked devices and reset at midnight UTC.',
-  missLineEmail:
-    'No match — or your account is under three days old, or today’s searches are used up. Tacendum cannot tell you which, by design. Searches are shared by your linked devices and reset at midnight UTC.',
-  /** The email miss when the account holds an email THIS device cannot
-   * match the typed text against (a linked sibling — the proof pass,
-   * 2026-10-08): the self case joins the visible line. The device that
-   * linked the address catches its own before sending, so it never sees
-   * this one. */
-  missLineEmailMaybeSelf:
-    'No match — or your account is under three days old, or today’s searches are used up, or it’s your own: your own email always shows no match. Tacendum cannot tell you which, by design. Searches are shared by your linked devices and reset at midnight UTC.',
-  /** One more lookup for the text that missed (D6). */
-  searchAgain: 'Search again',
-  /** The device's own brake, before the wire would refuse as a miss (D3):
-   * the minute's lifts by itself, the day's waits for midnight UTC. */
+  missLine: 'No match. Check what they sent you. They may not have chosen to be found. You can ask for their QR code.',
+  missInfoLabel: 'Why might this happen?',
+  searchAgain: 'Try again',
   pacedMinute: 'Up to five searches a minute — wait a moment.',
   pacedDay: (n: number) =>
     `This device has sent today’s ${n} searches. Searches are shared by your linked devices and reset at midnight UTC.`,
-  // The self clause (D1, 2026-10-08) is said by the shared email deck's
-  // last line (ACCOUNTS_COPY.discoverExplain), which this sheet appends —
-  // once, not twice (the lead carried it too and the sheet
-  // read the same rule in two consecutive lines).
   missInfoLeadEmail:
     'A miss can mean the email isn’t on Tacendum, its owner hasn’t chosen to be found or is recovering their account — or your searches for today are used up.',
   needsOwnEmail: 'To search, verify an email on your account first.',
@@ -216,30 +200,22 @@ export const COPY = {
 
   // ── My ID ───────────────────────────────────────────────────
   myIdTitle: 'My ID',
-  myIdSubtitle: 'Let someone reach you',
-  showOwnId: 'Show my ID',
-  hideOwnId: 'Hide my ID',
-  ownIdHint: 'Read this out to the person you want to reach.',
+  myIdSubtitle: 'So someone can add you',
+  showOwnId: 'Show my QR code',
+  hideOwnId: 'Hide my QR code',
+  ownIdHint: 'Read it aloud in groups of four characters.',
   copyId: 'Copy ID',
+  copyIdFailed: 'Couldn’t copy your ID. Try again.',
   shareId: 'Share ID',
-  // Byte-identical on ProfileScreen and ChatListScreen — the same copy
-  // action must never get two different sentences.
   copied:
-    'Copied. Paste it into a text — or read it out loud, four letters at a time.',
+    'Copied. Paste it into a message or read it aloud in groups of four characters.',
   myIdInfoLabel: 'Who should have your ID',
   myIdInfo: [
-    'Give your ID only to people you trust. Anyone who has it can open a room with you.',
-    'Text it, read it out loud four letters at a time, or let them scan your QR code.',
+    'Give your ID only to people you trust. Anyone who has it can start a chat with you.',
+    'Share the written ID or let them scan your QR code.',
   ],
   // The share text itself is `shareIdMessage` (peerId.ts): one helper, so
   // every surface sends the ID on a line of its own.
-
-  nameLabel: 'Who is this?',
-  // The device is named in the platform's own words via the token.
-  namePlaceholder: `Their name on this ${DEVICE_NOUN}`,
-  nameHelper: `Just a label on this ${DEVICE_NOUN}. They never see it.`,
-  nameSave: 'Save and open',
-  nameSkip: 'Skip',
 
   // ── Your QR (read by ProfileScreen) ─────────────────────────
   qrShow: 'Show QR code',
@@ -255,6 +231,7 @@ const MY_ID_COPY: MyIdCopy = {
   copyId: COPY.copyId,
   shareId: COPY.shareId,
   copied: COPY.copied,
+  copyFailed: COPY.copyIdFailed,
   infoLabel: COPY.myIdInfoLabel,
   info: COPY.myIdInfo,
 };
@@ -373,7 +350,7 @@ function hintFor(
           label: COPY.kindId,
           labelTone: 'strong' as const,
           spoken: `${COPY.kindId}, ${COPY.idCompleteA11y}`,
-          readback: { text: groupIdLines(reach.id), spoken: spellId(reach.id) },
+          readback: { label: COPY.theirIdTitle, text: groupIdLines(reach.id), spoken: spellId(reach.id) },
         };
         const known = context.existing;
         if (known) {
@@ -452,29 +429,111 @@ function hintFor(
   }
 }
 
+type PersonRow = Pick<db.ChatRow, 'peerId' | 'displayName' | 'localName' | 'avatarB64'> & {
+  name: string;
+  spokenName: string;
+};
+
+function useStartChatPeople(userId: string) {
+  const [list, setList] = useState<{
+    hasChats: boolean;
+    people: PersonRow[];
+    knownIds: ReadonlySet<string>;
+    members: ReadonlyMap<string, readonly string[]>;
+    ownsList: () => boolean;
+  } | null>(null);
+  const request = useRef(0);
+  const workspace = db.activeWorkspace();
+  const epoch = session.epoch;
+  const refresh = useCallback(() => {
+    const seq = ++request.current;
+    const ownsSession = session.captureIdentity();
+    const ownsList = () =>
+      ownsSession() && session.epoch === epoch && db.activeWorkspace() === workspace;
+    if (!ownsList() || (session.mode === 'duress') !== (workspace === 'decoy')) return;
+    // The chat list uses these local records for the row, group, block and
+    // old connection states. Do not offer a writable chat if any is unknown.
+    void Promise.allSettled([
+      db.listChats(),
+      db.listGroups(),
+      db.listBlockedPeers(),
+      db.listRecognisedAgents(),
+    ]).then(([chats, groups, blocked, agents]) => {
+      if (seq !== request.current || !ownsList()) return;
+      const hasChats = chats.status === 'fulfilled' && chats.value.length > 0;
+      let people: PersonRow[] = [];
+      if (
+        chats.status === 'fulfilled' &&
+        groups.status === 'fulfilled' &&
+        blocked.status === 'fulfilled' &&
+        agents.status === 'fulfilled'
+      ) {
+        const excluded = new Set([
+          userId,
+          ...groups.value.map(group => group.groupId),
+          ...blocked.value,
+          ...agents.value.map(agent => agent.peerId),
+        ]);
+        people = chats.value
+          .filter(row => !excluded.has(row.peerId) && row.identityChangedAt == null)
+          .map(({ peerId, displayName, localName, avatarB64 }) => ({
+            peerId,
+            displayName,
+            localName,
+            avatarB64,
+            name: personName(peerId, displayName, localName),
+            spokenName: spokenPersonName(peerId, displayName, localName),
+          }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+      }
+      const localGroups = groups.status === 'fulfilled' ? groups.value : [];
+      const groupIds = new Set(localGroups.map(group => group.groupId));
+      const chatIds = chats.status === 'fulfilled' && groups.status === 'fulfilled'
+        ? chats.value.filter(row => !groupIds.has(row.peerId)).map(row => row.peerId)
+        : [];
+      const snapshot = (members: ReadonlyMap<string, readonly string[]>) => ({
+        hasChats,
+        people,
+        knownIds: new Set([...chatIds, ...Array.from(members.values()).flat()]),
+        members,
+        ownsList,
+      });
+      // Keep the last roster of each still-listed group until its read lands.
+      setList(previous => ownsList() ? snapshot(new Map(
+        previous?.ownsList() ? [...previous.members].filter(([id]) => groupIds.has(id)) : [],
+      )) : previous);
+      if (localGroups.length === 0) return;
+      void Promise.allSettled(localGroups.map(async group => [
+        group.groupId,
+        foldRoster(group.ownerId, await db.listGroupMemberSlots(group.groupId), ownerOnlyPolicy).members,
+      ] as const)).then(rosters => {
+        if (seq !== request.current || !ownsList()) return;
+        const members = new Map<string, readonly string[]>();
+        for (const roster of rosters) {
+          if (roster.status === 'fulfilled') members.set(...roster.value);
+        }
+        setList(snapshot(members));
+      });
+    });
+  }, [userId, workspace, epoch]);
+  useCoalescedSubscribe(refresh);
+  useEffect(() => () => { request.current += 1; }, []);
+  return list?.ownsList() ? list : {
+    hasChats: false, people: [], knownIds: undefined, ownsList: () => false,
+  };
+}
+
 /**
- * Open a room: one question over one field that understands a Tacendum ID,
- * a username or an email, says which before anything happens, and offers the
- * one action that can succeed — Open room (spoken with the name of someone
- * you already have) or Find.
- * Scan their QR code sits under it; My ID waits, collapsed, at the bottom.
- *
- * The rules it keeps:
- *  - a scan, a photo or a paste only ever FILLS the field; the person
- *    commits, because there is no directory to catch a wrong ID;
- *  - nothing is looked up while typing or pasting, for yourself, or for
- *    malformed input — only Find or the go key, and never twice for someone
- *    already found on this visit;
- *  - the clipboard is never read: a paste is the shape of the change;
- *  - a button shows only when its press can succeed; the go key explains
- *    everything else;
- *  - no account ID is ever rendered on the find path: the card carries what
- *    the person typed.
+ * Review a typed, pasted or scanned ID before opening a chat. Find runs
+ * only on an explicit action, and the result shows the submitted address
+ * rather than its resolved ID. A scan or paste fills the field and opens
+ * nothing on its own.
  */
 export function StartChatScreen({
   profile,
   onBack,
   onOpenChat,
+  onStartRoom,
   onOpenAccountEmail,
   initialDraft,
 }: Props) {
@@ -487,6 +546,8 @@ export function StartChatScreen({
   const reduceMotion = useReduceMotion();
   // Read at render time: the pin decides which words and which classes exist.
   const handlesLive = USERNAME_UI_ENABLED;
+  const fieldLabel = handlesLive ? COPY.fieldLabelWithUsername : COPY.fieldLabel;
+  const { hasChats, people, knownIds, ownsList } = useStartChatPeople(profile.userId);
   /** Bumped with every new answer, so an identical repeated failure is
    * announced again (InlineError's effect keys on [message, seq]). */
   const [attempt, setAttempt] = useState(0);
@@ -525,11 +586,18 @@ export function StartChatScreen({
   const [cameraFocusRequest, setCameraFocusRequest] = useState(0);
   const [existing, setExisting] = useState<Existing | null>(null);
   const precheckSeq = useRef(0);
-  const [naming, setNaming] = useState<string | null>(null);
-  const [nameDraft, setNameDraft] = useState('');
-  const [nameFocused, setNameFocused] = useState(false);
+  const openingId = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [myIdOpen, setMyIdOpen] = useState(false);
   const [scrollRequest, setScrollRequest] = useState(0);
+  /** Cancel's natural width, measured once laid out: the bar's two sides
+   * both take it, so the title stays centred between the screen's edges and
+   * Cancel is never squeezed. */
+  const [cancelWidth, setCancelWidth] = useState(0);
 
   const inputRef = useRef<TextInput>(null);
   const scrollRef = useRef<ScrollView>(null);
@@ -546,8 +614,8 @@ export function StartChatScreen({
   }, [reduceMotion]);
 
   const reach = useMemo(
-    () => classifyReach(draft, selfKeys, { handleShape: handlesLive ? handleShape : null }),
-    [draft, selfKeys, handlesLive, handleShape],
+    () => classifyReach(draft, selfKeys, { handleShape: handlesLive ? handleShape : null, knownIds }),
+    [draft, selfKeys, handlesLive, handleShape, knownIds],
   );
   const isSelf =
     (reach.kind === 'id' || reach.kind === 'email' || reach.kind === 'handle') && reach.self;
@@ -574,7 +642,7 @@ export function StartChatScreen({
   // Leaving clears the timer, so nothing writes to a screen that is gone.
   useEffect(() => clearSettle, [clearSettle]);
 
-  // THE EXISTING-PERSON CHECK behind "Open room with …": a local read,
+  // The name beside a reviewed ID is a local read,
   // keyed to the ID it answers and sequence-guarded, so a slow answer can
   // never paint a label over different text. It never writes; the commit
   // path reads again, so a label can never change what the press does.
@@ -628,7 +696,9 @@ export function StartChatScreen({
       // never read (`Clipboard.getString` raises the iOS paste prompt, and
       // pasteboard.ts treats every read as a leak surface).
       if (insertedRun(draft, next).length > 1) {
-        const pasted = smartPastedIds(next, profile.userId, handlesLive ? handleShape : null);
+        const pasted = smartPastedIds(
+          next, profile.userId, handlesLive ? handleShape : null, ownsList() ? knownIds : undefined,
+        );
         if (pasted.ids.length === 1) {
           // The field, not the chat: the 26 characters have to be seen before
           // anything is sent. Grouped in fours, the way their My ID shows it.
@@ -661,7 +731,7 @@ export function StartChatScreen({
       }
       setDraft(next);
     },
-    [draft, profile.userId, handlesLive, handleShape, supersede, restartSettle, bump],
+    [draft, profile.userId, handlesLive, handleShape, knownIds, ownsList, supersede, restartSettle, bump],
   );
 
   const startChat = useCallback(() => {
@@ -674,44 +744,39 @@ export function StartChatScreen({
       return;
     }
     const peerId = reach.id;
+    if (knownIds?.has(peerId) && !ownsList()) return;
     if (peerId === profile.userId) {
       showFieldError(COPY.errorOwnId);
       return;
     }
+    if (openingId.current) return;
+    openingId.current = true;
+    const ownsSession = session.captureIdentity();
+    const workspace = db.activeWorkspace();
+    const canOpen = () => mounted.current && ownsSession() && db.activeWorkspace() === workspace;
     void (async () => {
       try {
-        // A ROOM FIRST. A room's conversation row IS its ULID, so an upsert
-        // here would put a person-shaped row over a room and strand queued
-        // fan-out legs. A room is opened, never created or named here.
+        // Check for a group first. A group opens as-is, without a person row
+        // that could replace its conversation or change its provenance.
         const room = await db.getGroup(peerId);
-        if (room !== null) {
-          setAnswer(null);
-          onOpenChat(peerId);
-          return;
-        }
-        // A PERSON ALREADY NAMED: asking "Who is this?" again is a question
-        // with no useful answer. The upsert still runs: it fills a missing
-        // provenance only (COALESCE) and never renames the row.
-        const known = await db.getChat(peerId);
-        if (known?.localName) {
+        if (!canOpen()) return;
+        if (room === null) {
+          await db.getChat(peerId);
+          if (!canOpen()) return;
+          // Fill missing provenance only. Existing names and origins stay.
           await db.upsertChat(peerId, undefined, draftSource);
-          setAnswer(null);
-          onOpenChat(peerId);
-          return;
         }
-        // Everyone else gets the naming step, prefilled with the name they
-        // shared when there is one.
-        await db.upsertChat(peerId, undefined, draftSource);
-        setNameDraft(known?.displayName ?? '');
+        if (!canOpen()) return;
+        setAnswer(null);
+        Keyboard.dismiss();
+        onOpenChat(peerId);
       } catch {
-        showFieldError(COPY.errorLocal);
-        return;
+        if (canOpen()) showFieldError(COPY.errorLocal);
+      } finally {
+        openingId.current = false;
       }
-      setAnswer(null);
-      // Naming happens at the one moment the person knows who this ID is.
-      setNaming(peerId);
     })();
-  }, [draft, reach, profile.userId, draftSource, onOpenChat, showFieldError]);
+  }, [draft, reach, knownIds, ownsList, profile.userId, draftSource, onOpenChat, showFieldError]);
 
   /** Find for the field's email or username, after the local shape checks:
    * a malformed one is refused here and never spends a lookup. Until this
@@ -894,6 +959,11 @@ export function StartChatScreen({
     })();
   }, [picking, profile.userId, supersede, bump]);
 
+  const cancel = useCallback(() => {
+    supersede();
+    onBack();
+  }, [onBack, supersede]);
+
   const clearField = useCallback(() => {
     setDraft('');
     setDraftSource('manual');
@@ -948,8 +1018,7 @@ export function StartChatScreen({
   }, [openMyId]);
 
   // Every opening of My ID scrolls it into view on the next frame, once the
-  // opened section has been laid out: on a small phone the chevron sits near
-  // the bottom and the ID and QR would otherwise open below the fold.
+  // opened section has been laid out so the QR does not open below the fold.
   useEffect(() => {
     if (scrollRequest === 0) return undefined;
     const frame = requestAnimationFrame(() => {
@@ -965,30 +1034,6 @@ export function StartChatScreen({
     sectionY.current = y;
   }, []);
 
-  const saveName = useCallback(() => {
-    const peerId = naming;
-    if (peerId === null) return;
-    // Sanitized at input: the typed label is stored as it will render.
-    const name = sanitizeDisplayName(nameDraft);
-    void (async () => {
-      try {
-        if (name !== '') {
-          await db.setLocalName(peerId, name);
-          // Siblings inherit the label. Best-effort.
-          void messaging.syncLocalName(peerId, name);
-        }
-      } catch {
-        // A label is a convenience; losing it must not block the chat.
-      }
-      onOpenChat(peerId);
-    })();
-  }, [naming, nameDraft, onOpenChat]);
-
-  const skipName = useCallback(() => {
-    if (naming === null) return;
-    onOpenChat(naming);
-  }, [naming, onOpenChat]);
-
   const fieldMessage =
     answer !== null && (answer.kind !== 'error' || answer.at === 'field') ? answer : null;
   const photoMessage =
@@ -996,10 +1041,21 @@ export function StartChatScreen({
   const fieldError = fieldMessage !== null && fieldMessage.kind !== 'notice';
   const isId = reach.kind === 'id';
   const showClear = draft !== '';
-  // Mono only for an ID, sized from the pane so the 32 grouped characters
-  // fit beside the clear button at 390 and wider; below that the read-back,
-  // not the field, is what shows the whole ID.
+  // Mono only for an ID, in the face and weight of the safety-number role,
+  // and sized from the pane so the 32 grouped characters fit beside the
+  // clear button at 390 and wider; below that the read-back, not the field,
+  // is what shows the whole ID. No line height: the single-line native field
+  // centres its own text.
   const monoSize = paneWidth >= 390 ? 15 : paneWidth >= 364 ? 14 : 13;
+  const idFace = {
+    fontFamily: t.type.safetyNumber.fontFamily,
+    fontWeight: t.type.safetyNumber.fontWeight,
+    fontSize: monoSize,
+  };
+  // The search field is shorter than a touch target; Clear reaches 44 points
+  // above and below it.
+  const clearSlop = Math.max(0, (t.layout.touchTarget - t.layout.searchHeight) / 2);
+  const headerSide = Math.max(t.layout.touchTarget, cancelWidth);
   // THE HINT ROW. Letter-led and unknown text is first named only after the
   // settle, so an email is never called a username from its first letter.
   // Once named, the row stays through every later wait in which the text
@@ -1036,7 +1092,7 @@ export function StartChatScreen({
 
   const reachInfo = handlesLive
     ? [
-        ACCOUNTS_USERNAME_COPY.startChatNoDirectory,
+        COPY.infoNoDirectoryWithUsername,
         COPY.reachInfoLine2,
         COPY.reachInfoLine3,
         ACCOUNTS_USERNAME_COPY.startChatFindScope,
@@ -1048,9 +1104,10 @@ export function StartChatScreen({
       case 'found':
         return (
           <FoundCard
+            peerId={current.anchor}
             label={current.label}
             devicesLine={COPY.foundDevices(current.deviceCount)}
-            existingLine={current.namedAs ? COPY.existingChat(current.namedAs) : null}
+            existingLine={current.namedAs ? COPY.foundNickname(current.namedAs) : null}
             buttonLabel={current.namedAs ? COPY.openChat : COPY.startButton}
             buttonA11y={
               current.namedAs
@@ -1074,15 +1131,7 @@ export function StartChatScreen({
           <>
             <InlineNotice
               tone="quiet"
-              message={
-                current.kind === 'email'
-                  ? current.maybeSelf
-                    ? COPY.missLineEmailMaybeSelf
-                    : COPY.missLineEmail
-                  : current.maybeSelf
-                    ? ACCOUNTS_USERNAME_COPY.startChatMissLineMaybeSelf
-                    : COPY.missLine
-              }
+              message={COPY.missLine}
               messageRef={missRef}
               action={{
                 label: COPY.searchAgain,
@@ -1093,7 +1142,7 @@ export function StartChatScreen({
             />
             <View style={styles.info}>
               <InfoDisclosure
-                label={ACCOUNTS_COPY.discoverExplainLabel}
+                label={COPY.missInfoLabel}
                 lines={
                   current.kind === 'email'
                     ? [
@@ -1223,11 +1272,31 @@ export function StartChatScreen({
         { backgroundColor: t.color.paperGround, paddingBottom: keyboardInset },
       ]}
     >
-      <ScreenHeader
-        title={COPY.title}
-        onBack={onBack}
-        testIDBack="start-chat-back"
-      />
+      {/* Cancel at the leading edge, the title centred between the screen's edges. */}
+      <View
+        testID="start-chat-bar"
+        style={[
+          styles.header,
+          {
+            minHeight: t.layout.headerHeight,
+          },
+        ]}
+      >
+        <View testID="start-chat-bar-start" style={[styles.headerSide, { minWidth: headerSide }]}>
+          <View onLayout={event => setCancelWidth(event.nativeEvent.layout.width)}>
+            <TextAction testID="start-chat-back" label={COPY.cancel} onPress={cancel} />
+          </View>
+        </View>
+        <Text
+          testID="start-chat-heading"
+          accessibilityRole="header"
+          maxFontSizeMultiplier={1.6}
+          style={[t.type.screenTitle, styles.headerTitle, { color: t.color.inkStrong }]}
+        >
+          {COPY.title}
+        </Text>
+        <View testID="start-chat-bar-end" style={[styles.headerSide, { minWidth: headerSide }]} />
+      </View>
       <ScrollView
         ref={scrollRef}
         contentContainerStyle={[
@@ -1244,326 +1313,258 @@ export function StartChatScreen({
             columnY.current = event.nativeEvent.layout.y;
           }}
         >
-          {naming === null ? (
+          {/* The shared search field, holding its glyph, the input and the
+              clear button. It has no outline at rest; focused it takes the
+              pine outline, and an error turns that outline danger. */}
+          <View
+            testID="new-peer-field"
+            style={[
+              recipes.searchField(t),
+              (focused || fieldError) && recipes.fieldFocused(t),
+              fieldError && recipes.fieldError(t),
+            ]}
+          >
+            <Icon {...recipes.searchGlyph(t)} />
+            <TextInput
+              ref={inputRef}
+              value={draft}
+              onChangeText={changeDraft}
+              onFocus={onFieldFocus}
+              onBlur={onFieldBlur}
+              onSubmitEditing={submit}
+              placeholder={fieldLabel}
+              placeholderTextColor={recipes.placeholderColor(t)}
+              keyboardAppearance={t.scheme}
+              selectionColor={t.color.pine}
+              cursorColor={t.color.pine}
+              accessibilityLabel={fieldLabel}
+              accessibilityHint={COPY.fieldHint}
+              // `@` on the main layer; no suggestions, autocorrect or
+              // autofill, so a stranger's ID is not learned and your own
+              // email is never offered.
+              keyboardType="email-address"
+              autoCapitalize="none"
+              autoCorrect={false}
+              spellCheck={false}
+              autoComplete="off"
+              textContentType="none"
+              importantForAutofill="no"
+              // No autoFocus: a keyboard on entry would cover Scan and My ID.
+              multiline={false}
+              returnKeyType="go"
+              clearButtonMode="never"
+              maxFontSizeMultiplier={isId ? 2 : undefined}
+              testID="new-peer-input"
+              style={[
+                isId ? idFace : recipes.searchInput(t),
+                styles.input,
+                { color: t.color.inkStrong, paddingRight: showClear ? CLEAR_SIZE : 0 },
+              ]}
+            />
+            {showClear ? (
+              <Pressable
+                testID="new-peer-clear"
+                onPress={clearField}
+                accessibilityRole="button"
+                accessibilityLabel={COPY.clear}
+                hitSlop={{ top: clearSlop, bottom: clearSlop }}
+                style={({ pressed }) => [
+                  styles.clear,
+                  { borderRadius: t.radius.button },
+                  pressed && { backgroundColor: t.color.pineWash },
+                ]}
+              >
+                <ClearGlyph color={t.color.inkMuted} />
+              </Pressable>
+            ) : null}
+          </View>
+
+          <Text
+            testID="start-chat-field-hint"
+            accessibilityElementsHidden
+            importantForAccessibility="no"
+            style={[t.type.secondary, styles.fieldHint, { color: t.color.inkMuted }]}
+          >
+            {COPY.fieldHint}
+          </Text>
+
+          {hint ? <ReachHint {...hint} announced={announcedKind} /> : null}
+
+          {/* ONE MESSAGE SLOT at the field: a notice, an error, or a local
+              find refusal; with none, the lookup's answer about this
+              text; with none of those, "That's you". */}
+          {fieldMessage?.kind === 'notice' ? (
+            <InlineNotice
+              tone="pine"
+              message={fieldMessage.message}
+              seq={attempt}
+              testID="start-chat-notice"
+            />
+          ) : null}
+          {fieldMessage?.kind === 'error' ? (
+            <InlineError
+              message={fieldMessage.message}
+              seq={attempt}
+              testID="start-chat-error"
+            />
+          ) : null}
+          {fieldMessage?.kind === 'invalid' ? (
+            <InlineError
+              message={fieldMessage.message}
+              seq={attempt}
+              testID="discovery-invalid"
+            />
+          ) : null}
+          {fieldMessage === null ? renderLookup(phase) : null}
+          {showSelfNotice ? (
+            <InlineNotice
+              tone="quiet"
+              message={COPY.selfNotice}
+              seq={attempt}
+              action={{
+                label: COPY.showMyId,
+                onPress: showMyIdFromNotice,
+                testID: 'start-chat-show-my-id',
+              }}
+              testID="start-chat-self"
+            />
+          ) : null}
+
+          {/* The action, only when its press can succeed. */}
+          {canStart ? (
+            <PrimaryButton
+              label={
+                existingNow?.kind === 'chat'
+                  ? COPY.openChat
+                  : existingNow?.kind === 'room'
+                    ? COPY.openRoom
+                    : COPY.startButton
+              }
+              accessibilityLabel={
+                existingNow?.kind === 'chat'
+                  ? COPY.openChatA11y(existingNow.name)
+                  : existingNow?.kind === 'room'
+                    ? COPY.openRoomA11y(existingNow.name)
+                    : COPY.startButton
+              }
+              onPress={startChat}
+              testID="start-chat"
+              style={styles.action}
+            />
+          ) : showFind ? (
+            <PrimaryButton
+              label={COPY.findButton}
+              accessibilityLabel={
+                reach.kind === 'handle'
+                  ? ACCOUNTS_USERNAME_COPY.startChatFindA11y
+                  : COPY.findA11yEmail
+              }
+              onPress={findReach}
+              busy={findBusy}
+              busyLabel={phase.name === 'checking' ? COPY.checkingBusy : COPY.findBusy}
+              reduceMotion={reduceMotion}
+              testID="discovery-search"
+              style={styles.action}
+            />
+          ) : null}
+
+          <View style={styles.entryRows}>
+            {hasChats && onStartRoom ? (
+              <StartChatRow
+                testID="new-room"
+                label={COPY.newRoom}
+                leading={<EntryIcon name="people-outline" />}
+                onPress={() => { if (ownsList()) onStartRoom(); }}
+                first
+              />
+            ) : null}
+            <StartChatRow
+              testID="scan-qr-camera"
+              label={COPY.qrScan}
+              leading={<EntryIcon name="scan-outline" disabled={picking} />}
+              onPress={readFromCamera}
+              disabled={picking}
+              first={!(hasChats && onStartRoom)}
+            />
+            <StartChatRow
+              testID="scan-qr-photo"
+              label={COPY.qrPick}
+              leading={<EntryIcon name="image-outline" disabled={picking} />}
+              onPress={readFromPhoto}
+              disabled={picking}
+            />
+          </View>
+
+          {/* The photo anchor: a camera or photo answer renders where the
+              eye already is, and never drops the lookup's answer above. */}
+          {photoMessage ? (
             <>
-              <Text
-                testID="start-chat-heading"
-                accessibilityRole="header"
-                style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
-              >
-                {COPY.reachHeading}
-              </Text>
-
-              {/* The rest border lives on this container so the clear button
-                  can sit inside it; focused is 2pt forest, an error danger. */}
-              <View
-                testID="new-peer-field"
-                style={[
-                  styles.field,
-                  {
-                    minHeight: t.layout.buttonHeight,
-                    borderRadius: t.radius.button,
-                    backgroundColor: t.color.paperSheet,
-                    borderWidth: fieldError || focused ? 2 : 1,
-                    borderColor: fieldError
-                      ? t.color.danger
-                      : focused
-                        ? t.color.pine
-                        : t.color.lineField,
-                  },
-                ]}
-              >
-                <TextInput
-                  ref={inputRef}
-                  value={draft}
-                  onChangeText={changeDraft}
-                  onFocus={onFieldFocus}
-                  onBlur={onFieldBlur}
-                  onSubmitEditing={submit}
-                  placeholder={
-                    handlesLive
-                      ? ACCOUNTS_USERNAME_COPY.startChatFieldPlaceholder
-                      : COPY.fieldPlaceholder
-                  }
-                  placeholderTextColor={t.color.inkMuted}
-                  keyboardAppearance={t.scheme}
-                  selectionColor={t.color.pine}
-                  cursorColor={t.color.pine}
-                  accessibilityLabel={
-                    handlesLive ? ACCOUNTS_USERNAME_COPY.startChatFieldLabel : COPY.fieldLabel
-                  }
-                  accessibilityHint={COPY.fieldHint}
-                  // `@` on the main layer; no suggestions, autocorrect or
-                  // autofill, so a stranger's ID is not learned and your own
-                  // email is never offered.
-                  keyboardType="email-address"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  spellCheck={false}
-                  autoComplete="off"
-                  textContentType="none"
-                  importantForAutofill="no"
-                  // No autoFocus: a keyboard on entry would cover Scan and My ID.
-                  returnKeyType="go"
-                  clearButtonMode="never"
-                  maxFontSizeMultiplier={isId ? 2 : undefined}
-                  testID="new-peer-input"
-                  style={[
-                    isId
-                      ? {
-                          fontFamily: t.mono,
-                          fontSize: monoSize,
-                          lineHeight: monoSize === 13 ? 18 : 20,
-                          fontWeight: '400',
-                        }
-                      : t.type.input,
-                    styles.input,
-                    { color: t.color.inkStrong, paddingRight: showClear ? CLEAR_SIZE : 14 },
-                  ]}
-                />
-                {showClear ? (
-                  <Pressable
-                    testID="new-peer-clear"
-                    onPress={clearField}
-                    accessibilityRole="button"
-                    accessibilityLabel={COPY.clear}
-                    style={({ pressed }) => [
-                      styles.clear,
-                      { borderRadius: t.radius.button },
-                      pressed && { backgroundColor: t.color.pineWash },
-                    ]}
-                  >
-                    <ClearGlyph color={t.color.inkMuted} />
-                  </Pressable>
-                ) : null}
-              </View>
-
-              {hint ? <ReachHint {...hint} announced={announcedKind} /> : null}
-
-              {/* ONE MESSAGE SLOT at the field: a notice, an error, or a local
-                  find refusal; with none, the lookup's answer about this
-                  text; with none of those, "That's you". */}
-              {fieldMessage?.kind === 'notice' ? (
-                <InlineNotice
-                  tone="pine"
-                  message={fieldMessage.message}
-                  seq={attempt}
-                  testID="start-chat-notice"
-                />
-              ) : null}
-              {fieldMessage?.kind === 'error' ? (
-                <InlineError
-                  message={fieldMessage.message}
-                  seq={attempt}
-                  testID="start-chat-error"
-                />
-              ) : null}
-              {fieldMessage?.kind === 'invalid' ? (
-                <InlineError
-                  message={fieldMessage.message}
-                  seq={attempt}
-                  testID="discovery-invalid"
-                />
-              ) : null}
-              {fieldMessage === null ? renderLookup(phase) : null}
-              {showSelfNotice ? (
-                <InlineNotice
-                  tone="quiet"
-                  message={COPY.selfNotice}
-                  seq={attempt}
-                  action={{
-                    label: COPY.showMyId,
-                    onPress: showMyIdFromNotice,
-                    testID: 'start-chat-show-my-id',
-                  }}
-                  testID="start-chat-self"
-                />
-              ) : null}
-
-              {/* The action, only when its press can succeed. */}
-              {canStart ? (
-                <PrimaryButton
-                  label={
-                    existingNow?.kind === 'chat'
-                      ? COPY.openChat
-                      : existingNow?.kind === 'room'
-                        ? COPY.openRoom
-                        : COPY.startButton
-                  }
-                  accessibilityLabel={
-                    existingNow?.kind === 'chat'
-                      ? COPY.openChatA11y(existingNow.name)
-                      : existingNow?.kind === 'room'
-                        ? COPY.openRoomA11y(existingNow.name)
-                        : COPY.startButton
-                  }
-                  onPress={startChat}
-                  testID="start-chat"
-                  style={styles.action}
-                />
-              ) : showFind ? (
-                <PrimaryButton
-                  label={COPY.findButton}
-                  accessibilityLabel={
-                    reach.kind === 'handle'
-                      ? ACCOUNTS_USERNAME_COPY.startChatFindA11y
-                      : COPY.findA11yEmail
-                  }
-                  onPress={findReach}
-                  busy={findBusy}
-                  busyLabel={phase.name === 'checking' ? COPY.checkingBusy : COPY.findBusy}
-                  reduceMotion={reduceMotion}
-                  testID="discovery-search"
-                  style={styles.action}
-                />
-              ) : null}
-
-              <RuledLabel label={COPY.or} marginTop={24} marginBottom={16} />
-              {/* Scan is the strongest control on the empty screen: the QR
-                  hand-off is the privacy-maximal way in. */}
-              <OutlineButton
-                testID="scan-qr-camera"
-                label={COPY.qrScan}
-                leading={<ScanGlyph color={picking ? t.color.inkMuted : t.color.pine} />}
-                onPress={readFromCamera}
-                disabled={picking}
+              <InlineError
+                message={photoMessage.message}
+                seq={attempt}
+                testID="start-chat-error"
               />
-              <View style={styles.photoRow}>
-                <TextAction
-                  testID="scan-qr-photo"
-                  label={COPY.qrPick}
-                  onPress={readFromPhoto}
-                  disabled={picking}
+              {photoMessage.action ? (
+                <OutlineButton
+                  key={photoMessage.action}
+                  ref={cameraSlotRef}
+                  size="compact"
+                  testID={slotTestID}
+                  label={slotLabel}
+                  onPress={onSlotPress}
+                  style={styles.slot}
                 />
-              </View>
-
-              {/* The photo anchor: a camera or photo answer renders where the
-                  eye already is, and never drops the lookup's answer above. */}
-              {photoMessage ? (
-                <>
-                  <InlineError
-                    message={photoMessage.message}
-                    seq={attempt}
-                    testID="start-chat-error"
-                  />
-                  {photoMessage.action ? (
-                    <OutlineButton
-                      key={photoMessage.action}
-                      ref={cameraSlotRef}
-                      size="compact"
-                      testID={slotTestID}
-                      label={slotLabel}
-                      onPress={onSlotPress}
-                      style={styles.slot}
-                    />
-                  ) : null}
-                </>
               ) : null}
-
-              <View style={styles.info}>
-                <InfoDisclosure
-                  label={COPY.reachInfoLabel}
-                  lines={reachInfo}
-                  testID="start-chat-info"
-                />
-              </View>
-
-              <MyIdSection
-                id={profile.userId}
-                open={myIdOpen}
-                onToggle={toggleMyId}
-                copy={MY_ID_COPY}
-                onSectionLayout={onSectionLayout}
-              />
             </>
-          ) : (
-            // On success everything above gives way to the naming step: one
-            // thing to do, and nothing left that could start the same chat
-            // again.
-            <View>
+          ) : null}
+
+          <MyIdSection
+            id={profile.userId}
+            open={myIdOpen}
+            onToggle={toggleMyId}
+            copy={MY_ID_COPY}
+            onSectionLayout={onSectionLayout}
+          />
+
+          {people.length > 0 ? (
+            <View style={styles.people}>
+              {/* A group heading, at the column's edge like the rows under it. */}
               <Text
+                testID="start-chat-people-heading"
                 accessibilityRole="header"
-                style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
+                style={[recipes.groupedHeading(t), styles.flushHeading]}
               >
-                {COPY.nameLabel}
+                {COPY.people}
               </Text>
-              <Text
-                testID="start-chat-naming-id"
-                accessibilityLabel={spellId(naming)}
-                maxFontSizeMultiplier={2}
-                style={[t.type.utilityData, styles.namingId, { color: t.color.inkMuted }]}
-              >
-                {groupId(naming)}
-              </Text>
-              <TextInput
-                value={nameDraft}
-                onChangeText={setNameDraft}
-                onFocus={() => setNameFocused(true)}
-                onBlur={() => setNameFocused(false)}
-                onSubmitEditing={saveName}
-                placeholder={COPY.namePlaceholder}
-                placeholderTextColor={t.color.inkMuted}
-                keyboardAppearance={t.scheme}
-                selectionColor={t.color.pine}
-                cursorColor={t.color.pine}
-                accessibilityLabel={COPY.nameLabel}
-                autoCapitalize="words"
-                autoCorrect={false}
-                autoFocus
-                maxLength={40}
-                returnKeyType="done"
-                testID="peer-nickname-input"
-                style={[
-                  t.type.input,
-                  styles.nameInput,
-                  {
-                    minHeight: t.layout.buttonHeight,
-                    borderRadius: t.radius.button,
-                    backgroundColor: t.color.paperSheet,
-                    color: t.color.inkStrong,
-                    borderWidth: nameFocused ? 2 : 1,
-                    borderColor: nameFocused ? t.color.pine : t.color.lineField,
-                  },
-                ]}
-              />
-              <Text
-                style={[
-                  t.type.compactBody,
-                  styles.nameHelper,
-                  { color: t.color.inkMuted },
-                ]}
-              >
-                {COPY.nameHelper}
-              </Text>
-              <View style={styles.nameActions}>
-                <Pressable
-                  onPress={saveName}
-                  accessibilityRole="button"
-                  accessibilityLabel={COPY.nameSave}
-                  testID="peer-nickname-save"
-                  style={({ pressed }) => [
-                    styles.nameSave,
-                    {
-                      minHeight: t.layout.touchTarget,
-                      borderRadius: t.radius.button,
-                      backgroundColor: pressed
-                        ? t.color.pinePressed
-                        : t.color.pine,
-                    },
-                  ]}
-                >
-                  <Text style={[t.type.buttonCompact, { color: t.color.onPine }]}>
-                    {COPY.nameSave}
-                  </Text>
-                </Pressable>
-                <TextAction
-                  label={COPY.nameSkip}
-                  onPress={skipName}
-                  testID="peer-nickname-skip"
+              {people.map((person, index) => (
+                <StartChatRow
+                  key={person.peerId}
+                  testID="start-chat-person"
+                  label={person.name}
+                  accessibilityLabel={person.spokenName}
+                  tone="strong"
+                  leading={
+                    <Avatar
+                      peerId={person.peerId}
+                      displayName={person.localName ?? person.displayName}
+                      photoB64={person.avatarB64}
+                      size={t.layout.avatar.person}
+                    />
+                  }
+                  onPress={() => { if (ownsList()) onOpenChat(person.peerId); }}
+                  first={index === 0}
                 />
-              </View>
+              ))}
             </View>
-          )}
+          ) : null}
+
+          <View style={styles.info}>
+            <InfoDisclosure
+              label={COPY.reachInfoLabel}
+              lines={reachInfo}
+              testID="start-chat-info"
+            />
+          </View>
         </View>
       </ScrollView>
     </View>
@@ -1572,11 +1573,20 @@ export function StartChatScreen({
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
+  // The pushed screens' bar: its sides hold Cancel and its mirror.
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  headerSide: { flexDirection: 'row', alignItems: 'center' },
+  headerTitle: { flex: 1, textAlign: 'center', paddingVertical: 8 },
   content: { paddingBottom: 48, alignItems: 'center' },
   /** Full width until contentMax caps it — the Register/Profile pattern. */
   column: { width: '100%' },
-  field: { marginTop: 12, flexDirection: 'row', alignItems: 'stretch' },
-  input: { flex: 1, paddingLeft: 14, paddingVertical: 0 },
+  // The input fills the field's height, so a press anywhere on it focuses.
+  input: { flex: 1, minWidth: 0, alignSelf: 'stretch', paddingVertical: 0 },
   clear: {
     position: 'absolute',
     right: 0,
@@ -1587,17 +1597,11 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   action: { marginTop: 12 },
-  photoRow: { alignItems: 'center', marginTop: 4 },
+  fieldHint: { marginTop: 8, marginHorizontal: 12 },
+  entryRows: { marginTop: 12 },
+  people: { marginTop: 20 },
+  // The column already stands at the gutter.
+  flushHeading: { marginHorizontal: 0 },
   slot: { alignSelf: 'flex-start', marginTop: 8 },
   info: { marginTop: 2 },
-  namingId: { marginTop: 4 },
-  nameInput: { marginTop: 12, paddingHorizontal: 14 },
-  nameHelper: { marginTop: 6 },
-  nameActions: { flexDirection: 'row', alignItems: 'center', marginTop: 6 },
-  nameSave: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 16,
-    marginRight: 8,
-  },
 });

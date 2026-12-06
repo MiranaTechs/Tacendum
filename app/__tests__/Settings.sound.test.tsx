@@ -157,19 +157,20 @@ async function press(
   });
 }
 
-function selected(
+/** Whether the row's switch reads On. */
+function isOn(
   tree: ReactTestRenderer.ReactTestRenderer,
   testID: string,
 ): boolean {
   return tree.root.findByProps({ testID }).props.accessibilityState
-    .selected as boolean;
+    .checked as boolean;
 }
 
-/** Every chip testID in document order — the row's place in the sheet.
+/** Every control testID in document order — the row's place in the sheet.
  * Composite and host nodes both carry the prop; the Set keeps one each. */
 function chipOrder(tree: ReactTestRenderer.ReactTestRenderer): string[] {
   const CHIP =
-    /^settings-(preview-(full|sender|none)|push-(on|off)|sound-(on|off))$/;
+    /^settings-(preview-(full|sender|none)|push-switch|sound-switch)$/;
   return [
     ...new Set(
       tree.root
@@ -182,22 +183,19 @@ function chipOrder(tree: ReactTestRenderer.ReactTestRenderer): string[] {
 }
 
 describe('the Message sounds toggle', () => {
-  it('renders with On selected by default, in the chip idiom, below the push row', async () => {
+  it('renders On by default, as a switch row, below the push row', async () => {
     const tree = await render();
-    expect(selected(tree, 'settings-sound-on')).toBe(true);
-    expect(selected(tree, 'settings-sound-off')).toBe(false);
-    const on = tree.root.findByProps({ testID: 'settings-sound-on' });
-    expect(on.props.accessibilityRole).toBe('button');
-    // Preview chips, then the push pair, then this pair: the outer
+    expect(isOn(tree, 'settings-sound-switch')).toBe(true);
+    const row = tree.root.findByProps({ testID: 'settings-sound-switch' });
+    expect(row.props.accessibilityRole).toBe('switch');
+    expect(row.props.accessibilityLabel).toBe('Message sounds');
+    // Preview chips, then the push switch, then this one: the outer
     // authority sits above the narrower switch.
     const order = chipOrder(tree);
-    expect(order.indexOf('settings-push-off')).toBeLessThan(
-      order.indexOf('settings-sound-on'),
+    expect(order.indexOf('settings-push-switch')).toBeLessThan(
+      order.indexOf('settings-sound-switch'),
     );
-    expect(order.slice(-2)).toEqual([
-      'settings-sound-on',
-      'settings-sound-off',
-    ]);
+    expect(order.at(-1)).toBe('settings-sound-switch');
   });
 
   it('the teaching copy names the three limits and the outer authority', async () => {
@@ -220,7 +218,7 @@ describe('the Message sounds toggle', () => {
     expect(note).toBe(
       'A short tone when a message arrives while Tacendum is open, and the ' +
         'sound on its notifications while it is closed — not for the ' +
-        'room you have open, and never during a call. Your ' +
+        'chat you have open, and never during a call. Your ' +
         'iPhone’s notification settings and its silent switch decide first: ' +
         'Off here only takes a sound away. Calls ring on their own.',
     );
@@ -228,8 +226,8 @@ describe('the Message sounds toggle', () => {
 
   it('persists Off to the App Group file past a relaunch', async () => {
     const tree = await render();
-    await press(tree, 'settings-sound-off');
-    expect(selected(tree, 'settings-sound-off')).toBe(true);
+    await press(tree, 'settings-sound-switch');
+    expect(isOn(tree, 'settings-sound-switch')).toBe(false);
     expect(crypto.__sharedState.get(MESSAGE_SOUND_FILE)).toBe('0');
 
     // The process ends; the module's in-memory value goes with it.
@@ -241,8 +239,9 @@ describe('the Message sounds toggle', () => {
 
   it('turning it back On persists "1"', async () => {
     const tree = await render();
-    await press(tree, 'settings-sound-off');
-    await press(tree, 'settings-sound-on');
+    await press(tree, 'settings-sound-switch');
+    await press(tree, 'settings-sound-switch');
+    expect(isOn(tree, 'settings-sound-switch')).toBe(true);
     expect(crypto.__sharedState.get(MESSAGE_SOUND_FILE)).toBe('1');
     expect(messageSoundEnabled()).toBe(true);
   });
@@ -267,15 +266,16 @@ describe('the Message sounds toggle', () => {
     session.setMode('duress');
     const tree = await render();
     // The decoy shows the DEFAULT, not the owner's choice.
-    expect(selected(tree, 'settings-sound-on')).toBe(true);
+    expect(isOn(tree, 'settings-sound-switch')).toBe(true);
     // A coercer's tap appears to work…
-    await press(tree, 'settings-sound-off');
-    expect(selected(tree, 'settings-sound-off')).toBe(true);
+    await press(tree, 'settings-sound-switch');
+    expect(isOn(tree, 'settings-sound-switch')).toBe(false);
     expect(messageSoundEnabled()).toBe(false);
     // …and the owner's stored choice is untouched — still their '0', not a
     // decoy write over it (either value would be the same byte here, so
     // flip it the other way to prove the write never happened).
-    await press(tree, 'settings-sound-on');
+    await press(tree, 'settings-sound-switch');
+    expect(isOn(tree, 'settings-sound-switch')).toBe(true);
     expect(crypto.__sharedState.get(MESSAGE_SOUND_FILE)).toBe('0');
 
     // The next real load resets the decoy's shadow.
@@ -297,18 +297,21 @@ describe('the Message sounds toggle', () => {
     expect(read).not.toHaveBeenCalled();
     expect(messageSoundEnabled()).toBe(false);
     const tree = await render();
-    expect(selected(tree, 'settings-sound-off')).toBe(true);
+    expect(isOn(tree, 'settings-sound-switch')).toBe(false);
   });
 
   it('a write that fails never rejects: the choice stands in memory for this session', async () => {
     const write = (
       jest.requireMock('tacendum-crypto') as { writeSharedState: jest.Mock }
     ).writeSharedState;
-    const tree = await render();
     write.mockRejectedValueOnce(new Error('container unavailable'));
     await expect(setMessageSound(false)).resolves.toBeUndefined();
     expect(messageSoundEnabled()).toBe(false);
-    await press(tree, 'settings-sound-on');
+    // Settings opened now shows the choice that stands, and the next switch
+    // writes.
+    const tree = await render();
+    expect(isOn(tree, 'settings-sound-switch')).toBe(false);
+    await press(tree, 'settings-sound-switch');
     expect(crypto.__sharedState.get(MESSAGE_SOUND_FILE)).toBe('1');
   });
 });

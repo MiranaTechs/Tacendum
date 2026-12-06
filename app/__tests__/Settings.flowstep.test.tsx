@@ -1,7 +1,7 @@
 /**
  * The three Settings bugs that only show on the SUB-STEPS.
  *
- * (a) The `APP LOCK` RuledLabel is not gated on `flow.step`, while the sheet
+ * (a) The App Lock heading is not gated on `flow.step`, while the sheet
  * under it is — so tapping "Open-source licenses" prints a section
  * heading for a feature you are not looking at across the top of the
  * AGPL notice. The FIELD MODE block immediately above is gated
@@ -61,6 +61,17 @@ async function typeCode(code: string): Promise<void> {
 
 const rendered = (): string => JSON.stringify(tree.toJSON());
 
+/** The section headings on glass, by their words. */
+const headingsShown = (): string[] =>
+  tree.root
+    .findAll(
+      n =>
+        typeof n.type !== 'string' &&
+        n.props.accessibilityRole === 'header' &&
+        n.props.accessible === true,
+    )
+    .map(n => String(n.props.children));
+
 beforeEach(() => {
   keychain.clear();
   session.setMode('real');
@@ -72,16 +83,16 @@ afterEach(async () => {
   });
 });
 
-test('the Licenses page is the Licenses page — no APP LOCK heading over it', async () => {
+test('the Licenses page is the Licenses page — no App Lock heading over it', async () => {
   await render();
   await press('settings-category-privacy');
-  expect(rendered()).toContain('APP LOCK');
+  expect(headingsShown()).toContain('App Lock');
   await press('settings-back');
   await press('settings-category-about');
   await press('settings-licenses');
 
   expect(rendered()).toContain('Licenses');
-  expect(rendered()).not.toContain('APP LOCK');
+  expect(headingsShown()).not.toContain('App Lock');
 });
 
 test('a stale confirmation does not paint over the PIN flow or the Licenses view', async () => {

@@ -22,7 +22,7 @@
  * Matches MARKETING_VERSION in app/ios/Tacendum.xcodeproj/project.pbxproj —
  * and VERSION_NAME in app/android/version.properties.
  */
-export const VERSION = '1.2';
+export const VERSION = '1.3';
 
 /**
  * Matches CURRENT_PROJECT_VERSION. Increments on every upload, including
@@ -37,7 +37,7 @@ export const VERSION = '1.2';
  * both chains and fails if either disagrees, which is the only reason a hand-
  * maintained mirror is safe to have.
  */
-export const BUILD = '36';
+export const BUILD = '37';
 
 /** What Settings shows, and what a bug report should quote. */
 export const VERSION_LABEL = `${VERSION} (${BUILD})`;
@@ -84,3 +84,7 @@ export const SOURCE_URL = `${SOURCE_REPO}/tree/${RELEASE_TAG}`;
  * change one unilaterally. */
 export const PRIVACY_URL = 'https://tacendum.com/privacy/';
 export const TERMS_URL = 'https://tacendum.com/terms/';
+
+/** The support page the Settings Help row opens. Like the policy pages, the
+ * site serves this exact path. */
+export const SUPPORT_URL = 'https://tacendum.com/support/';

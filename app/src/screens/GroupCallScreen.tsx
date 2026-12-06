@@ -62,7 +62,7 @@ import { useTheme, type Theme } from '../theme';
  * sixth person while this sentence said five; the published pages say six as
  * well. Under-promising is only safe when the product cannot exceed the
  * promise. */
-export const CALL_CAP_COPY = 'Calls hold six people. For more, use the room.';
+export const CALL_CAP_COPY = 'A call can have up to six people.';
 
 /**
  * The narrowest a tile may be laid out at when the screen is WIDER than it
@@ -383,8 +383,14 @@ export function GroupCallScreen(props: GroupCallScreenProps): React.JSX.Element 
         backgroundColor={surface.barBackground}
       />
 
-      <View style={[styles.header, { paddingTop: insets.top + 12 }]}>
-        <Text style={styles.title} numberOfLines={1}>
+      <View style={[styles.header, { paddingTop: insets.top + t.space.s5 }]}>
+        <Text
+          style={styles.title}
+          numberOfLines={1}
+          adjustsFontSizeToFit
+          minimumFontScale={0.7}
+          maxFontSizeMultiplier={1.3}
+        >
           {title}
         </Text>
         <View style={styles.statusRow}>
@@ -435,8 +441,8 @@ export function GroupCallScreen(props: GroupCallScreenProps): React.JSX.Element 
             accessibilityLiveRegion="assertive"
           >
             {droppedNames.length === 1
-              ? `${droppedNames[0]} was dropped — their leg couldn’t be changed.`
-              : `${droppedNames.join(', ')} were dropped — their legs couldn’t be changed.`}
+              ? `${droppedNames[0]} was disconnected because Tacendum couldn’t apply the change for them.`
+              : `${droppedNames.join(', ')} were disconnected because Tacendum couldn’t apply the change for them.`}
           </Text>
         )}
       </View>
@@ -469,7 +475,7 @@ export function GroupCallScreen(props: GroupCallScreenProps): React.JSX.Element 
         })}
       </View>
 
-      <View style={[styles.footer, { paddingBottom: insets.bottom + 20 }]}>
+      <View style={[styles.footer, { paddingBottom: insets.bottom + t.space.s7 }]}>
         {/* The cap, stated word for word, at the moment it bites. Shown as text
             and not only as a disabled button: a control that greys out without
             saying why reads as a bug. */}
@@ -608,40 +614,42 @@ function makeStyles(t: Theme) {
       backgroundColor: surface.ground,
       justifyContent: 'space-between',
     },
-    header: { paddingHorizontal: 20 },
-    title: { color: surface.ink, fontSize: 22, fontWeight: '600' },
-    statusRow: { flexDirection: 'row', alignItems: 'baseline', gap: 10, marginTop: 4 },
-    status: { color: surface.inkMuted, fontSize: 15 },
+    header: { paddingHorizontal: t.space.s7 },
+    /** Who the call is with: the display title, one line. */
+    title: { ...t.type.display, color: surface.ink },
+    statusRow: { flexDirection: 'row', alignItems: 'baseline', gap: 10, marginTop: t.space.s2 },
+    status: { ...t.type.secondary, color: surface.inkMuted },
+    /** Tabular figures, so the timer's digits stand still as they change. */
     duration: {
+      ...t.type.secondary,
       color: surface.inkMuted,
-      fontSize: 15,
       fontVariant: ['tabular-nums'],
     },
-    notice: { color: surface.inkMuted, fontSize: 13, marginTop: 6 },
-    failure: { color: surface.failure, fontSize: 13, marginTop: 6 },
+    notice: { ...t.type.compactBody, color: surface.inkMuted, marginTop: t.space.s3 },
+    failure: { ...t.type.compactBody, color: surface.failure, marginTop: t.space.s3 },
     grid: {
       flexDirection: 'row',
       flexWrap: 'wrap',
       alignItems: 'stretch',
       justifyContent: 'center',
-      paddingHorizontal: 12,
+      paddingHorizontal: t.space.s5,
     },
     /** Controls and the cap line are ONE bottom block, so the sentence that
      * explains a disabled button sits with the button and the safe-area inset
      * is applied once rather than to each of them. */
-    footer: { paddingTop: 8 },
+    footer: { paddingTop: t.space.s4 },
     controls: {
       flexDirection: 'row',
       justifyContent: 'space-around',
       alignItems: 'center',
-      paddingHorizontal: 16,
-      paddingTop: 16,
+      paddingHorizontal: t.space.s6,
+      paddingTop: t.space.s6,
     },
     cap: {
+      ...t.type.compactBody,
       color: surface.inkMuted,
-      fontSize: 13,
       textAlign: 'center',
-      paddingHorizontal: 24,
+      paddingHorizontal: t.space.s8,
     },
   });
 }

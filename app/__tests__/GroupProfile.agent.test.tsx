@@ -282,7 +282,7 @@ test('the people count names several agents, and a room without any counts only 
 
 test('the roster ⓘ’s tag line holds whoever runs the room: a person, or a machine account', async () => {
   const sentence =
-    'The AI agent tag marks a member that took part as an AI agent. Tacendum no longer works with AI agents. The account that runs the room can remove it.';
+    'The AI agent tag marks a member that took part as an AI agent. Tacendum no longer works with AI agents. The group creator can remove it.';
   expect(AGENT_TAG.rosterInfo).toBe(sentence);
   // I run it.
   installDb({ classed: [AGENT] });
@@ -341,7 +341,7 @@ describe('the owner line', () => {
       installDb({ owner: ANA, ...records });
       const tree = await mount();
       expect(textOf(tree, 'room-owner-line')).toBe(
-        'Only the machine account that owns this room can change its membership. You can leave or start a new room.',
+        'Only the machine account that created this group can change its membership. You can leave or start a new group.',
       );
       expect(ROOM_COPY.machineOwns).toBe(textOf(tree, 'room-owner-line'));
       expect(has(tree, 'room-leave')).toBe(true);

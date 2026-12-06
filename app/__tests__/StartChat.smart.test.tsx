@@ -75,7 +75,7 @@ const PEER = '01BX5ZZKBKACTAV9WEVGEMMVRZ';
 const GROUPED = '01BX 5ZZK BKAC TAV9 WEVG EMMV RZ';
 const READBACK = '01BX 5ZZK BKAC TAV9\nWEVG EMMV RZ';
 const ANCHOR = '01HQZZZZ00000000000000000A';
-const SHARED = `My Tacendum ID:\n${PEER}\nAdd me in Tacendum → Open a room.`;
+const SHARED = `My Tacendum ID\n${PEER}\nIn Tacendum, tap New chat and paste this ID to message me.`;
 
 const VERIFIED: db.AccountIdentifierRow = {
   email: 'me@example.com',
@@ -289,7 +289,7 @@ function rendered(tree: Tree): string {
 /* ── That's you ─────────────────────────────────────────────────────── */
 
 describe('your own ID, email or name is caught before anything is sent', () => {
-  test('your own ID typed: the self notice offers Show my ID, there is no action button and no write; the go key explains', async () => {
+  test('your own ID typed: the self notice offers Show my QR code, there is no action button and no write; the go key explains', async () => {
     const tree = await render();
     await typeEach(tree, SELF);
 
@@ -307,7 +307,7 @@ describe('your own ID, email or name is caught before anything is sent', () => {
 
   test('your own ID inside the pasted message: the self notice, never "Found one ID", and the field in groups', async () => {
     const tree = await render();
-    await type(tree, `My Tacendum ID:\n${SELF}\nAdd me in Tacendum → Open a room.`);
+    await type(tree, `My Tacendum ID\n${SELF}\nIn Tacendum, tap New chat and paste this ID to message me.`);
 
     expect(input(tree).props.value).toBe(SELF_GROUPED);
     expect(has(tree, 'start-chat-self')).toBe(true);
@@ -383,12 +383,12 @@ describe('your own ID, email or name is caught before anything is sent', () => {
     expect(has(tree, 'discovery-search')).toBe(true);
   });
 
-  test('Show my ID in the self notice opens My ID', async () => {
+  test('Show my QR code in the self notice opens My ID', async () => {
     const tree = await render();
     await typeEach(tree, SELF);
     await press(tree, 'start-chat-show-my-id');
 
-    expect(control(tree, 'show-self-id').props.accessibilityState.expanded).toBe(true);
+    expect(hosts(tree, 'show-self-id')[0]!.props.accessibilityState.expanded).toBe(true);
     expect(has(tree, 'self-user-id')).toBe(true);
   });
 
@@ -699,6 +699,35 @@ describe('invariants: no lookup while typing, for yourself, or for malformed inp
     expect(chatWrites()).toEqual([]);
   });
 
+  test.each([['typed', '8'], ['pasted', '9']])(
+    'an unknown ID %s with a leading %s gets the existing malformed-ID message',
+    async (entrance, first) => {
+      const tree = await render();
+      const grouped = first + GROUPED.slice(1);
+      if (entrance === 'typed') await typeEach(tree, grouped);
+      else await type(tree, grouped);
+
+      expect(hosts(tree, 'reach-counter')[0]!.props.children).toBe('26 of 26');
+      expect(has(tree, 'start-chat')).toBe(false);
+      await submit(tree);
+      expect(messageOf(tree, 'start-chat-error')).toBe(
+        'Enter the full ID exactly as it was shared with you.',
+      );
+      expect(chatWrites()).toEqual([]);
+    },
+  );
+
+  test('pasting a bare ID and a different grouped ID opens neither', async () => {
+    const tree = await render();
+    const other = GROUPED.slice(0, -1) + 'Y';
+    await type(tree, `${PEER} ${other}`);
+
+    expect(has(tree, 'start-chat')).toBe(false);
+    expect(has(tree, 'start-chat-notice')).toBe(false);
+    expect(has(tree, 'start-chat-error')).toBe(true);
+    expect(chatWrites()).toEqual([]);
+  });
+
   test('a paste one character too long fills nothing: X+ID reads as a name, ID+X as too long', async () => {
     jest.useFakeTimers();
     const tree = await render();
@@ -720,7 +749,7 @@ describe('invariants: no lookup while typing, for yourself, or for malformed inp
 /* ── only what can succeed ─────────────────────────────────────────── */
 
 describe('an action appears only when its press can succeed', () => {
-  test('an incomplete ID has no button; the go key gives the count; the 26th character brings Open room', async () => {
+  test('an incomplete ID has no button; the go key gives the count; the 26th character brings Message', async () => {
     const tree = await render();
     await typeEach(tree, PEER.slice(0, 25));
 
@@ -832,14 +861,14 @@ describe('an action appears only when its press can succeed', () => {
     expect(has(tree, 'discovery-no-match')).toBe(true);
   });
 
-  test('Open room failing on this device: the local sentence at the field, no naming step, and Open room stays', async () => {
+  test('Message failing on this device: the local sentence at the field, no naming step, and Message stays', async () => {
     jest.spyOn(db, 'upsertChat').mockRejectedValue(new Error('disk full'));
     const tree = await render();
     await typeEach(tree, PEER);
     await press(tree, 'start-chat');
     await ReactTestRenderer.act(async () => {});
 
-    expect(messageOf(tree, 'start-chat-error')).toBe('We couldn’t open this room. Try again.');
+    expect(messageOf(tree, 'start-chat-error')).toBe('Couldn’t open this chat. Try again.');
     // At the field: the field's own edge turns to the error.
     expect(StyleSheet.flatten(hosts(tree, 'new-peer-field')[0]!.props.style).borderColor).toBe(
       theme.color.danger,
@@ -1080,10 +1109,38 @@ describe('a complete ID is read back in two lines of groups', () => {
     const tree = await render();
     await type(tree, SHARED);
 
+    expect(rendered(tree)).toContain('Tacendum ID');
+    expect(rendered(tree)).toContain('Their ID');
+    expect(StyleSheet.flatten(hosts(tree, 'reach-counter')[0]!.props.style).fontFamily)
+      .toBeUndefined();
     const node = hosts(tree, 'reach-id-readback')[0]!;
     expect(node.props.children).toBe(READBACK);
     expect(node.props.accessibilityLabel).toBe(spellId(PEER));
     expect(node.props.maxFontSizeMultiplier).toBe(2);
+  });
+
+  test('the read-back is set in the safety-number role, under its label as a muted second line', async () => {
+    const tree = await render();
+    await type(tree, SHARED);
+    expect(StyleSheet.flatten(hosts(tree, 'reach-id-readback')[0]!.props.style)).toMatchObject({
+      ...theme.type.safetyNumber,
+      color: theme.color.inkStrong,
+    });
+    expect(StyleSheet.flatten(hosts(tree, 'reach-id-label')[0]!.props.style)).toMatchObject({
+      ...theme.type.secondary,
+      color: theme.color.inkMuted,
+    });
+  });
+
+  test('an ID in the field takes the safety-number role’s face and weight at the pane’s size, with no line height', async () => {
+    const tree = await render({ width: 390 });
+    await type(tree, SHARED);
+    const style = StyleSheet.flatten(input(tree).props.style);
+    expect(style).toMatchObject({
+      fontFamily: theme.type.safetyNumber.fontFamily,
+      fontWeight: theme.type.safetyNumber.fontWeight,
+    });
+    expect(style.lineHeight).toBeUndefined();
   });
 
   test('no read-back for an incomplete ID, your own ID, an email, a name or unknown text', async () => {
@@ -1163,7 +1220,7 @@ describe('a paste with no ID fills its one address', () => {
 
     expect(input(tree).props.value).toBe(GROUPED);
     expect(messageOf(tree, 'start-chat-notice')).toBe(
-      'Found one ID in what you pasted. Check it with them, then open the room.',
+      'Found one ID in what you pasted. Check it with them before you tap Message.',
     );
   });
 });

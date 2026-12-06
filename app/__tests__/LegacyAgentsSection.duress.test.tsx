@@ -117,7 +117,7 @@ test('the section a duress session draws is the one a real person with nothing r
   const duress = await screenIn('duress');
   expect(duress).toBe(real);
   expect(real).toContain('Nothing left to disconnect.');
-  expect(real).toContain('TURN OFF SHARING BY ID');
+  expect(real).toContain('Turn off sharing by ID');
   // The duress session read none of the records.
   for (const read of reads) expect(read).not.toHaveBeenCalled();
 });

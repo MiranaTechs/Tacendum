@@ -212,3 +212,26 @@ describe('PrivacyInfo.xcprivacy', () => {
     expect(xml).toContain('NSPrivacyAccessedAPICategorySystemBootTime');
   });
 });
+
+const plist = readFileSync(join(__dirname, '../ios/Tacendum/Info.plist'), 'utf8');
+
+it.each([
+  ['NSCameraUsageDescription', 'Tacendum uses your camera to make end-to-end encrypted video calls, take profile and chat photos, and scan QR codes to start a chat or link a device.'],
+  ['NSLocationWhenInUseUsageDescription', 'when you choose to share it in a chat'],
+  ['NSMicrophoneUsageDescription', 'for calls and voice messages'],
+  ['NSPhotoLibraryUsageDescription', 'read a Tacendum ID from a photo of a QR code'],
+])('%s explains the permission in the words used in the app', (key, wording) => {
+  const description = plist.match(new RegExp(`<key>${key}</key>\\s*<string>([^<]*)</string>`))?.[1];
+  if (key === 'NSCameraUsageDescription') expect(description).toBe(wording);
+  else expect(description).toContain(wording);
+  expect(description).toContain('end-to-end encrypted');
+  expect(description).not.toMatch(/\brooms?\b/i);
+});
+
+it('Android keeps the application name', () => {
+  const strings = readFileSync(
+    join(__dirname, '../android/app/src/main/res/values/strings.xml'),
+    'utf8',
+  );
+  expect(strings).toContain('<string name="app_name">Tacendum</string>');
+});

@@ -171,6 +171,90 @@ test('initDb prepares BOTH database families, not just the active one', async ()
 });
 
 /**
+ * The native preparation, modelled with a legacy location: the Library root
+ * where builds before the backup-excluded directory kept their databases. The
+ * native call moves a family found there into the directory (side files first,
+ * main file last) and deletes side files left without their main file, so
+ * every call for a family is a write to that family.
+ */
+function installLegacyModel(legacy: string[]): {
+  root: Set<string>;
+  dir: Set<string>;
+} {
+  const root = new Set(legacy);
+  const dir = new Set<string>();
+  const sides = ['-journal', '-wal', '-shm'];
+  crypto.prepareDatabaseDirectory.mockImplementation((name: string) => {
+    if (root.has(name) && !dir.has(name)) {
+      for (const side of sides) {
+        if (root.delete(name + side)) dir.add(name + side);
+      }
+      root.delete(name);
+      dir.add(name);
+    } else if (!root.has(name)) {
+      for (const side of sides) root.delete(name + side);
+    }
+    crypto.__backupExclusion.excludedPaths.add(crypto.__backupExclusion.dir);
+    return { location: crypto.__backupExclusion.dir, excluded: true };
+  });
+  return { root, dir };
+}
+
+describe('which families an opening prepares', () => {
+  const shipped = crypto.prepareDatabaseDirectory.getMockImplementation();
+  afterEach(() => {
+    crypto.prepareDatabaseDirectory.mockImplementation(shipped);
+  });
+
+  test('a decoy opening leaves a real database in the legacy location untouched', async () => {
+    const files = installLegacyModel([
+      'tacendum.sqlite',
+      'tacendum.sqlite-journal',
+      'tacendum-decoy.sqlite',
+    ]);
+
+    db.setWorkspace('decoy');
+    await db.initDb();
+
+    const prepared = crypto.prepareDatabaseDirectory.mock.calls.map(c => c[0]);
+    expect(prepared).toContain('tacendum-decoy.sqlite');
+    expect(prepared).not.toContain('tacendum.sqlite');
+    expect([...files.root].sort()).toEqual(['tacendum.sqlite', 'tacendum.sqlite-journal']);
+    expect([...files.dir]).toEqual(['tacendum-decoy.sqlite']);
+    expect(sqlite.__sqlite.opened).not.toContain('tacendum.sqlite');
+  });
+
+  test('a decoy opening leaves a real side file without its database where it is', async () => {
+    const files = installLegacyModel(['tacendum.sqlite-journal']);
+
+    db.setWorkspace('decoy');
+    await db.initDb();
+
+    expect([...files.root]).toEqual(['tacendum.sqlite-journal']);
+  });
+
+  test('a real opening still moves both families out of the legacy location', async () => {
+    const files = installLegacyModel([
+      'tacendum.sqlite',
+      'tacendum.sqlite-journal',
+      'tacendum-decoy.sqlite',
+      'tacendum-decoy.sqlite-journal',
+    ]);
+
+    db.setWorkspace('real');
+    await db.initDb();
+
+    expect([...files.root]).toEqual([]);
+    expect([...files.dir].sort()).toEqual([
+      'tacendum-decoy.sqlite',
+      'tacendum-decoy.sqlite-journal',
+      'tacendum.sqlite',
+      'tacendum.sqlite-journal',
+    ]);
+  });
+});
+
+/**
  * The decoy must be covered from the moment it EXISTS, not from the first
  * duress unlock. `conn()` only ever opens the decoy during an actual duress
  * unlock — but the file is CREATED much earlier, by the short-lived side

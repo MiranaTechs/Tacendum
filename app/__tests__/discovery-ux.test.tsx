@@ -305,10 +305,57 @@ describe('the find flow renders the typed email and never a ULID', () => {
     // TYPED means typed: the label is the finder's
     // own text, capitalization included — normalization is the WIRE's
     // concern and never rewrites what the person wrote.
-    expect(rendered).toContain('Open a room with Alice@Example.com?');
+    expect(rendered).toContain('Message Alice@Example.com?');
     expect(rendered).toContain('This account answers on 2 devices.');
     // THE PHASE'S CENTRAL ASSERTION: no 26-char ULID anywhere in the tree.
     expect(ULID_RE.test(rendered)).toBe(false);
+    tree.unmount();
+  });
+
+  it('the field is the shared field with its focus outline, and the found person stands on the shared card: the address as a row title, the lines under it muted', async () => {
+    const { StyleSheet, Text } = require('react-native') as typeof import('react-native');
+    const { themeTokens } = require('../src/theme') as typeof import('../src/theme');
+    const recipes = require('../src/ui/recipes') as typeof import('../src/ui/recipes');
+    const t = themeTokens('light');
+    const styleOf = (node: { props: { style?: unknown } }) =>
+      StyleSheet.flatten(node.props.style as never) as Record<string, unknown>;
+    jest.spyOn(db, 'loadAccountIdentifier').mockResolvedValue(null);
+    jest
+      .spyOn(accounts, 'discoverySearch')
+      .mockResolvedValue({ outcome: 'found', anchor: ANCHOR, deviceCount: 2 });
+    const tree = await render(
+      <DiscoveryScreen onBack={jest.fn()} onOpenChat={jest.fn()} />,
+    );
+    const field = () =>
+      tree.root.findAll(n => n.props.testID === 'discovery-input' && typeof n.type === 'string')[0]!;
+    expect(styleOf(field())).toMatchObject(recipes.field(t));
+    expect(field().props.placeholderTextColor).toBe(recipes.placeholderColor(t));
+    await ReactTestRenderer.act(async () => {
+      tree.root
+        .findAll(n => n.props.testID === 'discovery-input' && typeof n.props.onFocus === 'function')[0]!
+        .props.onFocus();
+    });
+    expect(styleOf(field())).toMatchObject({ ...recipes.field(t), ...recipes.fieldFocused(t) });
+    const intro = tree.root
+      .findAllByType(Text)
+      .find(n => n.props.children === ACCOUNTS_COPY.discoverIntro)!;
+    expect(styleOf(intro)).toMatchObject({ ...t.type.secondary, color: t.color.inkMuted });
+
+    await search(tree, 'alice@example.com');
+    const card = tree.root.findAll(
+      n => n.props.testID === 'discovery-result' && typeof n.type === 'string',
+    )[0]!;
+    expect(styleOf(card)).toMatchObject(recipes.card(t));
+    expect(styleOf(card).borderWidth).toBeUndefined();
+    const text = (words: string) => card.findAllByType(Text).find(n => n.props.children === words)!;
+    expect(styleOf(text('Message alice@example.com?'))).toMatchObject({
+      ...t.type.rowTitle,
+      color: t.color.inkStrong,
+    });
+    expect(styleOf(text('This account answers on 2 devices.'))).toMatchObject({
+      ...t.type.secondary,
+      color: t.color.inkMuted,
+    });
     tree.unmount();
   });
 
@@ -453,14 +500,16 @@ describe('the find flow renders the typed email and never a ULID', () => {
 /* ── 3. registration stays identifier-free ─────────────────────────── */
 
 describe('registration screens contain zero identifier fields', () => {
-  it('the register screen renders NO text input of any kind', async () => {
+  it('the register screen renders NO identifier field: its one input is the optional name', async () => {
     const tree = await render(
       <RegisterScreen onBack={jest.fn()} onRegistered={jest.fn()} />,
     );
-    // Stronger than "no email field": registration has no field at all —
-    // identifier-free structurally, which is what keeps every
-    // surviving "no sign-up" claim true.
-    expect(tree.root.findAllByType(TextInput)).toHaveLength(0);
+    // Stronger than "no email field": registration's only field is the
+    // optional display name, which is not unique, cannot be looked up and
+    // never reaches our server — identifier-free structurally, which is what
+    // keeps every surviving "no sign-up" claim true.
+    const inputs = tree.root.findAllByType(TextInput);
+    expect(inputs.map(input => input.props.testID)).toEqual(['register-name']);
     const rendered = JSON.stringify(tree.toJSON());
     expect(rendered.includes('email-address')).toBe(false);
     expect(rendered.includes('phone-pad')).toBe(false);
@@ -559,10 +608,10 @@ describe('the accounts decks after fix/username-discovery (D1/D3 copy, V4 vocabu
       typeof v === 'string' ? [v] : Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [],
     );
 
-  it('V4: nobody is a "contact" any more — the Rooms vocabulary speaks of people you talk to', () => {
-    expect(ACCOUNTS_COPY.downgradeConfirm).toContain('the people you talk to');
+  it('explains separation to people you talk to without naming a contact list', () => {
+    expect(ACCOUNTS_COPY.downgradeConfirm).toContain('The people you talk to');
     expect(ACCOUNTS_COPY.recoverScope).toContain('People you message will see a new safety number');
-    expect(ACCOUNTS_PHONE_COPY.downgradeConfirmBoth).toContain('the people you talk to');
+    expect(ACCOUNTS_PHONE_COPY.downgradeConfirmBoth).toContain('The people you talk to');
     expect(ACCOUNTS_PHONE_COPY.recoverScopeBoth).toContain(
       'People you message will see a new safety number',
     );
@@ -577,7 +626,7 @@ describe('the accounts decks after fix/username-discovery (D1/D3 copy, V4 vocabu
     // The recovery-scope commitments the reworded sentence must keep (lossCopy pins
     // the same substrings): two things only, no messages, the safety reset.
     expect(ACCOUNTS_COPY.recoverScope).toContain('Recovery restores two things only');
-    expect(ACCOUNTS_COPY.recoverScope).toContain('your findability by email');
+    expect(ACCOUNTS_COPY.recoverScope).toContain('whether people can find you by your exact email');
     expect(ACCOUNTS_COPY.recoverScope).toContain('Your messages are not here');
     expect(ACCOUNTS_COPY.recoverScope).toContain('a new safety number');
   });
@@ -651,14 +700,16 @@ describe('the accounts decks after fix/username-discovery (D1/D3 copy, V4 vocabu
     // live (the proof pass): a findable name still finds the account, so
     // "by this email or anything else" would be false. The handle class
     // IS live in this build.
+    expect(ACCOUNTS_COPY.discoverableExplain[0]).toContain('They can see how many devices it has and start a chat with you.');
+    expect(ACCOUNTS_COPY.discoverableExplain[0]).not.toContain('what kinds');
     expect(ACCOUNTS_COPY.discoverableExplain[1]).toContain('by this email');
     expect(ACCOUNTS_COPY.discoverableExplain[1]).not.toContain('anything else');
-    expect(ACCOUNTS_COPY.discoverableExplain[1]).toMatch(/own switch/);
+    expect(ACCOUNTS_COPY.discoverableExplain[1]).toContain('separately in Settings › Account');
     expect(ACCOUNTS_COPY.discoverableExplain[1]).not.toMatch(/username/i);
     // The downgrade names the claimed name it takes (the proof pass), in
     // the deck's class-neutral words.
-    expect(ACCOUNTS_COPY.downgradeIntro).toContain('any name you claimed to be found by');
-    expect(ACCOUNTS_COPY.downgradeConfirm).toContain('any name you claimed to be found by');
+    expect(ACCOUNTS_COPY.downgradeIntro).toContain('any name you chose to be found by');
+    expect(ACCOUNTS_COPY.downgradeConfirm).toContain('any name you chose to be found by');
     expect(ACCOUNTS_COPY.downgradeIntro).not.toMatch(/username/i);
     expect(ACCOUNTS_COPY.emailHeldElsewhereUnlinkConfirm).not.toContain('@');
     expect(ACCOUNTS_COPY.emailRemovedElsewhere).toContain('another device');

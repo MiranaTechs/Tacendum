@@ -5,6 +5,7 @@
  * for the session so a probing coercer sees a consistent story.
  */
 import React from 'react';
+import { StyleSheet, Switch, Text } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import * as decoy from '../src/decoy';
 import * as lock from '../src/lock';
@@ -16,7 +17,7 @@ const keychain = (
 ).__keychain;
 
 async function render(
-  section: 'privacy' | 'chats' | 'notifications' = 'privacy',
+  section: 'privacy' | 'chats' | 'notifications' | 'appearance' = 'privacy',
 ): Promise<ReactTestRenderer.ReactTestRenderer> {
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(async () => {
@@ -103,17 +104,23 @@ test('a duress "disable" stays disabled across a Settings remount in the same se
   ).toBeGreaterThan(0);
 });
 
-/* ──an optimistic chip whose write fails snaps back ─────── */
+/* ──an optimistic control whose write fails snaps back ─────── */
 
-describe('a failed setting write reverts the chip and says so', () => {
+describe('a failed setting write reverts the control and says so', () => {
   const selected = (
     tree: ReactTestRenderer.ReactTestRenderer,
     testID: string,
   ): boolean =>
     tree.root.findByProps({ testID }).props.accessibilityState
       .selected as boolean;
+  const isOn = (
+    tree: ReactTestRenderer.ReactTestRenderer,
+    testID: string,
+  ): boolean =>
+    tree.root.findByProps({ testID }).props.accessibilityState
+      .checked as boolean;
 
-  test('read receipts: the chip goes back to On and an inline error sits under the row', async () => {
+  test('read receipts: the switch goes back to On and an inline error sits under the row', async () => {
     const readReceipts =
       require('../src/readReceipts') as typeof import('../src/readReceipts');
     const write = jest
@@ -121,12 +128,11 @@ describe('a failed setting write reverts the chip and says so', () => {
       .mockRejectedValueOnce(new Error('keychain unavailable'));
     try {
       const tree = await render('chats');
-      expect(selected(tree, 'settings-receipts-on')).toBe(true);
-      await press(tree, 'settings-receipts-off');
+      expect(isOn(tree, 'settings-receipts-switch')).toBe(true);
+      await press(tree, 'settings-receipts-switch');
 
       expect(write).toHaveBeenCalledWith(false);
-      expect(selected(tree, 'settings-receipts-on')).toBe(true);
-      expect(selected(tree, 'settings-receipts-off')).toBe(false);
+      expect(isOn(tree, 'settings-receipts-switch')).toBe(true);
       expect(
         tree.root.findAllByProps({ testID: 'settings-receipts-error' }).length,
       ).toBeGreaterThan(0);
@@ -144,12 +150,12 @@ describe('a failed setting write reverts the chip and says so', () => {
       .mockRejectedValueOnce(new Error('keychain unavailable'));
     try {
       const tree = await render('chats');
-      await press(tree, 'settings-receipts-off');
+      await press(tree, 'settings-receipts-switch');
       expect(
         tree.root.findAllByProps({ testID: 'settings-receipts-error' }).length,
       ).toBeGreaterThan(0);
-      await press(tree, 'settings-receipts-off');
-      expect(selected(tree, 'settings-receipts-off')).toBe(true);
+      await press(tree, 'settings-receipts-switch');
+      expect(isOn(tree, 'settings-receipts-switch')).toBe(false);
       expect(
         tree.root.findAllByProps({ testID: 'settings-receipts-error' }),
       ).toHaveLength(0);
@@ -222,7 +228,7 @@ describe('the teaching paragraphs sit behind a ⓘ under their own row', () => {
     expect(text(tree)).toContain('Screenshots can’t be blocked');
   });
 
-  test('the consent-grade one-liners stay visible: the push token and the relay IP disclosure', async () => {
+  test('the one lines that stay visible: the push token and the relay trade', async () => {
     const tree = await render('notifications');
     const push = tree.root.findByProps({ testID: 'settings-push-note' }).props
       .children as string;
@@ -232,5 +238,136 @@ describe('the teaching paragraphs sit behind a ⓘ under their own row', () => {
     const relay = tree.root.findByProps({ testID: 'settings-relay-note' }).props
       .children as string;
     expect(relay).toContain('IP address');
+  });
+});
+
+/* ──an on/off setting is a switch row ── */
+
+describe('inside the sections, a setting is a row', () => {
+  /** One entry per control on screen, in reading order. */
+  const controls = (
+    tree: ReactTestRenderer.ReactTestRenderer,
+    pattern: RegExp,
+  ): ReactTestRenderer.ReactTestInstance[] =>
+    tree.root
+      .findAll(
+        n =>
+          typeof n.props.testID === 'string' &&
+          pattern.test(n.props.testID) &&
+          typeof n.props.onPress === 'function',
+      )
+      .filter(
+        (n, i, all) => all.findIndex(m => m.props.testID === n.props.testID) === i,
+      );
+
+  const SWITCHES = {
+    privacy: ['settings-fieldmode-switch', 'settings-screensec-switch'],
+    chats: [
+      'settings-receipts-switch',
+      'settings-typing-switch',
+      'settings-relay-switch',
+      'settings-silence-switch',
+    ],
+    notifications: ['settings-push-switch', 'settings-sound-switch'],
+    appearance: [],
+  } as const;
+  const CHIPS = {
+    privacy: ['settings-autolock-0', 'settings-autolock-60', 'settings-autolock-300'],
+    chats: [],
+    notifications: ['settings-preview-full', 'settings-preview-sender', 'settings-preview-none'],
+    appearance: ['settings-appearance-light', 'settings-appearance-dark', 'settings-appearance-system'],
+  } as const;
+
+  /** What each switch row draws and says: its id, label, state and lines. */
+  const describeSwitches = (tree: ReactTestRenderer.ReactTestRenderer) =>
+    controls(tree, /-switch$/).map(row => ({
+      id: row.props.testID as string,
+      label: row.props.accessibilityLabel as string,
+      checked: row.props.accessibilityState.checked as boolean,
+      words: row
+        .findAllByType(Text)
+        .map(n => String(n.props.children)),
+    }));
+
+  test('each on/off setting is one switch row, and a choice among named values keeps chips', async () => {
+    await lock.setup('123456');
+    for (const section of ['privacy', 'chats', 'notifications', 'appearance'] as const) {
+      const tree = await render(section);
+      const rows = controls(tree, /-switch$/);
+      expect([section, rows.map(r => r.props.testID)]).toEqual([
+        section,
+        SWITCHES[section],
+      ]);
+      for (const row of rows) {
+        // Spoken as a switch, with its title as its label and its state.
+        expect(row.props.accessibilityRole).toBe('switch');
+        expect(typeof row.props.accessibilityState.checked).toBe('boolean');
+        const words = row.findAllByType(Text).map(n => String(n.props.children));
+        expect(words[0]).toBe(row.props.accessibilityLabel);
+        // At most one short line under the title.
+        expect(words.length).toBeLessThanOrEqual(2);
+        // The platform's switch draws the same state.
+        expect(row.findByType(Switch).props.value).toBe(
+          row.props.accessibilityState.checked,
+        );
+        // The row itself is the 44-point target.
+        const style = StyleSheet.flatten(row.props.style({ pressed: false }));
+        expect(style.minHeight).toBeGreaterThanOrEqual(44);
+      }
+      // No On and Off chips anywhere; the choices among named values keep theirs.
+      expect(controls(tree, /^settings-[a-z]+-(on|off)$/)).toHaveLength(0);
+      expect(
+        controls(tree, /^settings-(autolock|preview|appearance)-(?!info$)/).map(
+          n => n.props.testID,
+        ),
+      ).toEqual(CHIPS[section]);
+      await ReactTestRenderer.act(async () => tree.unmount());
+    }
+  });
+
+  test('a chip is a finger high: at least 44 points, with at least 8 points between chips', async () => {
+    await lock.setup('123456');
+    for (const section of ['privacy', 'notifications', 'appearance'] as const) {
+      const tree = await render(section);
+      const chips = controls(tree, /^settings-(autolock|preview|appearance)-(?!info$)/);
+      expect(chips).toHaveLength(3);
+      for (const chip of chips) {
+        const style = StyleSheet.flatten(chip.props.style) as { minHeight?: number };
+        expect(style.minHeight).toBeGreaterThanOrEqual(44);
+      }
+      // The chips sit in one row that wraps; the space between them is the
+      // row's gap, across and down.
+      let row = chips[0]!.parent;
+      while (row && StyleSheet.flatten(row.props.style)?.flexWrap !== 'wrap') {
+        row = row.parent;
+      }
+      const rowStyle = StyleSheet.flatten(row!.props.style) as {
+        gap?: number;
+        rowGap?: number;
+        columnGap?: number;
+      };
+      expect(rowStyle.columnGap ?? rowStyle.gap ?? 0).toBeGreaterThanOrEqual(8);
+      expect(rowStyle.rowGap ?? rowStyle.gap ?? 0).toBeGreaterThanOrEqual(8);
+      await ReactTestRenderer.act(async () => tree.unmount());
+    }
+  });
+
+  test('a duress session draws the same switch rows, in the same order, with the same lines', async () => {
+    await lock.setup('123456');
+    const sections = ['privacy', 'chats', 'notifications'] as const;
+    const realRows = [];
+    for (const section of sections) {
+      const tree = await render(section);
+      realRows.push(describeSwitches(tree));
+      await ReactTestRenderer.act(async () => tree.unmount());
+    }
+    session.setMode('duress');
+    const decoyRows = [];
+    for (const section of sections) {
+      const tree = await render(section);
+      decoyRows.push(describeSwitches(tree));
+      await ReactTestRenderer.act(async () => tree.unmount());
+    }
+    expect(decoyRows).toEqual(realRows);
   });
 });

@@ -157,6 +157,85 @@ test('a revoked identity surfaces instead of reading as "Offline" forever', asyn
   ).toBeGreaterThan(0);
 });
 
+test('the sheet says the server no longer accepts this device’s key, and never says sign in', async () => {
+  const tree = await renderApp();
+  await tombstone();
+
+  const sheet = tree.root
+    .findAllByProps({ testID: 'account-gone' })
+    .find(n => typeof n.type === 'string')!;
+  const title = 'This device’s key is no longer accepted';
+  const line =
+    'Our server no longer accepts this iPhone’s key for the account saved here. ' +
+    'The account may have been deleted, the key may have been disabled, or the key may belong to a different account. ' +
+    'What is already on this device stays on it until you choose to erase it.';
+  const drawn = JSON.stringify(tree.toJSON());
+  expect(drawn).toContain(title);
+  expect(drawn).toContain(line);
+  expect(sheet.props.accessibilityLabel).toBe(`Tacendum. ${title}. ${line}`);
+  expect(drawn).not.toMatch(/sign(ed)? (in|out)/i);
+});
+
+test('with the private key missing, the sheet says so in its title, its line and its spoken label, and not that the server refused anything', async () => {
+  // A saved account whose private key is no longer on this device: no
+  // request was made and nothing was refused.
+  const native = jest.requireMock('tacendum-crypto') as { hasIdentity: jest.Mock };
+  native.hasIdentity.mockResolvedValue(false);
+  sqlite.instances.set('tacendum.sqlite', {
+    name: 'tacendum.sqlite',
+    execute: jest.fn(async (sql: string) => {
+      const s = String(sql);
+      if (s.includes('FROM profile')) {
+        return {
+          rows: [
+            { key: 'userId', value: '01SYNTHET1CACC0VNT0000000A' },
+            { key: 'registrationId', value: '7' },
+            { key: 'displayName', value: '' },
+            { key: 'about', value: '' },
+            { key: 'avatarB64', value: '' },
+            { key: 'profileVersion', value: '1' },
+          ],
+        };
+      }
+      if (s.includes('PRAGMA table_info(attachments')) {
+        return { rows: [{ name: 'direction' }] };
+      }
+      if (s.includes('PRAGMA table_info(reactions')) {
+        return { rows: [{ name: 'targetDirection' }, { name: 'reactorId' }] };
+      }
+      if (s.includes('PRAGMA table_info(pending_revisions')) {
+        return { rows: [{ name: 'writerId' }] };
+      }
+      return { rows: [] };
+    }),
+    close: jest.fn(),
+  });
+  try {
+    const tree = await renderApp();
+    await ReactTestRenderer.act(async () => {
+      for (let i = 0; i < 60; i++) await Promise.resolve();
+    });
+
+    const sheets = tree.root
+      .findAllByProps({ testID: 'account-gone' })
+      .filter(n => typeof n.type === 'string');
+    expect(sheets).toHaveLength(1);
+    expect(accountGone()).toBe(false);
+    const title = 'This device has lost its private key';
+    const line =
+      'The private key is no longer on this device, so these credentials cannot restore it. ' +
+      'You can start fresh, then recover a linked account if one is available.';
+    const drawn = JSON.stringify(tree.toJSON());
+    expect(drawn).toContain(title);
+    expect(drawn).toContain(line);
+    const label = String(sheets[0]!.props.accessibilityLabel);
+    expect(label).toBe(`Tacendum. ${title}. ${line}`);
+    expect(drawn).not.toContain('no longer accepts');
+  } finally {
+    native.hasIdentity.mockResolvedValue(false);
+  }
+});
+
 test('a duress session never inherits the sheet', async () => {
   // The latch is process-wide and terminal, so it OUTLIVES the relock that a
   // coerced unlock follows. Rendering it in the decoy would say out loud that

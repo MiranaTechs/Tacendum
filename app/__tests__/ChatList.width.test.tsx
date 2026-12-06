@@ -1,11 +1,9 @@
 /**
  * Two small clips on the chat list.
  *
- * - THE FAB GLYPH. The `+` is `fontSize: 30` inside a fixed 56pt disc with
- * neither `allowFontScaling={false}` nor a cap, while every sibling glyph
- * in this file has one. At 3.1× it scales to roughly 93pt in a 56pt
- * circle. The label beside it carries the meaning, exactly as the other
- * glyphs' do, so freezing it costs nothing.
+ * - THE FAB ICON. Android's round New chat button is a fixed 56pt disc, so
+ * the icon inside it is frozen against Dynamic Type: a scaled drawing would
+ * outgrow the disc. The label carries the meaning at any text size.
  * - THE READING COLUMN. `ChatListScreen` had zero occurrences of `maxWidth`
  * or `contentMax`, while `CallsScreen`, `StartChatScreen` and
  * `SettingsScreen` all clamp — so on a medium window (600–839 dp: iPad
@@ -18,15 +16,17 @@
  * And the rule that keeps the two apart: the FAB is positioned against the
  * WINDOW, not the column, or it drifts inward on a tablet and stops being
  * where a thumb goes. `ChatList.header.test.tsx` pins its clearance; this
- * file pins where it hangs.
+ * file pins where it hangs. The round button is Android's: iPhone and iPad
+ * put New chat in the header.
  */
 
 import React from 'react';
-import { FlatList, StyleSheet } from 'react-native';
+import { FlatList, Platform, StyleSheet } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
 import { ChatListScreen } from '../src/screens/ChatListScreen';
 import { themeTokens } from '../src/theme';
+import { Icon } from '../src/ui/Icon';
 
 interface FakeDb {
   name: string;
@@ -55,7 +55,10 @@ const PROFILE: db.ProfileRow = {
   profileVersion: 1,
 };
 
+let os: jest.ReplaceProperty<typeof Platform.OS> | undefined;
+
 beforeEach(async () => {
+  os = jest.replaceProperty(Platform, 'OS', 'android');
   await db.close();
   sqlite.reset();
   db.setWorkspace('real');
@@ -93,6 +96,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  os?.restore();
   keychain.clear();
   jest.restoreAllMocks();
   await db.close();
@@ -107,7 +111,6 @@ async function renderList(): Promise<ReactTestRenderer.ReactTestRenderer> {
         onOpenChat={jest.fn()}
         onOpenProfile={jest.fn()}
         onStartChat={jest.fn()}
-        onStartRoom={jest.fn()}
       />,
     );
   });
@@ -115,17 +118,16 @@ async function renderList(): Promise<ReactTestRenderer.ReactTestRenderer> {
   return tree;
 }
 
-test('the + glyph does not scale: a 93pt plus in a 56pt disc is a clip', async () => {
+test('the FAB icon does not scale: a scaled drawing outgrows the 56pt disc', async () => {
   const tree = await renderList();
   const fab = tree.root.find(
     n => n.props.testID === 'new-chat-fab' && typeof n.props.onPress === 'function',
   );
-  // The label is what carries the meaning at any text size — the rule every
-  // other frozen glyph in this file follows.
-  expect(fab.props.accessibilityLabel).toBe('Open a room');
+  // The label is what carries the meaning at any text size.
+  expect(fab.props.accessibilityLabel).toBe('New chat');
 
-  const glyph = fab.findAllByProps({ allowFontScaling: false });
-  expect(glyph.length).toBeGreaterThan(0);
+  const icon = fab.findByType(Icon);
+  expect(icon.props.allowFontScaling ?? false).toBe(false);
 
   await ReactTestRenderer.act(() => tree.unmount());
 });

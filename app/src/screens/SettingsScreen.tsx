@@ -37,6 +37,7 @@ import {
   type PreviewLevel,
 } from '../previews';
 import { readReceiptsEnabled, setReadReceipts } from '../readReceipts';
+import { deleteAccount, pendingDeletionPhase } from '../registration';
 import {
   setTypingIndicators,
   typingIndicatorsEnabled,
@@ -53,19 +54,44 @@ import { pushTransport } from '../background';
 import { pushTokensAllowed } from '../pushConsent';
 import { screenSecurity } from '../screenSecurity';
 import { session } from '../session';
-import { useTheme } from '../theme';
+import { useTheme, type Theme } from '../theme';
 import { USERNAME_UI_ENABLED } from '../usernameUi';
-import { PRIVACY_URL, SOURCE_URL, TERMS_URL, VERSION_LABEL } from '../version';
-import { ChoiceRow } from '../ui/ChoiceRow';
+import { shareIdMessage } from '../peerId';
+import {
+  PRIVACY_URL,
+  SOURCE_URL,
+  SUPPORT_URL,
+  TERMS_URL,
+  VERSION_LABEL,
+} from '../version';
+import { Avatar } from '../ui/Avatar';
+import { ChoiceRow, SwitchRow } from '../ui/ChoiceRow';
+import { Icon, type IconName } from '../ui/Icon';
 import { InfoDisclosure } from '../ui/InfoDisclosure';
-import { LEGACY_AGENTS_COPY, LegacyAgentsSection } from '../ui/LegacyAgentsSection';
+import {
+  LEGACY_AGENTS_COPY,
+  LegacyAgentsSection,
+  MachineDeletionPanel,
+} from '../ui/LegacyAgentsSection';
+import { LookChoiceRow } from '../ui/LookChoiceRow';
 import { hasLeftovers } from '../legacyAgents';
 import { PinPad } from '../ui/PinPad';
 import {
+  groupedCell,
+  groupedHeading,
+  groupedList,
+  groupedRow,
+  groupedRowBody,
+  groupedRowLeading,
+} from '../ui/recipes';
+import { GroundProvider } from '../ui/ground';
+import { shareWithAnchor } from '../ui/shareWithAnchor';
+import {
+  HomeHeader,
   InlineError,
   InlineNotice,
+  OutlineButton,
   PrimaryButton,
-  RuledLabel,
   ScreenHeader,
   TextAction,
 } from '../ui/primitives';
@@ -112,22 +138,25 @@ export const AUTOLOCK_INFO_LINES = {
 
 const COPY = {
   title: 'Settings',
+  /** The profile card when the person has not named themselves yet. */
+  profileNoName: 'Add a name',
+  profileHint: 'Opens your profile',
   categories: [
     {
       id: 'account',
       title: 'Account',
       summary: USERNAME_UI_ENABLED
-        ? 'Email, username and linked devices'
-        : 'Email and linked devices',
+        ? 'Email, username and deleting your account'
+        : 'Email and deleting your account',
     },
     {
       id: 'privacy',
-      title: 'Privacy & security',
+      title: 'Privacy and security',
       summary: 'Field Mode, App Lock, screen sharing and links',
     },
     {
       id: 'chats',
-      title: 'Rooms & calls',
+      title: 'Chats and calls',
       summary: 'Receipts, typing indicators and call privacy',
     },
     {
@@ -146,22 +175,27 @@ const COPY = {
       summary: 'Policies, source code, licenses and version',
     },
   ],
-  // The two account entries. The LABELS live in the
-  // linking/accounts copy decks — the device-noun chokepoints — never here.
-  accountSection: 'ACCOUNT',
+  // The linked-devices row on the root and the email row under Account.
+  // The LABELS live in the linking/accounts copy decks — the device-noun
+  // chokepoints — never here.
   linkedDevicesRow: LINKING_COPY.settingsRow,
+  /** Opens the system share sheet with the person's own ID. */
+  inviteRow: 'Invite a friend',
+  /** Opens the support page in the browser, as the policy rows do. */
+  helpRow: 'Help',
   accountEmailRow: ACCOUNTS_COPY.settingsRow,
   // The username door: rendered ONLY under the
   // build-pinned USERNAME_UI_ENABLED — a dark binary has neither the door
   // nor the room. Label from the username deck, never a literal here.
   accountUsernameRow: ACCOUNTS_USERNAME_COPY.settingsRow,
-  lockSection: 'APP LOCK',
+  // Section headings in sentence case, as every other label is.
+  lockSection: 'App Lock',
   lockStatusLoading: 'Loading App Lock…',
   lockStatusFailed: 'Couldn’t load App Lock settings. Try again.',
   retry: 'Retry',
   enableRow: 'Turn on App Lock',
   changeRow: 'Change code',
-  resetDecoysRow: 'Rebuild decoy rooms',
+  resetDecoysRow: 'Rebuild decoy chats',
   /** Lock now. Not destructive, so it sits above the irreversible
    * row and needs no confirmation — but it DOES end a call, and a control
    * that takes something away without saying so is the defect this deck
@@ -197,11 +231,22 @@ const COPY = {
   explainTitle: 'One code, two doors',
   // The device is named in the platform's own words via the token wherever
   // a sentence names it. The forgotten-code cost is the TRUE one: there is
-  // no sign-out (registration.ts — the keypair IS the account, and it lives
-  // only here), so a forgotten code means delete-and-reinstall, which also
-  // loses this identity. The old sentence promised a door that does not
-  // exist.
-  explain: `Unlock with your code and Tacendum opens your rooms. Enter the same code backwards and it opens a decoy instead — invented people, unreadable messages — while your real rooms stay sealed.\n\nThere is no way to recover a forgotten code. You would have to delete and reinstall Tacendum on this ${DEVICE_NOUN}, which also loses this identity — nobody can restore it.`,
+  // no sign-out (registration.ts — this device's key lives only here), so a
+  // forgotten code means deleting, reinstalling and setting up again, and the
+  // person loses this device's chats and key. It does not say the reinstall
+  // erases them: on iOS parts of the app's data can outlive an uninstall
+  // (install.ts). The account itself goes on where a linked device keeps it
+  // or account recovery by email reattaches it (accountsCopy.recoverScope),
+  // so the sentence says that too.
+  explain: `Unlock with your code and Tacendum opens your chats. Enter the same code backwards and it opens a decoy instead — invented people, unreadable messages — while your real chats stay sealed.\n\nThere is no way to recover a forgotten code. You would have to delete and reinstall Tacendum on this ${DEVICE_NOUN} and set it up again. The chats on it and its private key would be lost — nobody can restore them. Your account can continue on another linked device, or through account recovery if you linked an email.`,
+  /** The ⓘ under the section while App Lock is off: what a lock code adds,
+   * read where the code is set up. With App Lock on, "One code, two doors"
+   * takes its place. */
+  codeInfoLabel: 'What a lock code does',
+  codeInfo: [
+    `With App Lock on, Tacendum asks for its own code when it opens and after it has been in the background for the Auto-lock time — on top of the ${DEVICE_NOUN}’s passcode.`,
+    `The code never leaves this ${DEVICE_NOUN}. Forgetting it means setting the app up again, so pick one you will remember.`,
+  ],
   confirmEnable: 'Turn on App Lock',
   confirmChange: 'Use this code',
   /** What the commit control says while `setupDecoy()` fabricates the whole
@@ -211,7 +256,7 @@ const COPY = {
   enabled: 'App Lock is on.',
   changed: 'Code changed.',
   disabled: 'App Lock is off.',
-  decoysRebuilt: 'Decoy rooms rebuilt.',
+  decoysRebuilt: 'Decoy chats rebuilt.',
   cancel: 'Cancel',
   /** The way out of a step you only READ. 'Cancel' is right on the PIN
    * steps, where a person started something that can be abandoned; on the
@@ -239,32 +284,22 @@ const COPY = {
     'Tacendum takes the tracking tags off a link before it opens — the ones ' +
     'that tell a site which message you came from. The rest of the address ' +
     'is untouched, and the link you see is the one you were sent.',
-  screenSection: 'SCREEN',
+  screenSection: 'Screen',
   blankLabel: 'Hide messages while the screen is shared or recorded',
-  blankOptions: [
-    { label: 'On', value: true },
-    { label: 'Off', value: false },
-  ],
-  // The label says "Apple", not "notifications", because the
-  // switch is not about whether notifications appear — it is about whether a
-  // token identifying this device sits on our server at all. Someone who
+  // The label names the wake, not notifications, because the switch is not
+  // about whether notifications appear — it is about whether a token that
+  // lets this device be woken sits on our server at all. Someone who
   // declined the notification prompt still has one, which is precisely the
-  // surprise this control exists to undo.
+  // surprise this control exists to undo. Who issues the token, and what Off
+  // deletes, is said under the row and behind its ⓘ, per platform and per
+  // build.
   //
-  // The Android label stays "a push service" across BOTH build states: on the websocket-only build no
-  // push service is involved and no token exists — the switch is the
-  // standing rule over wake tokens, honored by never registering one; on the
-  // FCM build (google-services.json present at compile time) the push
-  // service is Google's and the note below names it. One label, because the
-  // RULE the switch states is the same rule either way.
-  pushLabel:
-    Platform.OS === 'android'
-      ? `Let a push service wake this ${DEVICE_NOUN}`
-      : `Let Apple wake this ${DEVICE_NOUN}`,
-  pushOptions: [
-    { label: 'On', value: true },
-    { label: 'Off', value: false },
-  ],
+  // One label on both platforms and in both Android build states: on the
+  // websocket-only build no push service is involved and no token exists —
+  // the switch is the standing rule over wake tokens, honored by never
+  // registering one; on the FCM build the push service is Google's and the
+  // note below names it. The RULE the switch states is the same either way.
+  pushLabel: 'Allow background wake-ups',
   // The cost, stated before the switch is thrown rather than discovered
   // afterwards by a missed call.
   //
@@ -279,9 +314,9 @@ const COPY = {
     Platform.OS === 'android'
       ? pushTransport() === 'fcm'
         ? `Google gives this ${DEVICE_NOUN} a token that lets Tacendum be woken while it is closed — a call can ring and a message can announce itself even when the ${DEVICE_NOUN} has cut Tacendum’s own connection. The token identifies this ${DEVICE_NOUN} and is stored on our servers; it never carries your words, because the wake carries no content at all — messages and calls themselves still arrive only over Tacendum’s own connection. Turning this off deletes that token from our servers, and none may be registered again while it stays off. Calls will then ring and messages announce themselves only while Tacendum’s own connection is up.`
-        : `No push service wakes this ${DEVICE_NOUN}: there is no Google service in the app, and no token identifying this ${DEVICE_NOUN} sits on our servers. Messages and calls arrive over Tacendum’s own connection — the ongoing “Connected” notification is that connection at work. This switch is the standing rule for wake tokens: while it is off, none may ever be registered for this ${DEVICE_NOUN}.`
+        : `No push service wakes this ${DEVICE_NOUN}: there is no Google service in the app, and no token identifying this ${DEVICE_NOUN} sits on our servers. Messages and calls arrive over Tacendum’s own connection — the ongoing “Connected” notification is that connection at work. This switch is the standing rule for background wake-ups: while it is off, no token for them may ever be registered for this ${DEVICE_NOUN}.`
       : `Apple gives every ${DEVICE_NOUN} a token that lets a call ring it while Tacendum is closed, whether or not you allowed notifications. Turning this off deletes that token from our servers. Calls will only reach you while the app is open, and messages will arrive with no notification.`,
-  /** The consent-grade one-liner that stays VISIBLE under the push chips:
+  /** The consent-grade one-liner that stays VISIBLE under the push switch:
    * what Off does to the token, per binary — the paragraph above moves
    * behind the row's ⓘ. The websocket-only Android build has no token to
    * delete, so its sentence states the standing rule instead. */
@@ -293,7 +328,6 @@ const COPY = {
       : `Off deletes the token that lets Apple wake this ${DEVICE_NOUN} from our servers.`,
   pushFailed:
     'The token was not deleted. Nothing changed on our side — try again.',
-  aboutSection: 'ABOUT',
   privacyRow: 'Privacy policy',
   termsRow: 'Terms',
   sourceRow: 'Source code',
@@ -320,14 +354,13 @@ const COPY = {
     '• WebRTC — The WebRTC project authors (BSD-3-Clause)\n' +
     '• React Native — Meta Platforms, Inc. (MIT)\n' +
     '• op-sqlite — OP Engineering (MIT)\n' +
-    '• SQLite — public domain\n\n' +
+    '• SQLite — public domain\n' +
+    '• Ionicons — Copyright (c) 2015-present Ionic (http://ionic.io/) (MIT)\n\n' +
     'Full texts ship in the source tree.',
   receiptsLabel: 'Read receipts',
-  chatsSection: 'ROOMS',
-  receiptOptions: [
-    { label: 'On', value: true },
-    { label: 'Off', value: false },
-  ],
+  /** The one line under the switch: what it does. */
+  receiptsCaption: 'Tells people when you have read their messages.',
+  chatsSection: 'Chats',
   // The honest distinction. Sent and delivered are things the server saw
   // because it carried the message; read is something only the other device
   // can say, and it says something about a person rather than a delivery.
@@ -339,10 +372,8 @@ const COPY = {
     'you — it tells someone you opened their message. Turn this off and ' +
     'yours stop going out; theirs still arrive.',
   typingLabel: 'Typing indicators',
-  typingOptions: [
-    { label: 'On', value: true },
-    { label: 'Off', value: false },
-  ],
+  /** The one line under the switch: what it does. */
+  typingCaption: 'Shows people when you are typing to them.',
   // The receipts note's shape of honesty: sending only, never mutual. The
   // server cannot read the state, but it can see that typing-class frames
   // flow — say nothing stronger than the truth.
@@ -352,8 +383,10 @@ const COPY = {
   // The honest sentence — and it is a DIFFERENT honesty on each platform, so
   // this is one of the few places the copy has to branch.
   //
-  // iOS cannot block a screenshot, so it discloses one after the fact. Android
-  // can block it, so it does, always, with no setting to weaken — and the
+  // iOS cannot block a screenshot, so it discloses one after the fact, as far
+  // as the notice can go: it is not sent to a blocked person, and a send or a
+  // read of the group that fails sends nothing (messaging.sendScreenshotNotice).
+  // Android can block it, so it does, always, with no setting to weaken — and the
   // disclosure then becomes unreachable exactly BECAUSE the stronger
   // protection is on. That inversion has to be said out loud here: a person
   // who read the iOS sentence and moved to an Android phone would otherwise
@@ -361,34 +394,38 @@ const COPY = {
   // me", when the truth is that nobody can.
   shotNote:
     Platform.OS === 'android'
-      ? `Screenshots and screen recordings are blocked on this ${DEVICE_NOUN}. The system refuses them, and anything that captures the screen anyway records a blank. Nothing is announced in the room, because there is nothing to announce — prevented, not disclosed.`
-      : `Screenshots can’t be blocked on ${DEVICE_NOUN}. When one is taken in a room, the room says so — on both sides.`,
-  callsSection: 'CALLS',
-  // "Every call", not "always relay": the switch is about what happens to
-  // calls, and the word "relay" only means something to someone who has read
-  // the note below it. The note is where the machinery gets named.
-  relayLabel: 'Relay every call',
-  relayOptions: [
-    { label: 'On', value: true },
-    { label: 'Off', value: false },
-  ],
-  /** The consent-grade one-liner that stays VISIBLE under the relay chips:
-   * the IP disclosure, which is the cost of Off. The full note below —
-   * including the first-call protection — sits behind the ⓘ. */
+      ? `Screenshots and screen recordings are blocked on this ${DEVICE_NOUN}. The system refuses them, and anything that captures the screen anyway records a blank. Nothing is announced in the chat, because there is nothing to announce — prevented, not disclosed.`
+      : `Screenshots can’t be blocked on ${DEVICE_NOUN}. When you take one in a chat, Tacendum sends the chat a notice that says so, unless you have blocked someone in it or the notice can’t be sent.`,
+  callsSection: 'Calls',
+  // The switch is about what happens to calls; the trade it makes is said
+  // under it, in the one-liner that stays visible, and the machinery is
+  // named in the note behind the ⓘ.
+  relayLabel: 'Always relay calls',
+  /** The one line that stays visible under the switch: the trade it makes,
+   * the address against call quality. */
+  relayCaption:
+    'Hides your IP address from the other person. Call quality may be lower.',
+  /** Both sides of the trade — what On costs in call quality, and the IP
+   * disclosure that is the cost of Off — first behind the ⓘ, above the
+   * full note. */
   relayConsent:
-    'Off: after your first call with someone, later calls may go direct and show the other person’s device your IP address.',
+    'On: every call goes through our relay, which keeps your IP address from the other person; calls can take longer to connect and quality can suffer. ' +
+    'Off: after your first call with someone, later calls may go direct and show the other person’s device your IP address. If you chose “Allow direct” for someone, even your first call with them may go direct.',
   // The cost of turning it ON and the protection that holds when it is OFF,
   // both stated before the switch is thrown. The middle sentence is the one
-  // that must not be left out: the first call with someone new is relayed
-  // whatever this says, so nobody reads "Off" as "my address is handed to
-  // strangers". And the last sentence is the limit — our own relay machine
-  // sees an address on nearly every call either way, which the Privacy Policy
-  // says at length and this row must not quietly contradict.
+  // that must not be left out: with this off, the first call with someone new
+  // is still relayed, so nobody reads "Off" as "my address is handed to
+  // strangers" — except where the person chose "Allow direct" for them, which
+  // `relayForPeer` honours from the first call. And the last sentence is the
+  // limit — our own relay machine sees an address on nearly every call either
+  // way, which the Privacy Policy says at length and this row must not quietly
+  // contradict.
   relayNote:
     'A direct call connects faster and sounds better, and it shows the other ' +
-    'person’s device your IP address — roughly, where you are. Your first call with ' +
-    'someone new is relayed whichever way this is set, so a stranger never ' +
-    'learns it from you. Turn this on and every later call is relayed too: ' +
+    'person’s device your IP address — roughly, where you are. With this off, ' +
+    'your first call with someone new is still relayed, unless you chose ' +
+    '“Allow direct” for them, which lets even a first call go direct. ' +
+    'Turn this on and every later call is relayed too: ' +
     'calls take longer to connect, quality can suffer, and our relay carries ' +
     'the media — it sees when you call and how much you send, and it can ' +
     'hear none of it, because the media is encrypted and the relay has no ' +
@@ -399,10 +436,8 @@ const COPY = {
   // different definition, and someone who scanned a QR code an hour ago would
   // guess wrong.
   silenceLabel: 'Silence calls from people you’ve never messaged',
-  silenceOptions: [
-    { label: 'On', value: true },
-    { label: 'Off', value: false },
-  ],
+  /** The one line under the switch: that the calls still arrive. */
+  silenceCaption: 'Their calls arrive silently and show in Calls as missed.',
   // Three things this has to say before it is switched, and one it must not.
   // It must say what "never messaged" means, or someone reads it as a
   // stranger-detector; it must say the call is still visible, or the setting
@@ -416,7 +451,6 @@ const COPY = {
     'woken at 3am. Scanning someone’s code is not enough on its own: send or ' +
     'receive one message and their calls ring like anyone else’s. Turn this ' +
     `off and anyone holding your Tacendum ID can ring this ${DEVICE_NOUN} at any hour.`,
-  notificationsSection: 'NOTIFICATIONS',
   previewLabel: 'Show in notifications',
   // Ordered most-to-least revealing, so the row reads as a dial rather than a
   // set of unrelated choices. 'Name only' sits in the middle because it is
@@ -464,10 +498,6 @@ const COPY = {
   // a sound. Default ON, like typing indicators, and for the same reason: a
   // messenger that arrives silently reads as broken, not private.
   soundLabel: 'Message sounds',
-  soundOptions: [
-    { label: 'On', value: true },
-    { label: 'Off', value: false },
-  ],
   // Three limits, each of which otherwise reads as a bug: the device's own
   // settings and its silent switch outrank this (Off here can only
   // subtract, never add); nothing plays during a call or for the
@@ -478,13 +508,13 @@ const COPY = {
   soundNote:
     Platform.OS === 'android'
       ? 'A short tone when a message arrives while Tacendum is open — not ' +
-        'for the room you have open, and never during a call. ' +
+        'for the chat you have open, and never during a call. ' +
         `Sounds for messages that arrive while Tacendum is closed follow this ${DEVICE_NOUN}’s ` +
         'notification settings for Tacendum, which this switch does not change. ' +
         'Calls ring on their own.'
       : 'A short tone when a message arrives while Tacendum is open, and the ' +
         'sound on its notifications while it is closed — not for the ' +
-        'room you have open, and never during a call. Your ' +
+        'chat you have open, and never during a call. Your ' +
         `${DEVICE_NOUN}’s notification settings and its silent switch decide first: ` +
         'Off here only takes a sound away. Calls ring on their own.',
   /**
@@ -506,9 +536,10 @@ const COPY = {
    * second copy of the same paragraph and buried the one new fact, which is
    * where the button lands. */
   notifSettingsNote:
-    'Opens Tacendum’s settings, where notifications are listed — sounds, ' +
-    'vibration and how loudly a notification arrives are set there, not here.',
-  ringLabel: 'Calls that take over the screen',
+    'Opens Tacendum’s page in the system settings, where notifications are ' +
+    'listed — sounds, vibration and how loudly a notification arrives are ' +
+    'set there, not here.',
+  ringLabel: 'Full-screen incoming calls',
   /* NO THIRD SENTENCE. The draft ended 'The button above opens the setting.'
    * and it was false: the button above is `openSettings()`, which lands on
    * the app-info page, while the full-screen ring is the USE_FULL_SCREEN_INTENT
@@ -522,7 +553,6 @@ const COPY = {
   ringFullScreenNote:
     'An incoming call takes over the screen only if the system allows it. ' +
     'Without that, a call arrives as a banner you tap.',
-  appearanceSection: 'APPEARANCE',
   appearanceLabel: 'Theme',
   appearanceOptions: [
     { label: 'Light', value: 'light' },
@@ -544,15 +574,59 @@ export type SettingsSection =
   | 'about';
 
 /**
- * What earlier versions set up with AI agents. A category only while
- * something is left to act on (legacyAgents.hasLeftovers), placed above
- * About; it leaves the home list once everything is undone.
+ * What earlier versions set up with AI agents: a row at the end of Privacy
+ * and security, before only Turn off App Lock's own cell, while
+ * legacyAgents.hasLeftovers says so, which it does in both
+ * workspaces alike. It is how a person withdraws a grant that left no record
+ * on this device, so it is not hidden by what this device has recorded.
  */
 const AGENTS_CATEGORY = {
   id: 'agents',
   title: LEGACY_AGENTS_COPY.title,
   summary: LEGACY_AGENTS_COPY.summary,
 } as const;
+
+/** The page a section's Back returns to: Old AI connections is a row of
+ * Privacy and security, and every other section a row of the root. */
+function parentSection(section: SettingsSection): SettingsSection | null {
+  return section === AGENTS_CATEGORY.id ? 'privacy' : null;
+}
+
+/**
+ * The leading icon of each row on the root, from the app's one icon family,
+ * outline at rest, in pine. Sharing draws the platform's own share mark.
+ */
+const ROOT_ICONS = {
+  account: 'key-outline',
+  privacy: 'lock-closed-outline',
+  chats: 'chatbubble-outline',
+  notifications: 'notifications-outline',
+  appearance: 'contrast-outline',
+  about: 'information-circle-outline',
+  linkedDevices: 'phone-portrait-outline',
+  invite: Platform.OS === 'android' ? 'share-social-outline' : 'share-outline',
+  help: 'help-circle-outline',
+} as const satisfies Record<string, IconName>;
+
+/** A Settings tile: the token of its fill, then the token of the glyph on it. */
+type SettingsTile = readonly [keyof Theme['color'], keyof Theme['color']];
+
+/**
+ * The tile behind each root row's glyph: a pair of tokens by row, so each
+ * colour theme draws the same tiles in its own colours. The two rows that
+ * hold no category of their own take the neutral tile.
+ */
+const ROOT_TILES = {
+  account: ['circle2Fill', 'circle2Ink'],
+  privacy: ['circle1Fill', 'circle1Ink'],
+  chats: ['circle6Fill', 'circle6Ink'],
+  notifications: ['circle4Fill', 'circle4Ink'],
+  appearance: ['settingsTileNeutral', 'onSettingsTileNeutral'],
+  about: ['settingsTileNeutral', 'onSettingsTileNeutral'],
+  linkedDevices: ['circle5Fill', 'circle5Ink'],
+  invite: ['circle3Fill', 'circle3Ink'],
+  help: ['circle2Fill', 'circle2Ink'],
+} as const satisfies Record<keyof typeof ROOT_ICONS, SettingsTile>;
 
 type Flow =
   | { step: 'menu' }
@@ -564,7 +638,10 @@ type Flow =
   | { step: 'loss' };
 
 interface Props {
-  onBack: () => void;
+  /** Leaves Settings from its root. Omitted when Settings is the home tab:
+   * the root then shows the tab's title and no Back control, and each
+   * section's Back still returns to the root. */
+  onBack?: () => void;
   /** Gives the owning route transition the same guarded back operation used
    * by this screen's header and Android hardware Back. */
   backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
@@ -572,8 +649,11 @@ interface Props {
   initialSection?: SettingsSection;
   /** Lets the owning router preserve the category across child routes. */
   onSectionChange?: (section: SettingsSection | null) => void;
-  /** Opens the linked-devices roster (the one Settings
-   * entry that route was waiting on). */
+  /** On a wide window the root stays in the list pane and a chosen section
+   * opens in the pane beside it: this screen then keeps showing the root and
+   * only reports the choice through `onSectionChange`. */
+  rootOnly?: boolean;
+  /** Opens the linked-devices roster, from its row on the root. */
   onOpenLinkedDevices: () => void;
   /** Opens the email + discoverability surface (the
    * second deferred entry, same pattern). */
@@ -583,6 +663,22 @@ interface Props {
    * passes it, and a dark binary never renders the row that would call
    * it. */
   onOpenAccountUsername?: () => void;
+  /** The person's own profile, for the card at the top of the root. The
+   * card renders only with both this and `onOpenProfile`. */
+  profile?: db.ProfileRow | null;
+  /** Opens the profile the card shows. */
+  onOpenProfile?: () => void;
+  /** The account is deleted: the app leaves for Welcome. The Delete account
+   * row, the last row of Account, renders only with this. */
+  onSignedOut?: () => void;
+  /** The delete left its request stored, so the next unlock would carry it
+   * on: the app takes over with its protected cover. `cause` is what the
+   * delete failed with. */
+  onDeletionPending?: (cause: unknown) => void;
+  /** The delete request is going out (true), or it ended without deleting
+   * the account (false): the app holds every way off the screen in between.
+   * A delete that succeeds is reported through `onSignedOut` instead. */
+  onDeletionRunning?: (running: boolean) => void;
   /**
    * App.tsx supplies the same relock() used for background locking, so this
    * action ends calls, closes the workspace, restores the database target
@@ -598,9 +694,15 @@ export function SettingsScreen({
   backHandlerRef,
   initialSection,
   onSectionChange,
+  rootOnly,
   onOpenLinkedDevices,
   onOpenAccountEmail,
   onOpenAccountUsername,
+  profile,
+  onOpenProfile,
+  onSignedOut,
+  onDeletionPending,
+  onDeletionRunning,
   onLockNow,
 }: Props) {
   const t = useTheme();
@@ -622,7 +724,7 @@ export function SettingsScreen({
   const [section, setSection] = useState<SettingsSection | null>(
     initialSection ?? null,
   );
-  /** Whether the "Old AI connections" category is on the home list. */
+  /** Whether the "Old AI connections" row is in Privacy and security. */
   const [showAgents, setShowAgents] = useState(false);
   const agentsCheck = useRef(0);
   const recheckAgents = useCallback(() => {
@@ -751,7 +853,19 @@ export function SettingsScreen({
     scrollRef.current?.scrollTo({ y: 0, animated: false });
   };
 
+  /** Which showing of a page this is. Every way off a page moves it on at
+   * once: another step, another section, Cancel, or the screen going. A code
+   * checked for a page that is no longer showing opens nothing. */
+  const visitRef = useRef(0);
+  useEffect(
+    () => () => {
+      visitRef.current += 1;
+    },
+    [],
+  );
+
   const toFlow = (next: Flow) => {
+    visitRef.current += 1;
     setValue('');
     setError(null);
     setFlow(next);
@@ -767,6 +881,7 @@ export function SettingsScreen({
   const sectionRef = useRef(section);
   sectionRef.current = section;
   const changeSection = (next: SettingsSection | null) => {
+    if (rootOnly) return onSectionChange?.(next);
     toFlow({ step: 'menu' });
     setSection(next);
     onSectionChange?.(next);
@@ -775,6 +890,7 @@ export function SettingsScreen({
   useEffect(() => {
     const next = initialSection ?? null;
     if (sectionRef.current === next) return;
+    visitRef.current += 1;
     setFlow({ step: 'menu' });
     setValue('');
     setError(null);
@@ -791,16 +907,24 @@ export function SettingsScreen({
   toFlowRef.current = toFlow;
   changeSectionRef.current = changeSection;
 
+  /** The Delete account question publishes its own closer here, so this
+   * screen's one Back handler answers for it first (it is the open layer). */
+  const deleteBackRef = useRef<(() => boolean) | null>(null);
+
   const backWithinSettings = (): boolean => {
     // setupDecoy and the Field Mode batch are security writes. Keep their
     // owning surface mounted until each operation reaches its own `finally`.
     if (busyRef.current || fieldBusyRef.current) return true;
+    // The Delete account question closes before the page under it, and a
+    // delete in flight refuses the press, exactly as on the profile it
+    // came from.
+    if (deleteBackRef.current?.()) return true;
     if (flowRef.current.step !== 'menu') {
       toFlowRef.current({ step: 'menu' });
       return true;
     }
     if (sectionRef.current !== null) {
-      changeSectionRef.current(null);
+      changeSectionRef.current(parentSection(sectionRef.current));
       return true;
     }
     return false;
@@ -809,7 +933,7 @@ export function SettingsScreen({
   backWithinSettingsRef.current = backWithinSettings;
 
   const handleHeaderBack = () => {
-    if (!backWithinSettings()) onBack();
+    if (!backWithinSettings()) onBack?.();
   };
 
   useEffect(() => {
@@ -863,13 +987,40 @@ export function SettingsScreen({
     }
   };
 
+  /** The Invite row's Pressable, so the iPad share popover points at it. */
+  const inviteAnchor = useRef<View>(null);
+
+  /**
+   * Invite a friend: the system share sheet with the person's own ID, in
+   * the same words every other place that shares the ID uses. `message`
+   * only, never a `url`: the ID is a bare ULID everywhere. Dismissing the
+   * sheet rejects, which is not a failure.
+   */
+  const inviteFriend = async () => {
+    if (!profile) return;
+    try {
+      await shareWithAnchor(
+        { message: shareIdMessage(profile.userId) },
+        inviteAnchor,
+      );
+    } catch {
+      // Dismissed: nothing to report and nothing to recover.
+    }
+  };
+
   const submitPin = async () => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
+    const visit = visitRef.current;
+    const sameSession = session.captureIdentity();
     try {
       if (flow.step === 'current') {
         const result = await lock.verify(value);
+        // The check takes a moment. If the person has left this step by
+        // then, or the workspace has closed, the answer opens nothing and
+        // says nothing.
+        if (visitRef.current !== visit || !sameSession()) return;
         if (result.verdict === 'fail') return setError(COPY.wrong);
         if (result.verdict === 'cooldown') return setError(COPY.cooldown);
         // The give-away code is not the current code: in a REAL session
@@ -1143,7 +1294,7 @@ export function SettingsScreen({
    * mount) keeps them moved across a Settings remount.
    */
   const chooseFieldMode = async (next: boolean) => {
-    // Tapping the chip that is already selected changes nothing — and must
+    // An On while Field Mode already reads On changes nothing — and must
     // not re-snapshot the field values over the record of what was there
     // before Field Mode was turned on.
     if (next === fieldOn || fieldBusyRef.current) return;
@@ -1222,13 +1373,14 @@ export function SettingsScreen({
         ? COPY.confirmPrompt
         : COPY.enterPrompt;
 
-  const categories = showAgents
-    ? [
-        ...COPY.categories.filter(item => item.id !== 'about'),
-        AGENTS_CATEGORY,
-        ...COPY.categories.filter(item => item.id === 'about'),
-      ]
-    : COPY.categories;
+  /** The root's first group: the sections of settings. About closes the
+   * second group, after Linked devices, Invite a friend and Help. */
+  const sectionRows = COPY.categories.filter(item => item.id !== 'about');
+  const aboutRow = COPY.categories.find(item => item.id === 'about')!;
+  /** The word the Appearance row shows at its right: the current choice. */
+  const appearanceValue = COPY.appearanceOptions.find(
+    option => option.value === appearance,
+  )?.label;
   const sectionCopy = section
     ? [...COPY.categories, AGENTS_CATEGORY].find(item => item.id === section)
     : undefined;
@@ -1240,108 +1392,185 @@ export function SettingsScreen({
         : flow.step !== 'menu'
           ? 'App Lock'
           : (sectionCopy?.title ?? COPY.title);
+  const parentCopy = section
+    ? COPY.categories.find(item => item.id === parentSection(section))
+    : undefined;
   const headerBackLabel =
     flow.step !== 'menu'
       ? `Back to ${sectionCopy?.title ?? COPY.title}`
       : section
-        ? 'Back to Settings'
+        ? `Back to ${parentCopy?.title ?? COPY.title}`
         : 'Back';
 
-  return (
-    <View style={styles.container} testID="settings-screen">
-      <ScreenHeader
-        title={headerTitle}
-        onBack={handleHeaderBack}
-        backLabel={headerBackLabel}
-        testIDBack="settings-back"
-      />
+  /** The tab's own root: no Back control, and the home tabs' header. */
+  const tabRoot = flow.step === 'menu' && section === null && !onBack;
+  /** The root and every section are grouped lists; a step (a code, the
+   * Licenses notice, the loss page) is a page of its own on the page ground. */
+  const grouped = flow.step === 'menu';
+  /** Where a loose line under a cell starts: in line with the cell's words. */
+  const cellText = { marginHorizontal: cellTextInset(t) };
+  /** A row's second line hung under it inside its cell (Lock now's cost):
+   * in line with the row's label, close under it. */
+  const rowNote = [
+    t.type.secondary,
+    {
+      paddingHorizontal: groupedRow(t).paddingLeft as number,
+      paddingBottom: t.space.s4,
+      marginTop: -t.space.s2,
+    },
+  ];
+  /** A sentence that explains the cell above it: small print in line with
+   * the cell's words. Each caller sets the muted ink beside it. */
+  const groupNote = [t.type.compactBody, cellText, { marginTop: t.space.s4 }];
+  /** The information line under a cell, in line with the cell's words. */
+  const sectionInfo = [cellText, { marginTop: t.space.s4 }];
+
+  const screen = (
+    <View
+      style={[
+        styles.container,
+        grouped ? groupedList(t) : { backgroundColor: t.color.paperGround },
+      ]}
+      testID="settings-screen"
+    >
+      {tabRoot ? (
+        <HomeHeader title={COPY.title} testID="settings-home-header" />
+      ) : (
+        <ScreenHeader
+          title={headerTitle}
+          onBack={handleHeaderBack}
+          backLabel={headerBackLabel}
+          testIDBack="settings-back"
+        />
+      )}
       <ScrollView
         ref={scrollRef}
-        contentContainerStyle={[
-          styles.content,
-          { paddingHorizontal: t.layout.gutter },
-        ]}
+        contentContainerStyle={[styles.content, { paddingBottom: t.space.s11 }]}
       >
         {/* The reading column: capped at contentMax
             like Register/Profile, so a medium/expanded pane hands this
             screen an honest width instead of stretching every row across
             the glass. Width-only; on phones the cap never engages. */}
         <View style={[styles.column, { maxWidth: t.layout.contentMax }]}>
+          {flow.step === 'menu' && section === null && profile && onOpenProfile ? (
+            <SettingsSheet marginTop={t.space.s4}>
+              <ProfileCard profile={profile} onPress={onOpenProfile} />
+            </SettingsSheet>
+          ) : null}
+
           {flow.step === 'menu' && section === null ? (
-            <SettingsSheet>
-              {categories.map((item, index) => (
-                <React.Fragment key={item.id}>
-                  {index > 0 ? <RowRule /> : null}
+            <>
+              {/* The sections that hold settings, then the rest. */}
+              <SettingsSheet
+                {...(profile && onOpenProfile
+                  ? { top: true }
+                  : { marginTop: t.space.s4 })}
+              >
+                {sectionRows.map((item, index) => (
                   <MenuRow
+                    key={item.id}
                     label={item.title}
-                    detail={item.summary}
+                    hint={item.summary}
+                    icon={ROOT_ICONS[item.id]}
+                    tile={ROOT_TILES[item.id]}
+                    value={item.id === 'appearance' ? appearanceValue : undefined}
                     testID={`settings-category-${item.id}`}
                     first={index === 0}
                     onPress={() => changeSection(item.id)}
                   />
-                </React.Fragment>
-              ))}
-            </SettingsSheet>
+                ))}
+              </SettingsSheet>
+              <SettingsSheet top>
+                <MenuRow
+                  label={COPY.linkedDevicesRow}
+                  icon={ROOT_ICONS.linkedDevices}
+                  tile={ROOT_TILES.linkedDevices}
+                  testID="settings-linked-devices"
+                  first
+                  onPress={onOpenLinkedDevices}
+                />
+                {profile ? (
+                  <MenuRow
+                    label={COPY.inviteRow}
+                    icon={ROOT_ICONS.invite}
+                    tile={ROOT_TILES.invite}
+                    testID="settings-invite"
+                    anchorRef={inviteAnchor}
+                    onPress={() => void inviteFriend()}
+                  />
+                ) : null}
+                <MenuRow
+                  label={COPY.helpRow}
+                  icon={ROOT_ICONS.help}
+                  tile={ROOT_TILES.help}
+                  testID="settings-help"
+                  onPress={() => void openExternal(SUPPORT_URL)}
+                />
+                <MenuRow
+                  label={aboutRow.title}
+                  hint={aboutRow.summary}
+                  icon={ROOT_ICONS.about}
+                  tile={ROOT_TILES.about}
+                  testID={`settings-category-${aboutRow.id}`}
+                  onPress={() => changeSection(aboutRow.id)}
+                />
+              </SettingsSheet>
+            </>
           ) : null}
 
           {flow.step === 'menu' && section === 'account' ? (
             <>
-              {/* THE ACCOUNT LEAD (V1, 2026-10-08): a fact true in every
-                  state — it reads no identifier row and no eligibility, and
-                  must not: the local rows are empty on a linked sibling. It
-                  carries both facts (what needs a verified email, what needs
-                  none), so the separate no-verification line below renders
-                  only in a pin-OFF binary, where this lead is absent. */}
+              <SettingsSheet top>
+                <MenuRow
+                  label={COPY.accountEmailRow}
+                  testID="settings-account-email"
+                  first
+                  onPress={onOpenAccountEmail}
+                />
+                {USERNAME_UI_ENABLED ? (
+                  <MenuRow
+                    label={COPY.accountUsernameRow}
+                    testID="settings-account-username"
+                    onPress={() => onOpenAccountUsername?.()}
+                  />
+                ) : null}
+              </SettingsSheet>
+              {/* THE ACCOUNT LINE, under the cell it explains: a fact true in
+                  every state. It reads no identifier row and no eligibility,
+                  and must not: the local rows are empty on a linked sibling.
+                  It carries both facts (what needs a verified email, what
+                  needs none), so the separate no-verification line renders
+                  only in a binary without usernames, where this one is
+                  absent. */}
               {USERNAME_UI_ENABLED ? (
                 <Text
                   testID="settings-account-verification-note"
-                  style={[
-                    t.type.body,
-                    styles.categoryLead,
-                    styles.detailStart,
-                    { color: t.color.inkBody },
-                  ]}
+                  style={[groupNote, { color: t.color.inkMuted }]}
                 >
                   {ACCOUNTS_USERNAME_COPY.verificationSummary}
                 </Text>
               ) : (
                 <Text
                   testID="settings-account-without-verification"
-                  style={[
-                    t.type.compactBody,
-                    styles.categoryNote,
-                    styles.detailStart,
-                    { color: t.color.inkMuted },
-                  ]}
+                  style={[groupNote, { color: t.color.inkMuted }]}
                 >
                   {ACCOUNTS_USERNAME_COPY.withoutVerification}
                 </Text>
               )}
-              <SettingsSheet>
-                <MenuRow
-                  label={COPY.linkedDevicesRow}
-                  testID="settings-linked-devices"
-                  first
-                  onPress={onOpenLinkedDevices}
-                />
-                <RowRule />
-                <MenuRow
-                  label={COPY.accountEmailRow}
-                  testID="settings-account-email"
-                  onPress={onOpenAccountEmail}
-                />
-                {USERNAME_UI_ENABLED ? (
-                  <>
-                    <RowRule />
-                    <MenuRow
-                      label={COPY.accountUsernameRow}
-                      testID="settings-account-username"
-                      onPress={() => onOpenAccountUsername?.()}
-                    />
-                  </>
-                ) : null}
-              </SettingsSheet>
-              <View style={styles.sectionInfo}>
+              {/* Delete account: a destructive row in a cell of its own, the
+                  last on the screen, with the question it asks today. */}
+              {onSignedOut ? (
+                <SettingsSheet top>
+                  <DeleteAccountRow
+                    backRef={deleteBackRef}
+                    visitRef={visitRef}
+                    onSignedOut={onSignedOut}
+                    onDeletionPending={onDeletionPending}
+                    onDeletionRunning={onDeletionRunning}
+                  />
+                </SettingsSheet>
+              ) : null}
+              <View style={sectionInfo}>
                 <InfoDisclosure
                   label={ACCOUNT_LIFECYCLE_COPY.title}
                   lines={[
@@ -1358,59 +1587,66 @@ export function SettingsScreen({
             <>
               {enabled !== null ? (
                 <>
-                  <RuledLabel
-                    heading
+                  <SectionHeading
                     label={FIELD_MODE_COPY.sectionLabel}
-                    marginTop={24}
-                    marginBottom={12}
+                    marginTop={t.space.s8}
                   />
                   <SettingsSheet>
-                    <ChoiceRow
+                    {/* While App Lock is off, the line under the switch is the
+                        condition to know before switching; the sentences that
+                        used to sit under the row open first behind its ⓘ. */}
+                    <SwitchRow
                       label={FIELD_MODE_COPY.label}
-                      options={FIELD_MODE_COPY.options}
                       value={fieldOn}
                       onChange={next => void chooseFieldMode(next)}
                       disabled={fieldBusy}
                       testIDPrefix="settings-fieldmode"
-                      note={
+                      caption={
                         enabled
-                          ? `${FIELD_MODE_COPY.consent} ${FIELD_MODE_COPY.consentAutolock}`
-                          : FIELD_MODE_COPY.consent
+                          ? FIELD_MODE_COPY.caption
+                          : FIELD_MODE_COPY.needsLockCaption
+                      }
+                      captionTestID={
+                        enabled
+                          ? 'settings-fieldmode-note'
+                          : 'settings-fieldmode-needslock'
                       }
                       info={{
                         label: COPY.infoLabel,
-                        lines: FIELD_MODE_COPY.infoLines,
+                        lines: enabled
+                          ? [
+                              `${FIELD_MODE_COPY.consent} ${FIELD_MODE_COPY.consentAutolock}`,
+                              ...FIELD_MODE_COPY.infoLines,
+                            ]
+                          : [
+                              FIELD_MODE_COPY.consent,
+                              FIELD_MODE_COPY.needsLock,
+                              ...FIELD_MODE_COPY.infoLines,
+                            ],
                       }}
                       error={rowErrorFor('fieldmode')}
                     />
-                    {!enabled ? (
-                      <Text
-                        testID="settings-fieldmode-needslock"
-                        style={[
-                          t.type.compactBody,
-                          styles.needsLock,
-                          { color: t.color.inkMuted },
-                        ]}
-                      >
-                        {FIELD_MODE_COPY.needsLock}
-                      </Text>
-                    ) : null}
                   </SettingsSheet>
                 </>
               ) : null}
 
-              <RuledLabel
-                heading
+              <SectionHeading
                 label={COPY.lockSection}
-                marginTop={enabled === null ? 24 : 32}
-                marginBottom={12}
+                marginTop={enabled === null ? t.space.s8 : t.space.s9}
               />
               {notice ? (
-                <InlineNotice message={notice} tone="pine" marginTop={0} />
+                <View style={cellText}>
+                  <InlineNotice message={notice} tone="pine" marginTop={0} />
+                </View>
               ) : null}
               <SettingsSheet>
                 {enabled === null ? (
-                  <View style={styles.lockStatus}>
+                  <View
+                    style={{
+                      paddingHorizontal: t.space.s6,
+                      paddingTop: t.space.s4,
+                    }}
+                  >
                     {lockStatusFailed ? (
                       <>
                         <InlineError
@@ -1429,7 +1665,7 @@ export function SettingsScreen({
                         testID="settings-lock-status-loading"
                         style={[
                           t.type.compactBody,
-                          styles.lockStatusLoading,
+                          { paddingBottom: t.space.s4 },
                           { color: t.color.inkMuted },
                         ]}
                       >
@@ -1454,8 +1690,8 @@ export function SettingsScreen({
                       }
                       first
                     />
-                    <RowRule />
                     <ChoiceRow
+                      first={false}
                       label={COPY.autolockLabel}
                       options={COPY.autolockOptions}
                       value={autolockSec}
@@ -1467,7 +1703,6 @@ export function SettingsScreen({
                       }}
                       error={rowErrorFor('autolock')}
                     />
-                    <RowRule />
                     <MenuRow
                       label={COPY.resetDecoysRow}
                       testID="settings-lock-reset-decoys"
@@ -1475,36 +1710,24 @@ export function SettingsScreen({
                     />
                     {onLockNow ? (
                       <>
-                        <RowRule />
+                        {/* Lock now acts in place: no chevron. Its cost is the
+                            row's second line. */}
                         <MenuRow
                           label={COPY.lockNowRow}
                           testID="settings-lock-now"
                           onPress={onLockNow}
+                          opens={false}
                         />
                         <Text
                           testID="settings-lock-now-note"
-                          style={[
-                            t.type.compactBody,
-                            styles.rowNote,
-                            { color: t.color.inkMuted },
-                          ]}
+                          style={[rowNote, { color: t.color.inkMuted }]}
                         >
                           {COPY.lockNowNote}
                         </Text>
                       </>
                     ) : null}
-                    <RowRule />
-                    <MenuRow
-                      label={COPY.disableRow}
-                      testID="settings-lock-disable"
-                      onPress={() =>
-                        toFlow({ step: 'current', next: 'disable' })
-                      }
-                      danger
-                    />
                   </>
                 )}
-                <RowRule />
                 <MenuRow
                   label={LOSS_COPY.row}
                   testID="settings-loss"
@@ -1512,32 +1735,34 @@ export function SettingsScreen({
                 />
               </SettingsSheet>
               {enabled ? (
-                <View style={styles.sectionInfo}>
+                <View style={sectionInfo}>
                   <InfoDisclosure
                     label={COPY.explainTitle}
                     lines={[COPY.explain]}
                     testID="settings-lock-info"
                   />
                 </View>
+              ) : enabled === false ? (
+                <View style={sectionInfo}>
+                  <InfoDisclosure
+                    label={COPY.codeInfoLabel}
+                    lines={COPY.codeInfo}
+                    testID="settings-lock-code-info"
+                  />
+                </View>
               ) : null}
 
-              <RuledLabel
-                heading
-                label={COPY.screenSection}
-                marginTop={32}
-                marginBottom={12}
-              />
+              <SectionHeading label={COPY.screenSection} marginTop={t.space.s9} />
               <SettingsSheet>
-                <ChoiceRow
+                <SwitchRow
                   label={COPY.blankLabel}
-                  options={COPY.blankOptions}
                   value={blankEnabled}
                   onChange={next => void chooseBlank(next)}
                   testIDPrefix="settings-screensec"
                   error={rowErrorFor('screensec')}
                 />
               </SettingsSheet>
-              <View style={styles.sectionInfo}>
+              <View style={sectionInfo}>
                 <InfoDisclosure
                   label={COPY.shotLabel}
                   lines={[COPY.shotNote]}
@@ -1549,60 +1774,81 @@ export function SettingsScreen({
                   testID="settings-links-info"
                 />
               </View>
+              {showAgents ? (
+                <SettingsSheet top>
+                  <MenuRow
+                    label={AGENTS_CATEGORY.title}
+                    detail={AGENTS_CATEGORY.summary}
+                    testID={`settings-category-${AGENTS_CATEGORY.id}`}
+                    first
+                    onPress={() => changeSection(AGENTS_CATEGORY.id)}
+                  />
+                </SettingsSheet>
+              ) : null}
+              {/* Turning App Lock off removes the code: a destructive row in a
+                  cell of its own, the last on the screen, asking for the
+                  current code first as it always has. */}
+              {enabled ? (
+                <SettingsSheet top>
+                  <MenuRow
+                    label={COPY.disableRow}
+                    testID="settings-lock-disable"
+                    onPress={() =>
+                      toFlow({ step: 'current', next: 'disable' })
+                    }
+                    first
+                    danger
+                  />
+                </SettingsSheet>
+              ) : null}
             </>
           ) : null}
 
           {flow.step === 'menu' && section === 'chats' ? (
             <>
-              <RuledLabel
-                heading
-                label={COPY.chatsSection}
-                marginTop={24}
-                marginBottom={12}
-              />
+              <SectionHeading label={COPY.chatsSection} marginTop={t.space.s8} />
               <SettingsSheet>
-                <ChoiceRow
+                <SwitchRow
                   label={COPY.receiptsLabel}
-                  options={COPY.receiptOptions}
                   value={receipts}
                   onChange={next => void chooseReceipts(next)}
                   testIDPrefix="settings-receipts"
+                  caption={COPY.receiptsCaption}
                   info={{ label: COPY.infoLabel, lines: [COPY.receiptsNote] }}
                   error={rowErrorFor('receipts')}
                 />
-                <ChoiceRow
+                <SwitchRow
+                  first={false}
                   label={COPY.typingLabel}
-                  options={COPY.typingOptions}
                   value={typing}
                   onChange={next => void chooseTyping(next)}
                   testIDPrefix="settings-typing"
+                  caption={COPY.typingCaption}
                   info={{ label: COPY.infoLabel, lines: [COPY.typingNote] }}
                   error={rowErrorFor('typing')}
                 />
               </SettingsSheet>
 
-              <RuledLabel
-                heading
-                label={COPY.callsSection}
-                marginTop={32}
-                marginBottom={12}
-              />
+              <SectionHeading label={COPY.callsSection} marginTop={t.space.s9} />
               <SettingsSheet>
-                <ChoiceRow
+                <SwitchRow
                   label={COPY.relayLabel}
-                  options={COPY.relayOptions}
                   value={relayAll}
                   onChange={next => void chooseRelay(next)}
                   testIDPrefix="settings-relay"
-                  note={COPY.relayConsent}
-                  info={{ label: COPY.infoLabel, lines: [COPY.relayNote] }}
+                  caption={COPY.relayCaption}
+                  info={{
+                    label: COPY.infoLabel,
+                    lines: [COPY.relayConsent, COPY.relayNote],
+                  }}
                 />
-                <ChoiceRow
+                <SwitchRow
+                  first={false}
                   label={COPY.silenceLabel}
-                  options={COPY.silenceOptions}
                   value={silenceUnknown}
                   onChange={next => void chooseSilence(next)}
                   testIDPrefix="settings-silence"
+                  caption={COPY.silenceCaption}
                   info={{ label: COPY.infoLabel, lines: [COPY.silenceNote] }}
                 />
               </SettingsSheet>
@@ -1621,20 +1867,20 @@ export function SettingsScreen({
                   info={{ label: COPY.infoLabel, lines: [COPY.previewNote] }}
                   error={rowErrorFor('preview')}
                 />
-                <ChoiceRow
+                <SwitchRow
+                  first={false}
                   label={COPY.pushLabel}
-                  options={COPY.pushOptions}
                   value={pushAllowed}
                   onChange={next => void choosePush(next)}
                   disabled={pushBusy}
                   testIDPrefix="settings-push"
-                  note={COPY.pushConsent}
+                  caption={COPY.pushConsent}
                   info={{ label: COPY.infoLabel, lines: [COPY.pushNote] }}
                   error={pushFailed ? COPY.pushFailed : null}
                 />
-                <ChoiceRow
+                <SwitchRow
+                  first={false}
                   label={COPY.soundLabel}
-                  options={COPY.soundOptions}
                   value={sound}
                   onChange={next => void chooseSound(next)}
                   testIDPrefix="settings-sound"
@@ -1642,7 +1888,6 @@ export function SettingsScreen({
                 />
                 {Platform.OS === 'android' ? (
                   <>
-                    <RowRule />
                     <MenuRow
                       label={COPY.notifSettingsRow}
                       testID="settings-notification-settings"
@@ -1650,11 +1895,7 @@ export function SettingsScreen({
                     />
                     <Text
                       testID="settings-notification-settings-note"
-                      style={[
-                        t.type.compactBody,
-                        styles.rowNote,
-                        { color: t.color.inkMuted },
-                      ]}
+                      style={[rowNote, { color: t.color.inkMuted }]}
                     >
                       {COPY.notifSettingsNote}
                     </Text>
@@ -1662,7 +1903,7 @@ export function SettingsScreen({
                 ) : null}
               </SettingsSheet>
               {Platform.OS === 'android' ? (
-                <View style={styles.sectionInfo}>
+                <View style={sectionInfo}>
                   <InfoDisclosure
                     label={COPY.ringLabel}
                     lines={[COPY.ringFullScreenNote]}
@@ -1685,6 +1926,7 @@ export function SettingsScreen({
                 }}
                 testIDPrefix="settings-appearance"
               />
+              <LookChoiceRow first={false} />
             </SettingsSheet>
           ) : null}
 
@@ -1701,19 +1943,16 @@ export function SettingsScreen({
                   first
                   onPress={() => void openExternal(PRIVACY_URL)}
                 />
-                <RowRule />
                 <MenuRow
                   label={COPY.termsRow}
                   testID="settings-terms"
                   onPress={() => void openExternal(TERMS_URL)}
                 />
-                <RowRule />
                 <MenuRow
                   label={COPY.sourceRow}
                   testID="settings-source"
                   onPress={() => void openExternal(SOURCE_URL)}
                 />
-                <RowRule />
                 <MenuRow
                   label={COPY.licensesRow}
                   testID="settings-licenses"
@@ -1723,9 +1962,9 @@ export function SettingsScreen({
               <Text
                 testID="settings-version"
                 style={[
-                  t.type.timeStatus,
+                  t.type.compactBody,
                   styles.versionLine,
-                  { color: t.color.inkMuted },
+                  { marginTop: t.space.s5, color: t.color.inkMuted },
                 ]}
               >
                 {COPY.versionPrefix}
@@ -1735,10 +1974,9 @@ export function SettingsScreen({
           ) : null}
 
           {flow.step === 'licenses' ? (
-            <View style={styles.pinFlow}>
-              <Text style={[t.type.sectionTitle, { color: t.color.inkStrong }]}>
-                {COPY.licensesTitle}
-              </Text>
+            <View style={[styles.pinFlow, { paddingHorizontal: t.layout.gutter }]}>
+              {/* The header already says Licenses: the page holds only the
+                  notice. */}
               <Text
                 testID="settings-licenses-body"
                 style={[
@@ -1754,10 +1992,9 @@ export function SettingsScreen({
           ) : null}
 
           {flow.step === 'loss' ? (
-            <View style={styles.pinFlow}>
-              <Text style={[t.type.sectionTitle, { color: t.color.inkStrong }]}>
-                {LOSS_COPY.title}
-              </Text>
+            <View style={[styles.pinFlow, { paddingHorizontal: t.layout.gutter }]}>
+              {/* The header carries the page's title; the page holds its
+                  four lines. */}
               <View testID="settings-loss-body">
                 {LOSS_COPY.lines.map(line => (
                   <Text
@@ -1772,7 +2009,7 @@ export function SettingsScreen({
                   </Text>
                 ))}
               </View>
-              <View style={styles.sectionInfo}>
+              <View style={{ marginTop: t.space.s4 }}>
                 <InfoDisclosure
                   label={LOSS_COPY.infoLabel}
                   lines={LOSS_COPY.infoLines}
@@ -1786,7 +2023,7 @@ export function SettingsScreen({
           {flow.step === 'current' ||
           flow.step === 'enter' ||
           flow.step === 'confirm' ? (
-            <View style={styles.pinFlow}>
+            <View style={[styles.pinFlow, { paddingHorizontal: t.layout.gutter }]}>
               <Text
                 style={[t.type.body, styles.prompt, { color: t.color.inkBody }]}
                 testID="settings-pin-prompt"
@@ -1810,8 +2047,11 @@ export function SettingsScreen({
           ) : null}
 
           {flow.step === 'explain' ? (
-            <View style={styles.pinFlow}>
-              <Text style={[t.type.sectionTitle, { color: t.color.inkStrong }]}>
+            <View style={[styles.pinFlow, { paddingHorizontal: t.layout.gutter }]}>
+              <Text
+                maxFontSizeMultiplier={1.3}
+                style={[t.type.display, { color: t.color.inkStrong }]}
+              >
                 {COPY.explainTitle}
               </Text>
               {error ? (
@@ -1844,28 +2084,41 @@ export function SettingsScreen({
       </ScrollView>
     </View>
   );
+  // The root and every section stand on the grouped ground, a step on the
+  // page's. The headers inside read which one from here.
+  return (
+    <GroundProvider ground={grouped ? 'grouped' : 'page'}>{screen}</GroundProvider>
+  );
 }
 
+/** Where the words of a cell's rows start: the cell's side margin plus the
+ * rows' own inset. A loose line under a cell starts there too. */
+function cellTextInset(t: Theme): number {
+  return (
+    (groupedCell(t).marginHorizontal as number) +
+    (groupedRow(t).paddingLeft as number)
+  );
+}
+
+/** One cell of a grouped list: rounded paperLayer on the grouped ground.
+ * `top` sets it a group's distance below what comes before it. */
 function SettingsSheet({
   children,
   top,
+  marginTop,
 }: {
   children: React.ReactNode;
   top?: boolean;
+  /** A distance of its own above the cell, instead of `top`'s. */
+  marginTop?: number;
 }) {
   const t = useTheme();
   return (
     <View
       style={[
-        styles.sheet,
-        top ? styles.detailStart : null,
-        {
-          marginHorizontal: -t.layout.gutter,
-          backgroundColor: t.color.paperSheet,
-          borderColor: t.color.lineSoft,
-          borderTopWidth: t.hairline,
-          borderBottomWidth: t.hairline,
-        },
+        groupedCell(t),
+        top ? { marginTop: t.space.s8 } : null,
+        marginTop !== undefined ? { marginTop } : null,
       ]}
     >
       {children}
@@ -1873,75 +2126,559 @@ function SettingsSheet({
   );
 }
 
+/**
+ * A settings row: the glyph at the left on its tile (where the row has one:
+ * a square of layout.settingsTile with the corner radius.settingsTile, the
+ * glyph at layout.icon.tile, the two in the row's pair of tokens, the
+ * neutral pair unless given), the label in the body type, the current value
+ * in the secondary type at the end, and the chevron where the row opens
+ * something.
+ * Every row but a cell's first draws the hairline between rows from its
+ * label's left edge. A destructive row draws its label in danger and no
+ * chevron, and presses to dangerWash.
+ */
 function MenuRow({
   label,
   detail,
+  hint,
+  icon,
+  tile = ['settingsTileNeutral', 'onSettingsTileNeutral'],
+  value,
   onPress,
   testID,
   first,
   danger,
+  anchorRef,
+  opens = true,
 }: {
   label: string;
+  /** A line under the title, read as the row's hint. */
   detail?: string;
+  /** What the row holds, read to a screen reader and not drawn. */
+  hint?: string;
+  /** The leading icon, drawn on its tile. */
+  icon?: IconName;
+  /** The tokens of the tile behind the icon and of the icon on it. */
+  tile?: SettingsTile;
+  /** The current choice, drawn at the right and read as the row's value. */
+  value?: string;
   onPress: () => void;
   testID: string;
+  /** The first row of its cell draws no hairline above it. */
   first?: boolean;
   danger?: boolean;
+  /** Where a popover the row opens should point (the share sheet on iPad). */
+  anchorRef?: React.RefObject<View | null>;
+  /** False for a row that acts in place rather than opening something: it
+   * draws no chevron. */
+  opens?: boolean;
 }) {
   const t = useTheme();
+  const ink = danger ? t.color.danger : t.color.inkStrong;
+  // A one-word title shrinks to fit rather than breaking inside the word.
+  const oneWord = !/\s/.test(label);
   return (
     <Pressable
+      ref={anchorRef}
       accessibilityRole="button"
       accessibilityLabel={label}
-      accessibilityHint={detail}
+      accessibilityHint={detail ?? hint}
+      accessibilityValue={value === undefined ? undefined : { text: value }}
       testID={testID}
       onPress={onPress}
       style={({ pressed }) => [
-        styles.menuRow,
+        groupedRow(t),
         {
-          minHeight: t.layout.rowHeight,
-          paddingHorizontal: t.layout.gutter,
-          backgroundColor: pressed ? t.color.paperInset : 'transparent',
-          marginTop: first ? 0 : undefined,
+          // A destructive row presses to the same wash as every other
+          // destructive control; any other row to the pressed fill.
+          backgroundColor: pressed
+            ? danger
+              ? t.color.dangerWash
+              : t.color.paperInset
+            : 'transparent',
         },
       ]}
     >
-      <View style={styles.menuRowText}>
-        <Text
-          style={[
-            t.type.rowTitle,
-            { color: danger ? t.color.danger : t.color.inkStrong },
-          ]}
-        >
-          {label}
-        </Text>
-        {detail ? (
-          <Text
+      {icon ? (
+        <View style={[groupedRowLeading(t), { width: t.layout.settingsTile }]}>
+          <View
+            testID={`${testID}-tile`}
             style={[
-              t.type.compactBody,
-              styles.menuRowDetail,
-              { color: t.color.inkMuted },
+              styles.menuRowTile,
+              {
+                width: t.layout.settingsTile,
+                height: t.layout.settingsTile,
+                borderRadius: t.radius.settingsTile,
+                backgroundColor: t.color[tile[0]],
+              },
             ]}
           >
-            {detail}
+            <Icon name={icon} size={t.layout.icon.tile} color={t.color[tile[1]]} />
+          </View>
+        </View>
+      ) : null}
+      <View style={[groupedRowBody(t, !!first), { gap: t.space.s4 }]}>
+        <View style={[styles.menuRowText, { paddingVertical: t.space.s4 }]}>
+          <Text
+            {...(oneWord
+              ? { numberOfLines: 1, adjustsFontSizeToFit: true, minimumFontScale: 0.7 }
+              : {})}
+            style={[t.type.body, { color: ink }]}
+          >
+            {label}
+          </Text>
+          {detail ? (
+            <Text
+              style={[
+                t.type.secondary,
+                { marginTop: t.space.s1, color: t.color.inkMuted },
+              ]}
+            >
+              {detail}
+            </Text>
+          ) : null}
+        </View>
+        {value !== undefined ? (
+          <Text
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.7}
+            style={[t.type.secondary, styles.menuRowValue, { color: t.color.inkMuted }]}
+          >
+            {value}
           </Text>
         ) : null}
+        {opens && !danger ? (
+          <Icon
+            name="chevron-forward"
+            size={t.layout.icon.chevron}
+            color={t.color.inkMuted}
+          />
+        ) : null}
       </View>
-      <Text style={[t.type.iconGlyph, { color: t.color.inkMuted }]}>›</Text>
     </Pressable>
   );
 }
 
-function RowRule() {
+/**
+ * Delete account: every visible sentence of the flow, as the profile carried
+ * it. There is no sign-out: chats exist only on this device, so a "log out
+ * and come back" promise is one the architecture cannot keep. Deletion is
+ * the honest exit, and the copy owns every consequence.
+ */
+const DELETE_COPY = {
+  signOut: 'Delete account',
+  // The device is named in the platform's own words via the token.
+  signOutConfirm: `Deleting your account erases your chats, photos, and profile from this ${DEVICE_NOUN}, and retires your Tacendum ID. Setting up again, even on this same ${DEVICE_NOUN}, creates a new ID with no old chats. There is no backup. Other people keep their copies of your messages, and other linked devices keep their own accounts and data.`,
+  confirmSignOut: 'Delete my account',
+  keepSignedIn: 'Keep my account',
+  // Server-first contract: if the server was never reached, nothing local was
+  // destroyed either — the account is exactly as it was.
+  signOutFailed:
+    'Tacendum couldn’t confirm deletion. Your local data is still here. Try again when you’re back on.',
+  cleanupPending:
+    'Your account was deleted, but this device still needs to finish clearing its data. Try again.',
+  /** The App Lock code before the one irreversible verb here: an unlocked
+   * phone handed over for a moment must not be enough to delete the
+   * account. The verdict sentences are the App Lock flow's, byte for byte. */
+  deleteCodePrompt: 'Enter your code to delete.',
+  deleteWrongCode: 'Wrong code.',
+  deleteCooldown: 'Too many tries. Wait a bit, then try again.',
+  deleteCheckFailed: 'Something went wrong. Nothing was deleted — try again.',
+  /** A 429 on the delete: account deletion and machine disconnects share one
+   * allowance on the server. The server's wait, held to at least a second,
+   * and a minute when it gave none. */
+  deleteRateLimited: (seconds: number | null) =>
+    `Wait ${Math.max(1, seconds ?? 60)} s before deleting again.`,
+} as const;
+
+/** Whether a failed delete left its request stored and armed, so that the
+ * next unlock would carry it on. A read that fails counts as stored. */
+async function deletionRequestStored(): Promise<boolean> {
+  try {
+    return (await pendingDeletionPhase()) === 'requested';
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * The last row of Settings › Account, and the guarded flow it opens: the
+ * explanation of what deleting does, the App Lock code when the lock is on,
+ * and the final choice between deleting and keeping the account. A refusal
+ * for machines opens the machine panel; a delete that leaves its request
+ * stored is handed to the app's protected cover.
+ *
+ * Its Back closer goes into `backRef`, which the screen's one hardware-Back
+ * handler calls first: an open question closes before the page under it,
+ * and a delete in flight swallows the press.
+ */
+function DeleteAccountRow({
+  backRef,
+  visitRef,
+  onSignedOut,
+  onDeletionPending,
+  onDeletionRunning,
+}: {
+  backRef: React.MutableRefObject<(() => boolean) | null>;
+  /** The screen's showing of the page this row is on. */
+  visitRef: React.MutableRefObject<number>;
+  onSignedOut: () => void;
+  onDeletionPending?: (cause: unknown) => void;
+  onDeletionRunning?: (running: boolean) => void;
+}) {
+  const t = useTheme();
+  const [confirmingSignOut, setConfirmingSignOut] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  /** The re-entrancy latch, synchronous where the STATE above is not: two
+   * submit affordances call `confirmSignOut` (the pad's ⏎ and the outline
+   * confirm), and two taps in one tick both read `signingOut === false`
+   * before React re-renders — two verifies burn two of the five free
+   * attempts on one mistyped code, and the right code deletes twice. The
+   * App Lock flow above carries the same latch for the same reason
+   * (submitPin), and the LockScreen precedent before it. `signingOut`
+   * stays, for the UI. */
+  const signingOutRef = useRef(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+  /** The server refused the delete because the account still has machines:
+   * the count it gave in its latest refusal, and how many refusals this
+   * confirm panel has had. Null until the first one; cleared when the panel
+   * closes. */
+  const [crewBlock, setCrewBlock] = useState<{
+    serverCount: number | null;
+    refusals: number;
+  } | null>(null);
+  /**
+   * Whether App Lock guards the delete: read at mount and again when the
+   * panel opens; the session override wins over the Keychain so a duress
+   * session tells ONE story. `null` until read — the confirm
+   * waits for the answer rather than guessing. */
+  const [deleteLockOn, setDeleteLockOn] = useState<boolean | null>(null);
+  const [deleteCode, setDeleteCode] = useState('');
+  const readDeleteLock = () => {
+    void lock
+      .status()
+      .then(s => setDeleteLockOn(session.lockUi.enabled ?? s.enabled))
+      // Unreadable: fail CLOSED — ask for the code; a verify that cannot
+      // read the store lands on deleteCheckFailed, and nothing is deleted.
+      .catch(() => setDeleteLockOn(true));
+  };
+  useEffect(readDeleteLock, []);
+
+  /** Read by the Back closer, which is published once and must see what is
+   * open at the moment of the press, not at publication. The sign-out half
+   * reads `signingOutRef` — the synchronous latch — and not a mirror of
+   * the `signingOut` STATE: `confirmSignOut` sets it and only then asks
+   * React to render, so a press landing in that tick reads `false` from any
+   * state mirror and closes the panel while `deleteAccount` runs. */
+  const confirmingRef = useRef(false);
+  confirmingRef.current = confirmingSignOut;
+  useEffect(() => {
+    const closer = () => {
+      if (!confirmingRef.current) return false;
+      if (signingOutRef.current) return true;
+      setConfirmingSignOut(false);
+      setSignOutError(null);
+      setCrewBlock(null);
+      return true;
+    };
+    backRef.current = closer;
+    return () => {
+      if (backRef.current === closer) backRef.current = null;
+    };
+  }, [backRef]);
+
+  const confirmSignOut = async () => {
+    if (signingOutRef.current) return;
+    signingOutRef.current = true;
+    setSigningOut(true);
+    setSignOutError(null);
+    const sameSession = session.captureIdentity();
+    const visit = visitRef.current;
+    // THE CODE BEFORE THE VERB: a REAL session accepts only the real
+    // verdict — the give-away code opens nothing real, exactly as in the
+    // App Lock flow; a DURESS session accepts either, and `deleteAccount`
+    // itself runs the decoy-wipe branch there (registration.ts) — the
+    // coerced delete looks like it worked. A cooldown is said as one.
+    if (deleteLockOn !== false) {
+      let verdict: lock.LockVerdict;
+      try {
+        verdict = await lock.verify(deleteCode);
+      } catch {
+        setSignOutError(DELETE_COPY.deleteCheckFailed);
+        signingOutRef.current = false;
+        setSigningOut(false);
+        return;
+      }
+      setDeleteCode('');
+      if (verdict.verdict === 'cooldown') {
+        setSignOutError(DELETE_COPY.deleteCooldown);
+        signingOutRef.current = false;
+        setSigningOut(false);
+        return;
+      }
+      if (verdict.verdict === 'fail' || (session.mode === 'real' && verdict.verdict !== 'real')) {
+        setSignOutError(DELETE_COPY.deleteWrongCode);
+        signingOutRef.current = false;
+        setSigningOut(false);
+        return;
+      }
+    }
+    // The code check takes a moment. A relock, another opening or another
+    // account in that moment means this screen no longer speaks for the open
+    // session, and leaving the page means it is no longer the one confirming,
+    // so nothing is deleted.
+    if (!sameSession() || visitRef.current !== visit) {
+      signingOutRef.current = false;
+      setSigningOut(false);
+      return;
+    }
+    onDeletionRunning?.(true);
+    try {
+      await deleteAccount();
+      onSignedOut();
+    } catch (error) {
+      const failure = error as {
+        name?: string;
+        status?: number;
+        retryAfterSeconds?: number | null;
+        serverCount?: number | null;
+        disarmed?: boolean;
+      } | null;
+      if (failure?.name === 'CrewNotEmptyError' && failure.disarmed !== false) {
+        // Nothing was deleted and nothing is pending: the panel below lists
+        // the machines to disconnect first.
+        const serverCount = failure.serverCount ?? null;
+        setCrewBlock(prev => ({ serverCount, refusals: (prev?.refusals ?? 0) + 1 }));
+        setSignOutError(null);
+      } else if (failure?.name === 'CrewNotEmptyError') {
+        // Refused for machines, but this device could not record that, so
+        // the request is still armed: retiring machines now could let it
+        // delete the account at a later unlock. No machine action here; the
+        // app's protected cover takes over until the request is disarmed.
+        setSignOutError(null);
+        onDeletionPending?.(error);
+      } else {
+        // A lost response does not prove that DELETE never reached the server.
+        // Essential local cleanup has its own retry state after confirmation.
+        const cleanupPending = failure?.name === 'AccountCleanupPendingError';
+        const rateLimited = failure?.name === 'ApiRequestError' && failure.status === 429;
+        setSignOutError(
+          cleanupPending
+            ? DELETE_COPY.cleanupPending
+            : rateLimited
+              ? DELETE_COPY.deleteRateLimited(failure.retryAfterSeconds ?? null)
+              : DELETE_COPY.signOutFailed,
+        );
+        // A request still stored is one the next unlock would carry on:
+        // closing this panel would not keep the account. The app's cover
+        // takes over, with Try again and Keep my account.
+        if (cleanupPending || (await deletionRequestStored())) onDeletionPending?.(error);
+      }
+      onDeletionRunning?.(false);
+      signingOutRef.current = false;
+      setSigningOut(false);
+    }
+  };
+
+  /** The confirm waits for the lock answer, and — with the lock on — for a
+   * code the pad would accept (4+ digits), so it never fires a verify that
+   * can only burn an attempt. */
+  const confirmDisabled =
+    signingOut || deleteLockOn === null || (deleteLockOn && deleteCode.length < 4);
+
+  return (
+    <>
+      <Pressable
+        onPress={() => {
+          setConfirmingSignOut(true);
+          setDeleteCode('');
+          readDeleteLock();
+        }}
+        disabled={confirmingSignOut}
+        accessibilityRole="button"
+        accessibilityLabel={DELETE_COPY.signOut}
+        accessibilityState={{ expanded: confirmingSignOut }}
+        testID="profile-sign-out"
+        style={({ pressed }) => [
+          groupedRow(t),
+          {
+            // A destructive press is the same neutral highlight as every
+            // press: the red words carry the danger, and no press reads as
+            // reassurance.
+            backgroundColor: pressed ? t.color.dangerWash : 'transparent',
+          },
+        ]}
+      >
+        {/* A destructive row: the label in danger, no chevron, the first
+            and only row of its cell. */}
+        <View style={groupedRowBody(t, true)}>
+          <Text style={[t.type.body, { color: t.color.danger }]}>
+            {DELETE_COPY.signOut}
+          </Text>
+        </View>
+      </Pressable>
+
+      {confirmingSignOut ? (
+        <View
+          style={[
+            styles.deleteConfirm,
+            {
+              marginHorizontal: t.layout.gutter,
+              backgroundColor: t.color.paperLayer,
+            },
+          ]}
+        >
+          <Text style={[t.type.compactBody, { color: t.color.inkBody }]}>
+            {DELETE_COPY.signOutConfirm}
+          </Text>
+          {deleteLockOn === true ? (
+            <>
+              <Text
+                style={[t.type.body, styles.deletePrompt, { color: t.color.inkBody }]}
+                testID="profile-delete-code-prompt"
+              >
+                {DELETE_COPY.deleteCodePrompt}
+              </Text>
+              <PinPad
+                value={deleteCode}
+                onChange={next => {
+                  setSignOutError(null);
+                  setDeleteCode(next);
+                }}
+                onSubmit={() => void confirmSignOut()}
+                disabled={signingOut}
+                submitLabel={DELETE_COPY.confirmSignOut}
+              />
+            </>
+          ) : null}
+          <View style={[styles.deleteActions, { gap: t.space.s4 }]}>
+            <TextAction
+              label={DELETE_COPY.keepSignedIn}
+              onPress={() => {
+                setConfirmingSignOut(false);
+                setSignOutError(null);
+                setCrewBlock(null);
+              }}
+              disabled={signingOut}
+              testID="profile-keep-signed-in"
+            />
+            {/* Not the same word as the control that opened this panel: a
+                confirmation has to name its consequence. */}
+            <OutlineButton
+              label={DELETE_COPY.confirmSignOut}
+              tone="danger"
+              size="compact"
+              onPress={() => void confirmSignOut()}
+              disabled={!!confirmDisabled}
+              testID="profile-sign-out-confirm"
+            />
+          </View>
+          {signOutError ? (
+            <InlineError
+              message={signOutError}
+              testID="sign-out-error"
+              // A sheet on the confirm panel.
+              surface={t.color.paperSheet}
+            />
+          ) : null}
+          {crewBlock !== null ? (
+            <MachineDeletionPanel
+              serverCount={crewBlock.serverCount}
+              lockOn={deleteLockOn === true}
+              refusals={crewBlock.refusals}
+              onAllDisconnected={() => setSignOutError(null)}
+            />
+          ) : null}
+        </View>
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * The person's own profile, first on the Settings root: their photo or
+ * initials, and their name or "Add a name". One control that opens the
+ * profile, spoken as what it shows.
+ *
+ * It shows no username. The decoy carries the person's name, photo and ID
+ * but no username row, so a username here would make the real root and the
+ * decoy root differ; the card reads nothing beyond the profile it is given.
+ */
+function ProfileCard({
+  profile,
+  onPress,
+}: {
+  profile: db.ProfileRow;
+  onPress: () => void;
+}) {
+  const t = useTheme();
+  const hasName = profile.displayName !== '';
+  const name = hasName ? profile.displayName : COPY.profileNoName;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={name}
+      accessibilityHint={COPY.profileHint}
+      testID="settings-profile-card"
+      onPress={onPress}
+      style={({ pressed }) => [
+        groupedRow(t),
+        {
+          // As tall as a row of the chat list, which holds the same circle.
+          minHeight: t.layout.chatRowHeight,
+          paddingVertical: t.space.s5,
+          paddingRight: t.space.s6,
+          backgroundColor: pressed ? t.color.paperInset : 'transparent',
+        },
+      ]}
+    >
+      <Avatar
+        peerId={profile.userId}
+        displayName={profile.displayName}
+        photoB64={profile.avatarB64}
+        size={t.layout.avatar.row}
+      />
+      <View style={[styles.profileCardText, { paddingHorizontal: t.space.s5 }]}>
+        <Text
+          numberOfLines={2}
+          style={[
+            t.type.rowTitle,
+            { color: hasName ? t.color.inkStrong : t.color.inkMuted },
+          ]}
+        >
+          {name}
+        </Text>
+      </View>
+      <Icon
+        name="chevron-forward"
+        size={t.layout.icon.chevron}
+        color={t.color.inkMuted}
+      />
+    </Pressable>
+  );
+}
+
+/**
+ * A section's name: the group heading above its cell, in the sentence case
+ * its words already have, offered to the screen reader's headings navigation.
+ */
+function SectionHeading({
+  label,
+  marginTop,
+}: {
+  label: string;
+  marginTop: number;
+}) {
   const t = useTheme();
   return (
-    <View
-      style={{
-        marginLeft: t.layout.gutter,
-        height: t.hairline,
-        backgroundColor: t.color.lineSoft,
-      }}
-    />
+    <Text
+      accessible
+      accessibilityRole="header"
+      style={[groupedHeading(t), { marginTop }]}
+    >
+      {label}
+    </Text>
   );
 }
 
@@ -1962,24 +2699,9 @@ function StepLink({
 }) {
   const t = useTheme();
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      testID={testID}
-      onPress={onPress}
-      style={({ pressed }) => [
-        styles.cancel,
-        {
-          minHeight: t.layout.touchTarget,
-          borderRadius: t.radius.button,
-          backgroundColor: pressed ? t.color.pineWash : 'transparent',
-        },
-      ]}
-    >
-      <Text style={[t.type.buttonCompact, { color: t.color.pine }]}>
-        {label}
-      </Text>
-    </Pressable>
+    <View style={{ marginTop: t.space.s6 }}>
+      <TextAction label={label} testID={testID} onPress={onPress} />
+    </View>
   );
 }
 
@@ -2001,47 +2723,26 @@ function DoneLink({ onPress }: { onPress: () => void }) {
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  content: { paddingBottom: 48, alignItems: 'center' },
+  content: { alignItems: 'center' },
   /** Full width until contentMax caps it — the Register/Profile pattern. */
   column: { width: '100%' },
-  sheet: {},
-  menuRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: 10,
-  },
-  menuRowText: { flex: 1, paddingRight: 12 },
-  menuRowDetail: { marginTop: 2 },
-  categoryLead: { marginBottom: 8 },
-  categoryNote: { marginBottom: 16 },
-  detailStart: { marginTop: 24 },
-  lockStatus: { paddingHorizontal: 10, paddingTop: 10 },
-  lockStatusLoading: { paddingHorizontal: 6, paddingBottom: 10 },
+  menuRowText: { flex: 1 },
+  /** A row's glyph, centred on its tile. */
+  menuRowTile: { alignItems: 'center', justifyContent: 'center' },
+  /** The current choice at the right of a row: never wider than half of it. */
+  menuRowValue: { flexShrink: 1, maxWidth: '50%' },
+  profileCardText: { flex: 1 },
+  /** Delete account's question, hung under its row inside the sheet, with no
+   * rule at its side, as no other confirmation has one. */
+  deleteConfirm: { padding: 12, marginBottom: 12 },
+  deletePrompt: { marginTop: 12, marginBottom: 8, textAlign: 'center' },
+  deleteActions: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 8 },
   pinFlow: { marginTop: 16, alignItems: 'center' },
-  /** The section-level ⓘ under a sheet (the screenshot truth). */
-  sectionInfo: { marginTop: 10 },
-  /** The unactionable "needs App Lock" status under the Field Mode row —
-   * inside the sheet, aligned with ChoiceRow's own horizontal padding. */
-  // marginTop is the house spacing for a line hung under a row's content
-  // (`sectionInfo` below); without it this sits flush against the ⓘ that
-  // ends the ChoiceRow.
-  needsLock: { paddingHorizontal: 16, paddingBottom: 10, marginTop: 10 },
-  /** A note hung under a MenuRow inside a sheet (Lock now's cost). Aligned
-   * with ChoiceRow's own horizontal padding, like `needsLock` above — the
-   * two are the same idiom and must not drift apart. */
-  rowNote: { paddingHorizontal: 16, paddingBottom: 10, marginTop: 2 },
   prompt: { marginBottom: 16, textAlign: 'center' },
   explain: { marginTop: 12, marginBottom: 24 },
   /** One paragraph of the loss page. The same rhythm as `explain` above,
    * split per line because these are four separate claims and reading them
    * as one block hides that. */
   lossLine: { marginTop: 16 },
-  versionLine: { marginTop: 12, textAlign: 'center' },
-  cancel: {
-    marginTop: 16,
-    paddingHorizontal: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+  versionLine: { textAlign: 'center' },
 });

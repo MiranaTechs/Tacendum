@@ -63,6 +63,9 @@ const KEYS = {
   kyberPrekey: { keyId: 1, pub: 'S1lC', sig: 'S1NJRw==' },
   oneTimePrekeys: [{ keyId: 3, pub: 'T1RQ' }],
 };
+/** What the set-up screen states when its consent box is ticked: every
+ * case below that starts from no profile is a set-up. */
+const SET_UP = { consented: true } as const;
 const PROFILE = {
   userId: 'OLD-USER-ULID',
   registrationId: 4242,
@@ -117,7 +120,7 @@ test('an identity with no profile is RECOVERED, never reset', async () => {
   dbM.loadProfile!.mockResolvedValue(null);
   apiM.apiAuth!.mockResolvedValue({ userId: 'SAME-USER-ULID', authToken: 'tok' });
 
-  const profile = await createOrRestoreAccount();
+  const profile = await createOrRestoreAccount(SET_UP);
 
   expect(crypto.resetProtocolState).not.toHaveBeenCalled();
   expect(crypto.generateAndStoreKeys).not.toHaveBeenCalled();
@@ -132,7 +135,7 @@ test('the existing bundle is re-uploaded — the repair for the lost-upload cras
   crypto.hasIdentity.mockResolvedValue(true);
   dbM.loadProfile!.mockResolvedValue(null);
 
-  await createOrRestoreAccount();
+  await createOrRestoreAccount(SET_UP);
 
   expect(apiM.apiUploadKeys).toHaveBeenCalledWith(
     'tok',
@@ -148,7 +151,7 @@ test('the token is persisted only AFTER the upload lands', async () => {
   dbM.loadProfile!.mockResolvedValue(null);
   apiM.apiUploadKeys!.mockRejectedValue(new Error('network died'));
 
-  await expect(createOrRestoreAccount()).rejects.toThrow('network died');
+  await expect(createOrRestoreAccount(SET_UP)).rejects.toThrow('network died');
 
   expect(crypto.__keychain.has('authToken')).toBe(false);
   expect(dbM.saveProfile).not.toHaveBeenCalled();
@@ -173,7 +176,7 @@ test('a genuinely fresh install still mints', async () => {
   dbM.loadProfile!.mockResolvedValue(null);
   apiM.apiAuth!.mockResolvedValue({ userId: 'NEW-USER-ULID', authToken: 'tok' });
 
-  const profile = await createOrRestoreAccount();
+  const profile = await createOrRestoreAccount(SET_UP);
 
   expect(crypto.generateAndStoreKeys).toHaveBeenCalled();
   expect(crypto.existingKeysForUpload).not.toHaveBeenCalled();
@@ -188,13 +191,13 @@ test('new native call ownership is established after profile/auth persistence an
     expect(crypto.__keychain.get('authToken')).toBe('tok');
     expect(dbM.saveProfile).toHaveBeenCalledWith(expect.objectContaining({ userId: id }));
   });
-  await createOrRestoreAccount();
+  await createOrRestoreAccount(SET_UP);
   expect(nativeCall.setAccountOwner).toHaveBeenCalledTimes(1);
 });
 
 test('setup cannot report success when native account adoption fails', async () => {
   jest.mocked(nativeCall.setAccountOwner).mockRejectedValueOnce(new Error('owner could not be stored'));
-  await expect(createOrRestoreAccount()).rejects.toThrow('owner could not be stored');
+  await expect(createOrRestoreAccount(SET_UP)).rejects.toThrow('owner could not be stored');
   expect(dbM.saveProfile).toHaveBeenCalled();
 });
 
@@ -219,7 +222,7 @@ test('duress beginning during registration stops before the next packet or profi
     session.setMode('duress');
     return { challenge: 'Q0g=', expiresAt: 0 };
   });
-  await expect(createOrRestoreAccount()).rejects.toThrow(/offline/i);
+  await expect(createOrRestoreAccount(SET_UP)).rejects.toThrow(/offline/i);
   expect(apiM.apiAuth).not.toHaveBeenCalled();
   expect(dbM.saveProfile).not.toHaveBeenCalled();
   expect(crypto.__keychain.has('authToken')).toBe(false);

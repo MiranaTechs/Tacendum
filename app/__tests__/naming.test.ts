@@ -76,9 +76,11 @@ import {
   isNamingSettled,
   namingNudgeDue,
   normalizeName,
+  saveSetUpProfile,
   skipNaming,
   submitName,
 } from '../src/naming';
+import { NAMING_COPY } from '../src/namingCopy';
 import { personName, shortId } from '../src/person';
 import { session } from '../src/session';
 
@@ -123,18 +125,35 @@ function fakeProfileKv(name: string, seed: Record<string, string>) {
   const kv = new Map(Object.entries(seed));
   const file = sqlite.instances.get(name)!;
   const base = file.execute.getMockImplementation()!;
+  // A transaction's writes land only at its COMMIT, and a ROLLBACK drops
+  // them, as SQLite's do; its own reads see them before that.
+  let open: Map<string, string> | null = null;
+  const visible = () => (open ? new Map([...kv, ...open]) : kv);
   file.execute.mockImplementation((sql: unknown, params?: unknown[]) => {
     const s = String(sql);
     const p = (params ?? []) as string[];
+    if (s === 'BEGIN IMMEDIATE') {
+      open = new Map();
+      return { rows: [] };
+    }
+    if (s === 'COMMIT') {
+      for (const [key, value] of open ?? []) kv.set(key, value);
+      open = null;
+      return { rows: [] };
+    }
+    if (s === 'ROLLBACK') {
+      open = null;
+      return { rows: [] };
+    }
     if (s.includes('INSERT OR REPLACE INTO profile')) {
-      kv.set(p[0]!, p[1]!);
+      (open ?? kv).set(p[0]!, p[1]!);
       return { rows: [] };
     }
     if (s.includes('SELECT key, value FROM profile')) {
-      return { rows: [...kv].map(([key, value]) => ({ key, value })) };
+      return { rows: [...visible()].map(([key, value]) => ({ key, value })) };
     }
     if (s.includes('SELECT value FROM profile WHERE key = ?')) {
-      const value = kv.get(p[0]!);
+      const value = visible().get(p[0]!);
       return { rows: value === undefined ? [] : [{ value }] };
     }
     if (s.includes("DELETE FROM profile WHERE key = 'phone'")) {
@@ -173,6 +192,19 @@ afterEach(async () => {
   session.setMode('real');
   db.setWorkspace('real');
   jest.restoreAllMocks();
+});
+
+describe('the naming copy deck', () => {
+  test('never says the word the display layer must not say', () => {
+    expect(JSON.stringify(NAMING_COPY).toLowerCase()).not.toContain('username');
+  });
+
+  test('the nudge says what people see today in plain words', () => {
+    expect(NAMING_COPY.nudgeBody).toBe(
+      'Right now people you chat with see the last characters of your Tacendum ID. A name is friendlier, and it stays between you and them.',
+    );
+    expect(NAMING_COPY.nudgeBody).not.toMatch(/tail/);
+  });
 });
 
 describe('normalizeName: the 40-unit bound cuts on a code-point boundary', () => {
@@ -287,6 +319,228 @@ describe('a real session', () => {
       expect({ [name]: fn.mock.calls.length }).toEqual({ [name]: 0 });
     }
     expect(ws.calls.start).not.toHaveBeenCalled();
+    expect(ws.calls.send).not.toHaveBeenCalled();
+  });
+});
+
+describe('the name and photo chosen at set-up', () => {
+  let kv: Map<string, string>;
+  beforeEach(async () => {
+    await db.initDb();
+    kv = fakeProfileKv('tacendum.sqlite', FRESH);
+  });
+
+  /** The statements set-up ran against the profile, in order. */
+  const profileStatements = () =>
+    sqlite.instances
+      .get('tacendum.sqlite')!
+      .execute.mock.calls.map(
+        c => [String(c[0]), (c[1] as string[] | undefined)?.[0]] as [string, string | undefined],
+      )
+      .filter(
+        ([sql]) =>
+          sql === 'BEGIN IMMEDIATE' ||
+          sql === 'COMMIT' ||
+          sql === 'ROLLBACK' ||
+          sql.includes('INSERT OR REPLACE INTO profile'),
+      )
+      .map(([sql, key]) => (sql.startsWith('INSERT') ? key : sql));
+
+  test('a typed name is saved with its version and the settled reminder in one transaction', async () => {
+    const save = jest.spyOn(messaging, 'saveProfile');
+    const created = (await db.loadProfile())!;
+    const saved = await saveSetUpProfile(created, ' Ada ', '');
+    expect(save).not.toHaveBeenCalled();
+    expect(saved.displayName).toBe('Ada');
+    expect(saved.profileVersion).toBeGreaterThan(0);
+    expect(profileStatements()).toEqual([
+      'BEGIN IMMEDIATE',
+      'displayName',
+      'about',
+      'avatarB64',
+      'profileVersion',
+      'namingSettled',
+      'COMMIT',
+    ]);
+    expect((await db.loadProfile())!.displayName).toBe('Ada');
+    expect(await isNamingSettled()).toBe(true);
+  });
+
+  test('an empty name is recorded exactly as Not now: no card, version 0, reminder settled', async () => {
+    const save = jest.spyOn(messaging, 'saveProfile');
+    const created = (await db.loadProfile())!;
+    const saved = await saveSetUpProfile(created, '', '');
+    expect(save).not.toHaveBeenCalled();
+    expect(saved).toEqual(created);
+    const after = (await db.loadProfile())!;
+    expect(after.profileVersion).toBe(0);
+    expect(after.displayName).toBe('');
+    expect(await isNamingSettled()).toBe(true);
+  });
+
+  test('a name that sanitizes to nothing counts as empty', async () => {
+    const created = (await db.loadProfile())!;
+    await saveSetUpProfile(created, ' \u202E \u200B ', '');
+    expect(profileStatements()).toEqual(['namingSettled']);
+    expect(await isNamingSettled()).toBe(true);
+  });
+
+  test('a photo with a name is saved in the same card', async () => {
+    const created = (await db.loadProfile())!;
+    const saved = await saveSetUpProfile(created, 'Ada', 'QUJD');
+    expect(saved.avatarB64).toBe('QUJD');
+    expect(saved.displayName).toBe('Ada');
+    expect(kv.get('avatarB64')).toBe('QUJD');
+    expect(profileStatements().filter(s => s === 'BEGIN IMMEDIATE')).toHaveLength(1);
+    expect(await isNamingSettled()).toBe(true);
+  });
+
+  test('a photo without a name is saved, and the empty name is settled as Not now, together', async () => {
+    const created = (await db.loadProfile())!;
+    const saved = await saveSetUpProfile(created, '', 'QUJD');
+    expect(saved.avatarB64).toBe('QUJD');
+    expect(saved.displayName).toBe('');
+    expect(profileStatements()).toEqual([
+      'BEGIN IMMEDIATE',
+      'displayName',
+      'about',
+      'avatarB64',
+      'profileVersion',
+      'namingSettled',
+      'COMMIT',
+    ]);
+    expect(await isNamingSettled()).toBe(true);
+  });
+
+  test('a name already on the profile is kept when nothing is typed', async () => {
+    const named = { ...(await db.loadProfile())!, displayName: 'Ada' };
+    await saveSetUpProfile(named, '', 'QUJD');
+    expect(kv.get('displayName')).toBe('Ada');
+    expect(kv.get('avatarB64')).toBe('QUJD');
+  });
+
+  // Five writes, the read that checks them, then the commit.
+  test.each([1, 2, 3, 4, 5, 6, 7])(
+    'a statement that fails at step %i of the transaction stores nothing: no name, no photo, no version, no reminder answer',
+    async failAt => {
+      const created = (await db.loadProfile())!;
+      const before = new Map(kv);
+      const file = sqlite.instances.get('tacendum.sqlite')!;
+      const run = file.execute.getMockImplementation()!;
+      let step = 0;
+      let inTransaction = false;
+      file.execute.mockImplementation((sql: unknown, params?: unknown[]) => {
+        const s = String(sql);
+        if (s === 'BEGIN IMMEDIATE') inTransaction = true;
+        else if (inTransaction && s !== 'ROLLBACK') {
+          step += 1;
+          if (step === failAt) throw new Error('disk');
+        }
+        if (s === 'COMMIT' || s === 'ROLLBACK') inTransaction = false;
+        return run(sql, params);
+      });
+      await expect(saveSetUpProfile(created, 'Ada', 'QUJD')).rejects.toThrow('disk');
+      expect(new Map(kv)).toEqual(before);
+      expect(await isNamingSettled()).toBe(false);
+      expect(namingNudgeDue((await db.loadProfile())!, await isNamingSettled())).toBe(true);
+    },
+  );
+
+  /** Make the profile reads that `when` picks fail, while the save runs. */
+  function failProfileReads(when: (state: { written: boolean; committed: boolean }) => boolean) {
+    const file = sqlite.instances.get('tacendum.sqlite')!;
+    const run = file.execute.getMockImplementation()!;
+    const state = { written: false, committed: false, saving: true };
+    file.execute.mockImplementation((sql: unknown, params?: unknown[]) => {
+      const s = String(sql);
+      if (s.includes('INSERT OR REPLACE INTO profile') && (params as string[])[0] === 'namingSettled') {
+        state.written = true;
+      }
+      if (s === 'COMMIT') state.committed = true;
+      if (state.saving && s.includes('SELECT key, value FROM profile') && when(state)) {
+        throw new Error('read failed');
+      }
+      return run(sql, params);
+    });
+    return () => {
+      state.saving = false;
+    };
+  }
+
+  test('a read that fails after the card is written stores nothing, and the save says so', async () => {
+    const created = (await db.loadProfile())!;
+    const before = new Map(kv);
+    const done = failProfileReads(({ written }) => written);
+    await expect(saveSetUpProfile(created, 'Ada', 'QUJD')).rejects.toThrow('read failed');
+    done();
+    expect(new Map(kv)).toEqual(before);
+    expect(await isNamingSettled()).toBe(false);
+    expect(namingNudgeDue((await db.loadProfile())!, await isNamingSettled())).toBe(true);
+  });
+
+  test('a card that does not read back as it was written is rolled back and not handed on as saved', async () => {
+    const created = (await db.loadProfile())!;
+    const before = new Map(kv);
+    const file = sqlite.instances.get('tacendum.sqlite')!;
+    const run = file.execute.getMockImplementation()!;
+    file.execute.mockImplementation((sql: unknown, params?: unknown[]) => {
+      const p = params as string[] | undefined;
+      if (String(sql).includes('INSERT OR REPLACE INTO profile') && p?.[0] === 'avatarB64') {
+        return run(sql, ['avatarB64', 'T1RIRVI=']);
+      }
+      return run(sql, params);
+    });
+    await expect(saveSetUpProfile(created, 'Ada', 'QUJD')).rejects.toThrow('profile_not_saved');
+    expect(new Map(kv)).toEqual(before);
+    expect(await isNamingSettled()).toBe(false);
+  });
+
+  test('a workspace with no account in it keeps no card and no reminder answer', async () => {
+    const created = (await db.loadProfile())!;
+    kv.delete('userId');
+    const before = new Map(kv);
+    await expect(saveSetUpProfile(created, 'Ada', 'QUJD')).rejects.toThrow('profile_not_saved');
+    expect(new Map(kv)).toEqual(before);
+    expect(await isNamingSettled()).toBe(false);
+  });
+
+  test('nothing is read after the commit: the save hands back what it stored, checked before the commit', async () => {
+    const created = (await db.loadProfile())!;
+    const done = failProfileReads(({ committed }) => committed);
+    const saved = await saveSetUpProfile(created, 'Ada', 'QUJD');
+    done();
+    expect(saved).toMatchObject({
+      userId: USER_ID,
+      registrationId: 7,
+      displayName: 'Ada',
+      about: '',
+      avatarB64: 'QUJD',
+    });
+    expect(saved).toEqual(await db.loadProfile());
+    expect(await isNamingSettled()).toBe(true);
+  });
+
+  test('a profile that cannot be read back after the save is not handed on as saved', async () => {
+    const created = (await db.loadProfile())!;
+    jest.spyOn(db, 'saveSetUpProfileCard').mockResolvedValueOnce(null);
+    await expect(saveSetUpProfile(created, 'Ada', '')).rejects.toThrow('profile_not_saved');
+  });
+
+  test('a session that has ended writes nothing', async () => {
+    const created = (await db.loadProfile())!;
+    const before = new Map(kv);
+    await expect(saveSetUpProfile(created, 'Ada', 'QUJD', () => false)).rejects.toThrow();
+    expect(profileStatements()).toEqual([]);
+    expect(new Map(kv)).toEqual(before);
+  });
+
+  test('set-up reaches no REST endpoint and sends no frame', async () => {
+    const created = (await db.loadProfile())!;
+    await saveSetUpProfile(created, 'Ada', 'QUJD');
+    await flush();
+    for (const [name, fn] of Object.entries(api)) {
+      expect({ [name]: fn.mock.calls.length }).toEqual({ [name]: 0 });
+    }
     expect(ws.calls.send).not.toHaveBeenCalled();
   });
 });

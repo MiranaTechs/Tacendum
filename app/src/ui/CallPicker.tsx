@@ -1,8 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { CALL_CAP_COPY } from '../screens/GroupCallScreen';
-import { tileName } from './CallTile';
+import { Avatar } from './Avatar';
+import { tileName, UNNAMED } from './CallTile';
 import { useTheme, type Theme } from '../theme';
+import { Icon } from './Icon';
 import { InfoDisclosure } from './InfoDisclosure';
 import { PrimaryButton, TextAction } from './primitives';
 
@@ -32,13 +34,8 @@ export const CALL_PICKER_COPY = {
   aboutLabel: 'Why a call is smaller than a group',
   aboutLines: [
     CALL_CAP_COPY,
-    // Rule 22: what the UI says is what the design does. A mesh is N(N−1)/2
-    // connections carried by the devices themselves, and saying so is the
-    // honest version of "for technical reasons".
-    'A call connects every device to every other device directly, so each ' +
-      'one carries every other person. That is what keeps a call end-to-end ' +
-      'encrypted with no server in the middle, and it is also why the number ' +
-      'is small.',
+    'Each person’s device handles a separate connection for everyone else in the call. ' +
+      'That’s why calls have a limit. Calls are end-to-end encrypted, even when they use a relay.',
   ],
   start: 'Start call',
   cancel: 'Cancel',
@@ -107,7 +104,7 @@ export function CallPicker({
       </Text>
 
       <ScrollView style={{ maxHeight }} keyboardShouldPersistTaps="handled">
-        {candidates.map(c => {
+        {candidates.map((c, index) => {
           const on = picked.includes(c.peerId);
           // ONE NAME, ONE RULE, applied where it renders: a picker row is a
           // call surface, and the design forbids a call surface from ever showing an
@@ -153,29 +150,32 @@ export function CallPicker({
                       ? t.color.pine
                       : disabled
                         ? t.color.lineSoft
-                        : t.color.lineStrong,
+                        : t.color.lineField,
                     backgroundColor: on ? t.color.pine : 'transparent',
                   },
                 ]}
               >
+                {on ? <Icon name="checkmark" size={15} color={t.color.onPine} /> : null}
+              </View>
+              {/* The person's circle: their initials, or "?" for someone
+                  with no name, never characters of the ID. */}
+              <Avatar
+                peerId={c.peerId}
+                displayName={shown}
+                {...(shown === UNNAMED ? { monogramOverride: '?' } : {})}
+                size={t.layout.avatar.person}
+              />
+              <View style={[styles.name, index > 0 && styles.nameBelow]}>
                 <Text
-                  allowFontScaling={false}
-                  accessibilityElementsHidden
-                  importantForAccessibility="no"
-                  style={{ color: t.color.onPine, fontSize: 13 }}
+                  numberOfLines={1}
+                  style={[
+                    t.type.body,
+                    { color: disabled ? t.color.inkMuted : t.color.inkBody },
+                  ]}
                 >
-                  {on ? '✓' : ''}
+                  {shown}
                 </Text>
               </View>
-              <Text
-                numberOfLines={1}
-                style={[
-                  t.type.body,
-                  { color: disabled ? t.color.inkMuted : t.color.inkBody, flexShrink: 1 },
-                ]}
-              >
-                {shown}
-              </Text>
             </Pressable>
           );
         })}
@@ -225,12 +225,20 @@ function makeStyles(t: Theme) {
     },
     row: { flexDirection: 'row', alignItems: 'center', gap: t.space.s5 },
     box: {
-      width: 22,
-      height: 22,
-      borderRadius: 6,
+      width: t.layout.checkbox,
+      height: t.layout.checkbox,
+      borderRadius: t.radius.checkbox,
       borderWidth: 1,
       alignItems: 'center',
       justifyContent: 'center',
+    },
+    /** The name's box, the row's full height, so a line on its top edge
+     * starts at the name's left edge. */
+    name: { flex: 1, alignSelf: 'stretch', justifyContent: 'center' },
+    /** The hairline between rows. */
+    nameBelow: {
+      borderTopWidth: t.hairline,
+      borderTopColor: t.color.lineSoft,
     },
   });
 }

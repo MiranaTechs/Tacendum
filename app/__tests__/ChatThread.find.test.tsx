@@ -1,5 +1,5 @@
 /**
- * Find in this room.
+ * Find in this chat.
  *
  * The hole this closes was the top row of the gap matrix: a messenger whose
  * whole history lives on one device, with no way to find a message in it.
@@ -41,11 +41,14 @@ import {
   Text,
   TextInput,
 } from 'react-native';
-import Svg from 'react-native-svg';
+import Svg, { Path } from 'react-native-svg';
+import { ionicons } from '../src/ui/ionicons';
 import * as db from '../src/db';
 import { messaging } from '../src/messaging';
 import { ChatThreadScreen } from '../src/screens/ChatThreadScreen';
 import { themeTokens } from '../src/theme';
+import { Icon } from '../src/ui/Icon';
+import { searchField, searchGlyph, searchInput } from '../src/ui/recipes';
 import {
   FIND_DEBOUNCE_MS,
   FIND_LIMIT,
@@ -356,18 +359,13 @@ test('the magnifier sits before the call glyphs and does not scale', async () =>
   const tree = await renderThread();
   const control = byId(tree, 'thread-find').find(n => n.props.onPress);
   expect(control).toBeDefined();
-  expect(control!.props.accessibilityLabel).toBe('Find in this room');
+  expect(control!.props.accessibilityLabel).toBe('Find in this chat');
 
-  // DRAWN, at a fixed size — house line art like the call glyphs beside it,
-  // not a character in the mono face. `⌕` (U+2315) is absent from Roboto
-  // Mono, so a typographic magnifier is a tofu box on any device whose
-  // fallback chain misses it, and no jest run can see that. A fixed
-  // width/height gives a stronger scaling guarantee than
-  // `allowFontScaling={false}`: a drawing has no font to scale with.
   const art = control!.findAllByType(Svg);
   expect(art).toHaveLength(1);
-  expect(art[0]!.props.width).toBe(22);
-  expect(art[0]!.props.height).toBe(22);
+  expect(art[0]!.findByType(Path).props.d).toBe(ionicons['search-outline']);
+  expect(art[0]!.props.width).toBe(themeTokens().layout.icon.header);
+  expect(art[0]!.props.height).toBe(themeTokens().layout.icon.header);
   expect(art[0]!.props.accessibilityElementsHidden).toBe(true);
   expect(control!.findAllByType(Text)).toHaveLength(0);
 
@@ -436,6 +434,15 @@ test('pressing it swaps the whole header for the find bar, dressed for this them
   // glyphs go with it, so there are never two rows of chrome.
   expect(has(tree, 'thread-back')).toBe(false);
   expect(has(tree, 'start-call-audio')).toBe(false);
+
+  for (const [id, name] of [
+    ['thread-find-next', 'arrow-up'],
+    ['thread-find-previous', 'arrow-down'],
+  ] as const) {
+    const stepper = byId(tree, id).find(n => n.props.onPress)!;
+    expect(stepper.findByType(Path).props.d).toBe(ionicons[name]);
+    expect(stepper.findAllByType(Text)).toHaveLength(0);
+  }
 
   const t = themeTokens();
   const input = field(tree).props;
@@ -708,5 +715,16 @@ test('Android’s Back closes find before it leaves the conversation', async () 
   // before — one case added to the existing handler, never a fourth one.
   expect(await pressBack()).toBe(false);
 
+  await ReactTestRenderer.act(() => tree.unmount());
+});
+
+test('find draws the shared search box, glyph and input role', async () => {
+  const t = themeTokens();
+  const tree = await renderThread();
+  await press(tree, 'thread-find');
+  const box = tree.root.findByProps({ testID: 'thread-find-search-box' });
+  expect(StyleSheet.flatten(box.props.style)).toMatchObject(searchField(t));
+  expect(box.findByType(Icon).props).toMatchObject(searchGlyph(t));
+  expect(StyleSheet.flatten(field(tree).props.style)).toMatchObject(searchInput(t));
   await ReactTestRenderer.act(() => tree.unmount());
 });

@@ -35,11 +35,17 @@ export function AgentBadge({
       {...(testID ? { testID } : {})}
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
+      // One line, always: a larger text size shrinks it to fit before it
+      // would cut a word.
       numberOfLines={1}
+      adjustsFontSizeToFit
+      minimumFontScale={0.7}
       style={[
         t.type.utilityLabel,
         styles.badge,
         {
+          paddingHorizontal: t.space.s3,
+          paddingVertical: t.space.s1,
           color: t.color.inkBody,
           borderColor: t.color.lineStrong,
           borderRadius: t.radius.small,
@@ -54,8 +60,6 @@ export function AgentBadge({
 const styles = StyleSheet.create({
   badge: {
     borderWidth: 1,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
     alignSelf: 'center',
     flexShrink: 0,
   },

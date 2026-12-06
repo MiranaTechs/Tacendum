@@ -633,13 +633,13 @@ export function groupDeliveryNotice(state: {
 export function groupSafetySkipBanner(names: string[]): string | null {
   if (names.length === 0) return null;
   if (names.length === 1) {
-    return `${names[0]}’s safety number changed. They are not receiving messages in this room until you review it.`;
+    return `${names[0]}’s safety number changed. They are not receiving messages in this group until you review it.`;
   }
   const list =
     names.length === 2
       ? `${names[0]} and ${names[1]}`
       : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
-  return `${list}’s safety numbers changed. They are not receiving messages in this room until you review them.`;
+  return `${list}’s safety numbers changed. They are not receiving messages in this group until you review them.`;
 }
 
 type Listener = () => void;
@@ -812,6 +812,12 @@ class MessagingService {
    * partial state survives a relaunch, then reconciled by the boot re-publish.
    */
   private blockedMirrorDirty = false;
+  /**
+   * start() could not read the blocked list, so `blockedPeers` is not the
+   * whole list. Nothing is published from it until a later start() reads the
+   * list: the mirror keeps the last list a good read published.
+   */
+  private blockedListUnread = false;
   /** Bounded attachment-download machinery (see MAX_CONCURRENT_DOWNLOADS). */
   private downloadQueue: Array<{ key: string; run: () => Promise<void> }> = [];
   private downloadKeys = new Set<string>();
@@ -1329,6 +1335,7 @@ class MessagingService {
     // towards. Its OWN try/catch, not the one above: a pre-migration file that
     // throws on listIdentityChanged must not also skip the block seed, or a
     // failure in the less serious feature would silently disable this one.
+    this.blockedListUnread = false;
     try {
       const blocked = await db.listBlockedPeers();
       if (this.stale(gen)) return;
@@ -1336,7 +1343,9 @@ class MessagingService {
         this.blockedPeers.add(id);
       }
     } catch {
-      // Same posture: never fail boot over it.
+      // Same posture: never fail boot over it. But an unread list is not an
+      // empty one, so nothing is published from this set (publishBlocked).
+      this.blockedListUnread = true;
     }
     // The recorded AI agents, seeded before the socket opens for the block
     // seed's reason, in their own try: a store that cannot answer leaves the
@@ -1932,7 +1941,16 @@ class MessagingService {
    * socket's life.
    */
   async blockPeer(peerUserId: string): Promise<void> {
+    // A block belongs to the workspace it was made in. In the decoy it changes
+    // the decoy's own table, screens and in-app gate, and nothing else: the
+    // mirror is the real workspace's list, so the decoy never writes it or its
+    // dirty marker. And a block still being written when the phone locks
+    // changes nothing in the workspace that opens next.
+    const decoy = session.mode === 'duress';
+    const sameSession = session.captureIdentity();
+    const gen = this.generation;
     await db.blockPeer(peerUserId, Date.now());
+    if (!sameSession() || this.stale(gen)) return;
     this.blockedPeers.add(peerUserId);
     await this.pruneInflight();
     // The notification extension reads a FILE, not this Set and not the
@@ -1945,16 +1963,20 @@ class MessagingService {
     // block is never rolled back (it IS enforced here); reconcile records
     // whether suppression reached the extension so the UI can surface it via
     // `isBlockNotificationMirrorStale`.
-    await this.reconcileBlockedMirror();
+    if (!decoy && sameSession() && !this.stale(gen)) {
+      await this.reconcileBlockedMirror();
+    }
     this.notify();
   }
 
   /** Whether notification suppression for blocked peers has NOT yet
    * reached the extension's mirror — the UI's read, right after `blockPeer`
    * resolves, for surfacing partial enforcement. In-memory, seeded from the
-   * durable marker at start() and reconciled by every publish. */
+   * durable marker at start() and reconciled by every publish. Always false
+   * in the decoy, which never writes the mirror: what the real session still
+   * owes the mirror is not the decoy's to show. */
   isBlockNotificationMirrorStale(): boolean {
-    return this.blockedMirrorDirty;
+    return session.mode !== 'duress' && this.blockedMirrorDirty;
   }
 
   /**
@@ -1967,6 +1989,8 @@ class MessagingService {
    * throwing: the caller (reconcileBlockedMirror) records it durably instead.
    */
   private async publishBlocked(): Promise<boolean> {
+    // A set start() could not fill would shorten or empty the list.
+    if (this.blockedListUnread) return false;
     try {
       await publishBlockedPeers([...this.blockedPeers]);
       return true;
@@ -2048,7 +2072,12 @@ class MessagingService {
    */
   async pruneInflight(): Promise<void> {
     if (this.inflight.size === 0) return;
+    const sameSession = session.captureIdentity();
+    const gen = this.generation;
     const live = new Set((await db.listOutbox()).map(row => row.msgId));
+    // After a relock or an unlock during the read, the map belongs to the
+    // session open now and the read was of another outbox: delete nothing.
+    if (!sameSession() || this.stale(gen)) return;
     for (const msgId of [...this.inflight.keys()]) {
       if (!live.has(msgId)) this.inflight.delete(msgId);
     }
@@ -2066,8 +2095,19 @@ class MessagingService {
    * block, withheld by mayFetchFor while it stood, resumes downloading.
    */
   async unblockPeer(peerUserId: string): Promise<boolean> {
+    // Bound to its workspace exactly as blockPeer is. In the decoy it ends
+    // with the decoy's own table and in-app gate: no mirror, no marker, and
+    // not the pass below, which belongs to the real workspace.
+    const decoy = session.mode === 'duress';
+    const sameSession = session.captureIdentity();
+    const gen = this.generation;
     await db.unblockPeer(peerUserId);
+    if (!sameSession() || this.stale(gen)) return false;
     this.blockedPeers.delete(peerUserId);
+    if (decoy) {
+      this.notify();
+      return true;
+    }
     // Same reason as blockPeer, in the other direction: without this the
     // extension keeps silently swallowing notifications from someone who has
     // been unblocked, which reads as "messages from them never arrive". Routed
@@ -2086,6 +2126,15 @@ class MessagingService {
     this.notify();
     void this.reconcileLocalState();
     return mirrored;
+  }
+
+  /** The send fence as a question, for paths that must stop without throwing:
+   * false once the session, the generation or the sender has changed. */
+  private captureOwnership(): () => boolean {
+    const sameSession = session.captureIdentity();
+    const gen = this.generation;
+    const sender = this.selfUserId;
+    return () => sameSession() && !this.stale(gen) && this.selfUserId === sender;
   }
 
   private captureSendFence(): () => void {
@@ -2732,11 +2781,15 @@ class MessagingService {
     // sharing is announced once, by the `e`-less announcement leg.
     const isTranscript = envelope.tcm === 'grp.hist' && envelope.e !== undefined;
     const announce = envelope.tcm !== 'grp.del' && !isTranscript;
+    // Bound to the session and workspace this change starts in: after a relock
+    // or an unlock in any wait below, nothing more is read, written or sent.
+    const assertCurrent = this.captureSendFence();
 
     if (session.mode === 'duress') {
       // Apply and announce locally. Membership notices do not expire with messages.
       const proceed = opts.apply ? await opts.apply() : true;
       if (!proceed) return null;
+      assertCurrent();
       let echoed: string | null = null;
       if (announce) {
         await this.localEcho(groupId, body, previewFor(body) || null, async id => {
@@ -2756,7 +2809,9 @@ class MessagingService {
     // The slots are read ONCE, before the apply, and every decision below —
     // recipients, the brand-new-member test — is made on this snapshot: for
     // grp.del the apply is the purge, after which there is nothing to read.
+    assertCurrent();
     const slots = await db.listGroupMemberSlots(groupId);
+    assertCurrent();
     const fold = group
       ? foldRoster(group.ownerId, slots, ownerOnlyPolicy)
       : null;
@@ -2877,11 +2932,17 @@ class MessagingService {
     // THE APPLY — under the same serialisation as the inbound apply path, so
     // a roster frame arriving mid-action cannot interleave its load/persist
     // with ours. False means declined or stale: nothing announced, nothing
-    // sent, nothing written by this seam.
-    const proceed = opts.apply
-      ? await this.runGroupApply(opts.apply)
+    // sent, nothing written by this seam. Checked again when its turn comes,
+    // since it can wait behind other applies.
+    const apply = opts.apply;
+    const proceed = apply
+      ? await this.runGroupApply(() => {
+          assertCurrent();
+          return apply();
+        })
       : true;
     if (!proceed) return null;
+    assertCurrent();
 
     // Revocation closes the server edge first and
     // its courtesy announcement goes to the HUMAN audience only. Keep the
@@ -2965,6 +3026,7 @@ class MessagingService {
           notify: !isCarrierEnvelope(legBody),
         });
       } catch (err) {
+        assertCurrent();
         if (isIdentityChangeError(err)) {
           this.identityChanged.add(memberId);
           void db
@@ -3008,6 +3070,7 @@ class MessagingService {
     if (this.stale(gen)) throw new Error('messaging not started');
     const ts = Date.now();
     const localMsgId = `${selfId}.${await nextMsgId()}`;
+    assertCurrent();
     await db.enqueueOutgoingFanout(
       {
         msgId: localMsgId,
@@ -3028,11 +3091,14 @@ class MessagingService {
       },
       legs,
     );
+    assertCurrent();
     await db.aggregateFanoutStatus(localMsgId);
+    assertCurrent();
     if (skipped.length > 0) this.recordSkipped(groupId, skipped);
     if (announce) {
       await this.touchChatOrdered(groupId, ts, async () => previewFor(body));
     }
+    assertCurrent();
     this.notify();
     await this.flushPending();
     return { localMsgId, skipped, failed: failedNow };
@@ -3067,6 +3133,7 @@ class MessagingService {
   ): Promise<{ shared: number; announced: boolean }> {
     if (!this.selfUserId) throw new Error('messaging not started');
     const selfId = this.selfUserId;
+    const assertCurrent = this.captureSendFence();
     const group = await db.getGroup(groupId);
     if (!group) throw new Error('no such room');
     if (group.ownerId !== selfId) {
@@ -3098,7 +3165,9 @@ class MessagingService {
     ).reverse();
     if (entries.length === 0) return { shared: 0, announced: false };
 
+    assertCurrent();
     const seq = await db.reserveGroupSeq(groupId, 'writer');
+    assertCurrent();
     const announced = await this.fanOutMembership(groupId, {
       tcm: 'grp.hist',
       g: groupId,
@@ -3133,6 +3202,7 @@ class MessagingService {
 
     let shared = 0;
     for (const entry of entries) {
+      assertCurrent();
       // Recheck this session's recognized-agent set before sending each entry.
       if (this.recognisedAgentIds.has(newcomerId)) {
         throw new Error('history is not shared with an AI agent');
@@ -3205,24 +3275,31 @@ class MessagingService {
     about: string;
     avatarB64: string;
   }): Promise<db.ProfileRow | null> {
+    // The words were typed in the workspace open now. After a relock or an
+    // unlock during the read, they are written nowhere and nothing is shared.
+    const assertCurrent = this.captureSendFence();
     if (session.mode === 'duress') {
       // Decoy-local edit only: no version race matters, no share, no sync.
       // (The share path would fail silently anyway — this makes the seam
       // explicit rather than safe-by-accident.)
       const current = await db.loadProfile();
+      assertCurrent();
       const saved = await db.saveMyProfileCard({
         ...fields,
         version: (current?.profileVersion ?? 0) + 1,
       });
+      assertCurrent();
       this.notify();
       return saved;
     }
     const current = await db.loadProfile();
+    assertCurrent();
     // Versions must be strictly increasing or newest-wins breaks: two saves in
     // the same millisecond, or a clock moved backwards, would otherwise emit a
     // card that every peer ignores as stale.
     const version = Math.max(Date.now(), (current?.profileVersion ?? 0) + 1);
     const saved = await db.saveMyProfileCard({ ...fields, version });
+    assertCurrent();
     this.pendingAvatar = null; // re-uploaded lazily for the new version
     this.notify();
     // The decoy's copy of my own profile tracks the real one. Best-effort, and a silent no-op in a duress session.
@@ -3659,7 +3736,9 @@ class MessagingService {
     // written via onEnqueued (before any flush); reconcileLocalState replays
     // carrier rows on boot, so sender and recipient state can't diverge
     // across a crash.
+    const owned = this.captureOwnership();
     const room = await db.getGroup(peerUserId);
+    if (!owned()) return;
     if (room) {
       await this.fanOut(peerUserId, envelope, {
         preview: null,
@@ -3921,7 +4000,9 @@ class MessagingService {
       // anything short of the anchor's definite "not a room" falls silent,
       // because a notice sent astray is unrecoverable and one withheld
       // annotates an action already complete.
+      const owned = this.captureOwnership();
       const group = await db.getGroup(peerUserId).catch(() => undefined);
+      if (!owned()) return;
       if (group !== null) {
         if (group === undefined) return;
         await this.fanOut(peerUserId, envelope, { preview: 'Screenshot' });
@@ -4092,13 +4173,20 @@ class MessagingService {
     if (!maySendTo('vaultItem', this.blockStateFor(peerUserId))) {
       throw new BlockedPeerError(peerUserId);
     }
+    // Taken before the first wait: the item was typed in the workspace open
+    // now, and is written to no other.
+    const owned = this.captureOwnership();
     const id = item.id ?? (await nextMsgId());
-    await this.dispatchVaultWrite(peerUserId, {
-      op: 'set',
-      id,
-      title: item.title,
-      body: item.body,
-    });
+    await this.dispatchVaultWrite(
+      peerUserId,
+      {
+        op: 'set',
+        id,
+        title: item.title,
+        body: item.body,
+      },
+      owned,
+    );
     return id;
   }
 
@@ -4129,9 +4217,17 @@ class MessagingService {
     op:
       | { op: 'set'; id: string; title: string; body: string }
       | { op: 'del'; id: string },
+    /** False once the session or workspace the write began in has ended. */
+    owned: () => boolean = this.captureOwnership(),
   ): Promise<void> {
+    const assertCurrent = (): void => {
+      if (!owned()) throw new Error('messaging not started');
+    };
+    assertCurrent();
     const writerId = await this.selfWriterId();
+    assertCurrent();
     const slots = await db.listVaultSlots(peerUserId, op.id);
+    assertCurrent();
     const peerSlot = slots.find(slot => slot.writerId === peerUserId);
     const ackSeq = peerSlot?.seq ?? 0;
     // Their slot's `ackSeq` is THEIR COPY OF MY COUNTER — the `k` they last put
@@ -4146,6 +4242,9 @@ class MessagingService {
       Date.now(),
       peerSlot?.ackSeq ?? 0,
     );
+    // Outside the try: a number reserved in a workspace that has since closed
+    // is not released into the one open now.
+    assertCurrent();
     const commit = async (_id: string, ts: number) => {
       await db.commitVaultSlot({
         peerId: peerUserId,
@@ -4227,7 +4326,7 @@ class MessagingService {
       //
       // Guarded on the number itself inside db as well, so a save that overtook
       // this one keeps its reservation.
-      if (!onWire) {
+      if (!onWire && owned()) {
         await db
           .releaseVaultSeq(peerUserId, op.id, writerId, seq)
           .catch(() => undefined);
@@ -4280,8 +4379,10 @@ class MessagingService {
     // copy of it would only make the two phones disagree the moment the block
     // is lifted.
     if (!maySendTo('edit', this.blockStateFor(peerUserId))) return;
+    const owned = this.captureOwnership();
     if (session.mode === 'duress') {
       await this.editRow(peerUserId, targetMsgId, 'out', text, Date.now());
+      if (!owned()) return;
       await this.refreshPreview(peerUserId);
       this.notify();
       return;
@@ -4297,6 +4398,7 @@ class MessagingService {
     // instead, because editing the newest message DOES change what the chat
     // list should say — just not when it was said.
     const room = await db.getGroup(peerUserId);
+    if (!owned()) return;
     if (room) {
       await this.fanOut(peerUserId, envelope, {
         preview: null,
@@ -4312,6 +4414,7 @@ class MessagingService {
         },
       });
     }
+    if (!owned()) return;
     await this.refreshPreview(peerUserId);
     this.notify();
   }
@@ -4331,16 +4434,20 @@ class MessagingService {
     // never left this phone, retracting it must stop it leaving, not race a
     // reconnect that delivers words already taken back. Harmless once sent —
     // the outbox row is deleted on receipt anyway.
+    const owned = this.captureOwnership();
     await db.deleteOutboxEnvelope(targetMsgId).catch(() => undefined);
+    if (!owned()) return;
     this.inflight.delete(targetMsgId);
     if (session.mode === 'duress') {
       await db.tombstoneMessage(peerUserId, targetMsgId, 'out', Date.now());
+      if (!owned()) return;
       await this.refreshPreview(peerUserId);
       this.notify();
       return;
     }
     const envelope = encodeEnvelope({ tcm: 'del', ref: targetMsgId });
     const room = await db.getGroup(peerUserId);
+    if (!owned()) return;
     if (room) {
       // The deleteOutboxEnvelope above missed every queued leg: a group
       // message's legs carry their own random wire ids and point back
@@ -4350,6 +4457,7 @@ class MessagingService {
       // Best-effort like the 1:1 purge: once sent, the legs settle anyway.
       try {
         for (const legRow of await db.listOutbox()) {
+          if (!owned()) return;
           if (legRow.localMsgId !== targetMsgId) continue;
           await db.deleteOutboxEnvelope(legRow.msgId);
           this.inflight.delete(legRow.msgId);
@@ -4358,6 +4466,7 @@ class MessagingService {
         // A failed purge only risks the original arriving before the
         // retraction — the tombstone still lands on every phone.
       }
+      if (!owned()) return;
       await this.fanOut(peerUserId, envelope, {
         preview: null,
         onEnqueued: async (_msgId, ts) => {
@@ -4372,6 +4481,7 @@ class MessagingService {
         },
       });
     }
+    if (!owned()) return;
     await this.refreshPreview(peerUserId);
     this.notify();
   }
@@ -4429,7 +4539,9 @@ class MessagingService {
       await this.localEcho(peerUserId, envelope, text);
       return;
     }
+    const assertCurrent = this.captureSendFence();
     const room = await db.getGroup(peerUserId);
+    assertCurrent();
     if (room) {
       await this.fanOut(peerUserId, envelope, { preview: text });
       return;

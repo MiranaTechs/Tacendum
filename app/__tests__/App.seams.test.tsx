@@ -23,13 +23,10 @@
  * renders that row only when the host passed `onLockNow`, so its presence
  * IS the seam, and pressing it must run App.tsx's own relock teardown.
  *
- * And both are checked for the second half of their contract, the `from`
- * origin: the way out has to be the way in. Settings entered from the Field
- * Mode line pops to Chats; the same screen entered from Profile pops to
- * Profile. A seam wired as a bare `{ name: 'settings' }` would open the
- * right screen and then strand a person on a Profile they never asked for
- * — which is the drift `backDestination`'s own suite proves the table can
- * express, and this one proves the push sites actually use.
+ * And the line's second half: it opens the Settings TAB. Settings is the
+ * third home tab, so whichever door opens it, its root has no Back control
+ * and the rail sits under it with Settings selected; a section's Back
+ * returns to that root.
  *
  * Harness: App.callsprofile.test.tsx (the ws mock, the finished-account
  * fixture, the dev route probe) plus ChatList.status.test.tsx's Field Mode
@@ -228,14 +225,23 @@ afterAll(() => {
   globalThis.fetch = realFetch;
 });
 
-/** chats -> the profile disc -> Profile's Settings row. The other door. */
-async function openSettingsFromProfile(
+/** chats -> the Settings tab on the rail. The ordinary door. */
+async function openSettingsTab(
   tree: ReactTestRenderer.ReactTestRenderer,
 ): Promise<void> {
-  await press(pressable(tree, 'home-profile-door')[0]!);
-  expect(currentRoute()).toBe('profile');
-  await press(pressable(tree, 'profile-open-settings')[0]!);
+  await press(pressable(tree, 'tab-settings')[0]!);
   expect(currentRoute()).toBe('settings');
+}
+
+/** The rail's selected tab, or null when no rail is on glass. */
+function selectedTab(tree: ReactTestRenderer.ReactTestRenderer): string | null {
+  const tabs = tree.root.findAll(
+    n =>
+      n.props.accessibilityRole === 'tab' &&
+      typeof n.props.onPress === 'function' &&
+      n.props.accessibilityState?.selected === true,
+  );
+  return tabs.length ? (tabs[0]!.props.testID as string) : null;
 }
 
 describe('item 7 — the Field Mode line is a door (the seventh push site)', () => {
@@ -257,30 +263,41 @@ describe('item 7 — the Field Mode line is a door (the seventh push site)', () 
     expect(currentRoute()).toBe('settings');
   });
 
-  test('and Back from there returns to Chats, because the door carried its origin', async () => {
-    // The push site passes `from: 'chats'`. Wired as a bare
-    // `{ name: 'settings' }` the screen would still open — and Back would
-    // land on a Profile screen the person never asked for.
+  test('and it opens the Settings tab: no Back control at the root, the rail under it with Settings selected', async () => {
     setWsState('open');
     await turnFieldModeOn();
     const tree = await renderApp();
 
     await press(pressable(tree, 'home-fieldmode')[0]!);
     expect(currentRoute()).toBe('settings');
-
-    await press(pressable(tree, 'settings-back')[0]!);
-    expect(currentRoute()).toBe('chats');
+    expect(pressable(tree, 'settings-back')).toHaveLength(0);
+    expect(selectedTab(tree)).toBe('tab-settings');
   });
 
-  test('the SAME screen entered from Profile still pops to Profile — the falsifier', async () => {
-    // Without this, a push site hard-coded to 'chats' would pass the test
-    // above while breaking the door that always worked.
+  test('a section opened there returns to the same Settings root as the tab does — the door does not matter', async () => {
     setWsState('open');
+    await turnFieldModeOn();
     const tree = await renderApp();
-    await openSettingsFromProfile(tree);
+    await press(pressable(tree, 'home-fieldmode')[0]!);
+    await press(pressable(tree, 'settings-category-privacy')[0]!);
+    expect(selectedTab(tree)).toBeNull();
 
     await press(pressable(tree, 'settings-back')[0]!);
+    expect(currentRoute()).toBe('settings');
+    expect(pressable(tree, 'settings-category-privacy').length).toBeGreaterThan(0);
+    expect(selectedTab(tree)).toBe('tab-settings');
+
+    // The same from the tab itself, after visiting Profile from its card.
+    await press(pressable(tree, 'tab-chats')[0]!);
+    await openSettingsTab(tree);
+    await press(pressable(tree, 'settings-profile-card')[0]!);
     expect(currentRoute()).toBe('profile');
+    await press(pressable(tree, 'profile-back')[0]!);
+    expect(currentRoute()).toBe('settings');
+    await press(pressable(tree, 'settings-category-privacy')[0]!);
+    await press(pressable(tree, 'settings-back')[0]!);
+    expect(currentRoute()).toBe('settings');
+    expect(selectedTab(tree)).toBe('tab-settings');
   });
 
   test('with Field Mode off there is no line at all, so the door claims nothing', async () => {
@@ -297,7 +314,7 @@ test('edge swipe respects the Settings flow and cannot escape an App Lock commit
     () => new Promise<void>(resolve => { release = resolve; }),
   );
   const tree = await renderApp();
-  await openSettingsFromProfile(tree);
+  await openSettingsTab(tree);
   await press(pressable(tree, 'settings-category-privacy')[0]!);
   const transition = () => tree.root.find(node =>
     typeof node.type === 'function' && node.type.name === 'RouteTransition',
@@ -332,8 +349,9 @@ test('edge swipe respects the Settings flow and cannot escape an App Lock commit
   expect(pressable(tree, 'settings-lock-change').length).toBeGreaterThan(0);
   expect(await swipe()).toBe(false);
   expect(pressable(tree, 'settings-category-privacy').length).toBeGreaterThan(0);
-  expect(await swipe()).toBe(true);
-  expect(currentRoute()).toBe('profile');
+  // The Settings root is a tab: nothing behind it to swipe back to.
+  expect(await swipe()).toBe(false);
+  expect(currentRoute()).toBe('settings');
 });
 
 describe('item 6 — Lock now (the App Lock seam)', () => {
@@ -360,7 +378,7 @@ describe('item 6 — Lock now (the App Lock seam)', () => {
 
   test('the row is on the shipped Settings screen, and it runs the real relock', async () => {
     const tree = await bootUnlocked();
-    await openSettingsFromProfile(tree);
+    await openSettingsTab(tree);
     await press(pressable(tree, 'settings-category-privacy')[0]!);
 
     // SettingsScreen renders this row ONLY when the host passed onLockNow,
@@ -396,7 +414,7 @@ describe('item 6 — Lock now (the App Lock seam)', () => {
     // in both cases — SettingsScreen is what declines to render a door out
     // of an app that has no code to come back with.
     const tree = await renderApp();
-    await openSettingsFromProfile(tree);
+    await openSettingsTab(tree);
     await press(pressable(tree, 'settings-category-privacy')[0]!);
     expect(
       tree.root.findAll(n => n.props.testID === 'settings-lock-now'),

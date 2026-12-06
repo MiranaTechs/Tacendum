@@ -27,9 +27,12 @@ export const ACCOUNTS_COPY = {
    * per the linkingCopy discipline — the settings label is accounts copy,
    * never a hardcoded noun in SettingsScreen. No idiom noun on purpose: the
    * row names the surface, not this device. */
-  settingsRow: 'Email & discovery',
+  settingsRow: 'Email',
   emailTitle: 'Email',
-  emailIntro: `An email is optional. It never becomes your login — this ${DEVICE_NOUN} still signs in with its key — and people you message never see it. It does two things only: it can win back which devices are yours if every device is lost, and, only if you turn it on below, it can let someone who already knows this email find you.`,
+  emailIntro: `An email is optional. This ${DEVICE_NOUN} uses its private key to connect. People you message never see your email. You can use an email to recover which devices belong to your account if every device is lost. You can also let people find you if they already know your exact email.`,
+  /** TEACHING, behind the ⓘ: the screen says the intro's first sentence
+   * above the field, and this line holds the rest of it, unchanged. */
+  emailIntroInfoLabel: 'What an email is used for',
   emailPlaceholder: 'you@example.com',
   emailRequest: 'Email me a code',
   emailRequestAgain: 'Send another code',
@@ -72,7 +75,7 @@ export const ACCOUNTS_COPY = {
   emailVerified: (address: string) => `${address} is linked to your account.`,
   emailUnlink: 'Remove this email',
   emailUnlinkConfirm: (address: string) =>
-    `Remove ${address}? It can no longer win back which devices are yours, and nobody can find you by it. Your devices and rooms are untouched.`,
+    `Remove ${address}? You can no longer use it to recover your account, and nobody can find you by it. Your devices and chats are untouched.`,
   emailUnlinkRefused: 'That did not work. Try again.',
 
   /* ── the REQUEST step's own answers, and the account's facts this
@@ -133,10 +136,10 @@ export const ACCOUNTS_COPY = {
    * live row for the ref, or the read is older than this build): no
    * switch, the fact said. */
   emailHeldElsewhereFindabilityUnknown:
-    'Findability by email could not be read right now. It can be switched from any linked device once it loads.',
+    'Tacendum can’t check whether people can find you by email right now. Once the setting loads, you can change it from any linked device.',
   /** emailUnlinkConfirm without the address this device does not know. */
   emailHeldElsewhereUnlinkConfirm:
-    'Remove the email linked from your other device? It can no longer win back which devices are yours, and nobody can find you by it. Your devices and rooms are untouched.',
+    'Remove the email linked from your other device? You can no longer use it to recover your account, and nobody can find you by it. Your devices and chats are untouched.',
   /** A local row said "linked" while the account holds no email: the
    * address was removed from another device (or the account was
    * downgraded there). The row is cleared and this says why the form is
@@ -156,28 +159,28 @@ export const ACCOUNTS_COPY = {
     'If this account already has an email, linked from one of your other devices, change or remove it from that device.',
 
   /* ── discoverability (the design consent toggle, default OFF) ────────────── */
-  discoverableTitle: 'Findable by email',
-  discoverableLabel: 'People who have my email can find me',
+  discoverableTitle: 'Being found by email',
+  discoverableLabel: 'Let people find me by my exact email',
   /** What ON means, stated before the switch is thrown — the stated
    * disclosure plus the honest weakness, in plain words. */
   discoverableExplainLabel: 'What turning this on discloses',
   discoverableExplain: [
-    'On means: anyone who types this exact email into Tacendum can find your account — they learn how many devices it has and what kinds, and can open a room with you. Nobody is told your email by Tacendum; only someone who already knows it can use it.',
+    'People who enter this exact email in Tacendum can find your account. They can see how many devices it has and start a chat with you. Tacendum doesn’t show them your email.',
     // CLASS-SCOPED whenever another findable class is live (the proof
     // pass, 2026-10-08): with the handle class in the world, "by this
     // email or anything else" overpromised — a findable name still finds
     // the account. The pin-OFF binary keeps the landed bytes.
     OTHER_FINDABLE_CLASS_LIVE
-      ? 'Off is the default, and off means nobody can look you up by this email. Any other way you let people find you — a name you claimed — has its own switch, on its own screen.'
+      ? 'Off is the default, and off means nobody can look you up by this email. You can change the other settings for being found separately in Settings › Account.'
       : 'Off is the default, and off means nobody can look you up — by this email or anything else.',
     'What the server stores is a scrambled form of the address, keyed by a secret. That protects the list if it leaks, and stops bulk scraping — but the operator of the server, or someone who compels them, could still test addresses against it. This buys leak-resistance, not blindness.',
-    'After an account recovery, findability pauses for 7 days even when this is on — so a stolen email cannot instantly redirect the people who look you up.',
+    'After account recovery, people can’t find you by email for 7 days even when this is on — so a stolen email cannot instantly redirect the people who look you up.',
     'This switch is your side of the record: the server deliberately answers every consent change identically, so what you see here is what you set — never a receipt.',
   ],
   /** Shown while the row is the RESTORED placeholder: recovery restored the server-side setting, which cannot be
    * read back — the switch below is unset until the owner chooses. */
   discoverableRestored:
-    'Your findability came back with your account: whatever it was before recovery is still in force on the server, after the 7-day pause. It cannot be read back here, so the switch below starts unset. Choose once — your choice replaces the old setting.',
+    'Your previous setting for being found takes effect again after the 7-day pause. It cannot be read back here, so the switch below starts unset. Choose once — your choice replaces the old setting.',
   /** The write's honest weight: the 204 is uniform by design, so the row
    * records this device's own decision, exactly like consent edges — and a
    * failed local save must not pretend to know what the server holds. */
@@ -187,15 +190,15 @@ export const ACCOUNTS_COPY = {
   /* ── find by email (the start-chat surface) ──────────────────── */
   discoverTitle: 'Find by email',
   discoverIntro:
-    'Type the email of someone who chose to be found. Only people who verified an email and turned findability on can appear here.',
+    'Type the email of someone who chose to be found. Only people who verified an email and allowed people to find them can appear here.',
   discoverSearch: 'Search',
   /** The designed indistinguishability, said instead of hidden: the server
    * answers the same for every case the caller has no right to resolve. */
   discoverNoMatch:
-    'No match. That covers several cases on purpose: this email may not be on Tacendum, its owner may not have turned findability on, they may be inside a recovery pause — or your searches for today (shared by your linked devices, resets at midnight UTC) may be used up. Tacendum cannot tell you which, by design.',
+    'No match. That covers several cases on purpose: this email may not be on Tacendum, its owner may not have allowed people to find them, they may be inside a recovery pause — or your searches for today (shared by your linked devices, resets at midnight UTC) may be used up. Tacendum cannot tell you which, by design.',
   discoverExplainLabel: 'Why every miss looks the same',
   discoverExplain: [
-    'If a miss looked different from “registered but not findable”, typing an email would reveal whether its owner uses Tacendum — without their consent. So every refusal is identical, including the one your own daily search budget causes.',
+    'If a miss looked different from “registered but not searchable”, typing an email would reveal whether its owner uses Tacendum — without their consent. So every refusal is identical, including the one your own daily search budget causes.',
     'Searching needs a verified email on your own account, and an account at least three days old. That makes bulk scraping expensive without changing what you see here.',
     // D3 (the 2026-10-08 fix train): the budgets the uniform miss hides —
     // the per-minute brake, the daily count, and that the day is the
@@ -211,48 +214,48 @@ export const ACCOUNTS_COPY = {
   discoverError: 'The search could not reach the server. Check your connection and try again.',
   /** The result card — labeled with the email the finder TYPED, never an
    * account id (no ULID anywhere in this flow). */
-  discoverResult: (typed: string) => `Open a room with ${typed}?`,
+  discoverResult: (typed: string) => `Message ${typed}?`,
   discoverResultDevices: (count: number) =>
     count === 1 ? 'This account answers on one device.' : `This account answers on ${count} devices.`,
-  discoverStart: 'Open the room',
+  discoverStart: 'Message',
   discoverTofu:
-    'The first message sets up keys exactly like any new room — being found by email changes who you can reach, never how much they are trusted.',
+    'The first message sets up keys as in any new chat — being found by email changes who you can reach, never how much they are trusted.',
   /** Shown when this account holds no verified email of its own. */
   discoverNeedsOwnEmail:
     'Searching needs a verified email on your own account — the same round-trip you would ask of others.',
 
   /* ── downgrade to anonymous ───────────────────────────────── */
-  downgradeTitle: 'Go back to anonymous',
-  // THE NAME GOES TOO (the proof pass, 2026-10-08): the dissolve tombstones
-  // the account's claimed name server-side, so with the handle class live
-  // both sentences say so — in this deck's class-neutral words (the word
-  // census keeps the class's name out of it). Pin OFF: the landed bytes.
+  downgradeTitle: 'Remove identifiers and separate devices',
+  // Name the identifier choices available on this account screen.
   downgradeIntro: HANDLE_CLASS_LIVE
-    ? `Removes your email, any name you claimed to be found by, and your findability, and un-groups your devices. Every device keeps its own rooms — nothing leaves this ${DEVICE_NOUN} — and each continues as its own separate account, exactly what it always was underneath.`
-    : `Removes your email and your findability, and un-groups your devices. Every device keeps its own rooms — nothing leaves this ${DEVICE_NOUN} — and each continues as its own separate account, exactly what it always was underneath.`,
+    ? `Removes your email, any name you chose to be found by, and the settings that let people find you. It also separates your devices. Chat history stays on this ${DEVICE_NOUN}.`
+    : `Removes your email and the setting that lets people find you by it. It also separates your devices. Chat history stays on this ${DEVICE_NOUN}.`,
   downgradeConfirm: HANDLE_CLASS_LIVE
-    ? 'Go back to anonymous? Your email, any name you claimed to be found by, and your findability are deleted, your devices stop being grouped, and the people you talk to will see your devices as separate, unrelated accounts from now on.'
-    : 'Go back to anonymous? Your email and findability are deleted, your devices stop being grouped, and the people you talk to will see your devices as separate, unrelated accounts from now on.',
-  downgradeAction: 'Downgrade',
-  downgradeDone: 'Done. This account is anonymous again.',
+    ? 'Remove identifiers and separate devices? This removes your email, any name you chose to be found by, and the settings that let people find you. The people you talk to will see your devices as separate accounts.'
+    : 'Remove identifiers and separate devices? This removes your email and the setting that lets people find you by it. The people you talk to will see your devices as separate accounts.',
+  downgradeAction: 'Remove identifiers and separate devices',
+  downgradeDone: 'The identifiers are removed and your devices are separate.',
   downgradeFailed:
-    'The downgrade did not finish. Whatever was already removed stays removed — try again to finish the rest.',
+    'Tacendum couldn’t finish. Check which identifiers and devices are still linked before trying again.',
+  downgradeNameRemaining: 'Your email is no longer linked. The name you chose is still linked.',
+  downgradeNameUnconfirmed: 'Your email is no longer linked. Tacendum couldn’t confirm that the name you chose was removed.',
+  downgradeDevicesUnconfirmed: 'Your email is no longer linked. Tacendum couldn’t confirm that your devices are separate.',
 
   /* ── recovery ────────────────── */
   recoverTitle: 'Recover my account',
   /** THE SCOPE SENTENCE — stated before anything is asked. */
   recoverScope:
-    'Recovery restores two things only: which devices are yours, and your findability by email. Your messages are not here — they lived only on your old devices. Your old keys are not here — they were never stored anywhere else. People you message will see a new safety number and be asked to review it, exactly as if you were a new device — and until each of them accepts that change, messages between you and them wait. That warning is real and correct.',
+    'Recovery restores two things only: which devices belong to your account and whether people can find you by your exact email. Your messages are not here — they lived only on your old devices. Your old keys are not here — they were never stored anywhere else. People you message will see a new safety number and be asked to review it, exactly as if you were a new device — and until each of them accepts that change, messages between you and them wait. That warning is real and correct.',
   recoverExplainLabel: 'Why recovery is this narrow',
   recoverExplain: [
     'Tacendum holds no copy of your messages and no copy of your keys — so there is nothing more it could give back, to you or to anyone pretending to be you.',
     'Recovery waits 72 hours, and every device still linked to the account is told and can cancel it. A cancel always wins.',
-    'If a device of yours still holds the slot you are recovering — usually the lost one — completing recovery permanently signs it out of the account. It cannot come back.',
-    'After recovery, being findable by email pauses for 7 days.',
+    'Your account can have one phone and one tablet. If it already has a device of the same kind, recovery permanently disables that device’s key.',
+    'After recovery, people can’t find you by email for 7 days.',
   ],
   /** Pre-registration: recovery sits BESIDE registration, never inside it. */
-  recoverNeedsIdentity: `First, this ${DEVICE_NOUN} creates its own fresh identity — that part is the same for everyone and asks for no email. Then your email can attach it to your old account.`,
-  recoverCreateIdentity: 'Create this device’s identity',
+  recoverNeedsIdentity: `First, this ${DEVICE_NOUN} creates its own account with a new key. Setting it up does not ask for an email. Then your email can attach it to your old account.`,
+  recoverCreateIdentity: `Set up this ${DEVICE_NOUN}`,
   recoverEmailLabel: 'The email linked to your account',
   recoverRequest: 'Email me a recovery code',
   recoverCodeSent: (address: string) =>
@@ -319,5 +322,5 @@ export const ACCOUNTS_COPY = {
   noticeCancelled: 'The recovery was cancelled. Nothing changed.',
   noticeCancelFailed: 'The cancel did not go through. Try again — it wins at any moment inside the wait.',
   noticeCompleted: (slot: string) =>
-    `A recovery completed: a new device joined this account as its ${slot}. If that was not you, revoke it here and remove the identifier it used from your account.`,
+    `A recovery completed: a new device joined this account as its ${slot}. If that was not you, permanently disable that device’s key here and remove the identifier it used in Settings › Account.`,
 } as const;

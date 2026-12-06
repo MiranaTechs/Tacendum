@@ -241,6 +241,11 @@ export function useReachLookup({
    * make the first failure speak twice). */
   onOpenFailed?: () => void;
 }): ReachLookup {
+  const [ownsWorkspace] = useState(() => {
+    const ownsSession = session.captureIdentity();
+    const workspace = db.activeWorkspace();
+    return () => ownsSession() && db.activeWorkspace() === workspace;
+  });
   const [phase, setPhaseState] = useState<FindPhase>(IDLE);
   /** The phase as of the last write, for the guards a press runs before React
    * re-renders (two presses in one frame see the first one's phase). */
@@ -280,12 +285,12 @@ export function useReachLookup({
     if (phase.name !== 'paced') return undefined;
     const timer = setTimeout(
       () => {
-        if (phaseRef.current === phase) setPhase(IDLE);
+        if (ownsWorkspace() && phaseRef.current === phase) setPhase(IDLE);
       },
       Math.max(0, phase.until - Date.now()),
     );
     return () => clearTimeout(timer);
-  }, [phase, setPhase]);
+  }, [ownsWorkspace, phase, setPhase]);
 
   // Who "you" are, once per visit and never fatal: the VERIFIED email only (a
   // pending one may be a typo of somebody else's address), and the claimed
@@ -303,6 +308,7 @@ export function useReachLookup({
       let handle: string | null = null;
       try {
         const row = await db.loadAccountIdentifier().catch(() => null);
+        if (!live || !ownsWorkspace()) return;
         emails =
           row?.email && row.verifiedAt != null ? [normalizeEmailIdentifier(row.email)] : [];
         const named = USERNAME_UI_ENABLED
@@ -312,7 +318,7 @@ export function useReachLookup({
       } catch {
         // Never fatal: whatever was read before a failure is what "you" are.
       }
-      if (live) {
+      if (live && ownsWorkspace()) {
         selfKeysRef.current = { userId, emails, handle };
         setSelfKeys({ userId, emails, handle });
         selfKeysLoadedRef.current = true;
@@ -322,7 +328,7 @@ export function useReachLookup({
     return () => {
       live = false;
     };
-  }, [userId]);
+  }, [ownsWorkspace, userId]);
 
   useEffect(
     () => () => {
@@ -361,16 +367,17 @@ export function useReachLookup({
       .then(state => {
         if (statePending.current === request) {
           statePending.current = null;
-          if (landed(state)) stateHeld.current = state;
+          if (ownsWorkspace() && landed(state)) stateHeld.current = state;
         }
         return state;
       });
     statePending.current = request;
     return request;
-  }, []);
+  }, [ownsWorkspace]);
 
   const run = useCallback(
     async (target: FindTarget, mySeq: number): Promise<void> => {
+      const isCurrent = () => ownsWorkspace() && searchSeq.current === mySeq;
       const byHandle = target.kind === 'handle';
       try {
         if (byHandle) {
@@ -378,7 +385,7 @@ export function useReachLookup({
           eligibilitySeq.current += 1;
           const generation = eligibilitySeq.current;
           const state = await readState();
-          if (searchSeq.current !== mySeq || eligibilitySeq.current !== generation) return;
+          if (!isCurrent() || eligibilitySeq.current !== generation) return;
           if (state.eligibility === 'needs_verification') {
             setPhase({ name: 'needsVerification' });
             return;
@@ -399,15 +406,16 @@ export function useReachLookup({
         const result = byHandle
           ? await accountsUsername.discoverySearchByUsername(target.label)
           : await accounts.discoverySearch(target.label);
+        if (!ownsWorkspace()) return;
         if (result.outcome === 'found' || result.outcome === 'no_match') {
           // The server answered, so it counted this one — superseded or not.
           recordAnsweredLookup(Date.now());
         }
-        if (searchSeq.current !== mySeq) return; // superseded: drop it, silently
+        if (!isCurrent()) return;
         if (result.outcome === 'found') {
           const namedAs =
             (await db.getChat(result.anchor).catch(() => null))?.localName ?? null;
-          if (searchSeq.current !== mySeq) return;
+          if (!isCurrent()) return;
           const key = cacheKey(target);
           if (key !== null) {
             foundCache.current.set(key, {
@@ -451,7 +459,7 @@ export function useReachLookup({
           setPhase(miss);
           if (ownState === null || miss.ownEmailHint) return;
           const state = await ownState;
-          if (searchSeq.current !== mySeq || phaseRef.current !== miss) return;
+          if (!isCurrent() || phaseRef.current !== miss) return;
           if (needsOwn(state) || maybeSelf(state)) {
             setPhase({ ...miss, ownEmailHint: needsOwn(state), maybeSelf: maybeSelf(state) });
           }
@@ -464,16 +472,17 @@ export function useReachLookup({
         // The lookup modules answer instead of throwing; anything that still
         // escapes is told the way a transport failure is, so the screen is
         // never left waiting.
-        if (searchSeq.current === mySeq) setPhase({ name: 'error', target });
+        if (isCurrent()) setPhase({ name: 'error', target });
       }
     },
-    [readState, setPhase],
+    [ownsWorkspace, readState, setPhase],
   );
 
   /** Every way to the wire goes through here: the brake first, then the
    * lookup under a new sequence number. */
   const launch = useCallback(
     (target: FindTarget) => {
+      if (!ownsWorkspace()) return;
       const mySeq = ++searchSeq.current;
       const brake = brakeOn(currentLedger(), Date.now());
       if (brake) {
@@ -482,13 +491,13 @@ export function useReachLookup({
       }
       void run(target, mySeq);
     },
-    [run, setPhase],
+    [ownsWorkspace, run, setPhase],
   );
 
   const find = useCallback(
     (target: FindTarget) => {
       // Your own email or name cannot be recognised yet: look nothing up.
-      if (!selfKeysLoadedRef.current) return;
+      if (!ownsWorkspace() || !selfKeysLoadedRef.current) return;
       const current = phaseRef.current.name;
       if (current === 'checking' || current === 'searching') return;
       Keyboard.dismiss();
@@ -503,7 +512,7 @@ export function useReachLookup({
         void (async () => {
           const namedAs =
             (await db.getChat(cached.anchor).catch(() => null))?.localName ?? null;
-          if (searchSeq.current !== mySeq) return;
+          if (!ownsWorkspace() || searchSeq.current !== mySeq) return;
           setPhase({
             name: 'found',
             kind: target.kind,
@@ -518,7 +527,7 @@ export function useReachLookup({
       }
       launch(target);
     },
-    [launch, setPhase],
+    [launch, ownsWorkspace, setPhase],
   );
 
   const retry = useCallback(() => {
@@ -552,7 +561,11 @@ export function useReachLookup({
 
   const openFound = useCallback(() => {
     const current = phaseRef.current;
-    if (current.name !== 'found' || opening.current) return;
+    if (!ownsWorkspace() || current.name !== 'found' || opening.current) return;
+    const mySeq = searchSeq.current;
+    // Each database call selects its handle synchronously. Never start a
+    // second call after the originating visit or workspace has changed.
+    const canOpen = () => ownsWorkspace() && searchSeq.current === mySeq;
     opening.current = true;
     const { anchor, label, kind } = current;
     // A server introduction either way; the username class has its own mark.
@@ -561,18 +574,20 @@ export function useReachLookup({
     void (async () => {
       try {
         const chat = await db.getChat(anchor);
+        if (!canOpen()) return;
         if (chat?.localName) {
           // Someone already named here: open, and fill a missing provenance
           // only (the upsert COALESCEs it) — never rename them.
           await db.upsertChat(anchor, undefined, mark);
         } else {
-          await accounts.startDiscoveredChat(label, anchor, undefined, mark);
+          await accounts.startDiscoveredChat(label, anchor, undefined, mark, canOpen);
+          if (!canOpen()) return;
           syncLabel(anchor, label);
         }
-        onOpenChat(anchor);
+        if (canOpen()) onOpenChat(anchor);
       } catch {
         const now = phaseRef.current;
-        if (now.name === 'found' && now.anchor === anchor) {
+        if (canOpen() && now.name === 'found' && now.anchor === anchor) {
           setPhase({ ...now, openFailed: true });
           onOpenFailed?.();
         }
@@ -580,7 +595,7 @@ export function useReachLookup({
         opening.current = false;
       }
     })();
-  }, [onOpenChat, onOpenFailed, setPhase]);
+  }, [onOpenChat, onOpenFailed, ownsWorkspace, setPhase]);
 
   const handleShape = useCallback(
     (raw: string) => accountsUsername.normalizedUsernameOrNull(raw),

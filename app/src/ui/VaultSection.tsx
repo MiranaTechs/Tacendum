@@ -1,3 +1,4 @@
+import { useGround } from './ground';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AppState,
@@ -23,16 +24,32 @@ import {
   vaultRefusal,
   vaultStatusTone,
 } from '../vault';
-import { InlineError, InlineNotice, PrimaryButton, TextAction } from './primitives';
+import { Icon } from './Icon';
+import {
+  InlineError,
+  InlineNotice,
+  OutlineButton,
+  TextAction,
+} from './primitives';
+import {
+  card,
+  field,
+  fieldError,
+  fieldFocused,
+  groupedCell,
+  groupedHeading,
+  groupedRow,
+  groupedRowBody,
+  placeholderColor,
+} from './recipes';
 
 /**
  * THE SHARED ROOM VAULT, on the peer profile.
  *
- * Another stacked section in the profile's column, with the same anatomy as
- * Blocking and Disappearing messages above it — header, status rule,
- * explanation, action — because it is the same kind of thing: a per-person
- * setting that belongs to this conversation. There is no tab bar in this app
- * and this is not the screen to introduce one.
+ * Another group in the profile's grouped list, beside Disappearing messages:
+ * its heading, its state in words, then its items as rows in one cell with
+ * Add at the end, because it is the same kind of thing — a per-person setting
+ * that belongs to this conversation.
  *
  * THE PROPERTY THIS FILE EXISTS TO HOLD: a value is never on screen until
  * somebody deliberately asks for it, and while it is masked it is not in the
@@ -173,6 +190,7 @@ export function VaultSection({
   readOnly = false,
 }: Props) {
   const t = useTheme();
+  const ground = useGround();
   const [items, setItems] = useState<db.VaultItemRow[]>([]);
   /** Both live values of a contested item, by item id. Read only for the items
    * that are actually contested — every other item has exactly one. */
@@ -211,6 +229,7 @@ export function VaultSection({
     null,
   );
   const [busy, setBusy] = useState(false);
+  const writeInFlight = useRef(false);
   const [explain, setExplain] = useState(false);
   const [nameFocused, setNameFocused] = useState(false);
   const [valueFocused, setValueFocused] = useState(false);
@@ -328,6 +347,8 @@ export function VaultSection({
     work: () => Promise<void>,
     fallback: string = VAULT.failed,
   ) => {
+    if (writeInFlight.current) return;
+    writeInFlight.current = true;
     setBusy(true);
     setNameError(null);
     setValueError(null);
@@ -354,6 +375,7 @@ export function VaultSection({
       }
       setErrSeq(n => n + 1);
     } finally {
+      writeInFlight.current = false;
       setBusy(false);
       await load().catch(() => {});
     }
@@ -469,26 +491,24 @@ export function VaultSection({
   // Nothing stored and nothing can be added: there is nothing to show.
   if (readOnly && items.length === 0) return null;
 
+  // The side margin of everything outside a cell.
+  const edge = { marginHorizontal: t.layout.gutter };
+  /** Add is the cell's last row while nothing is being written. */
+  const showAdd = !composing && !readOnly;
+
   return (
-    <View style={styles.section} testID="peer-vault">
-      <Text
-        accessibilityRole="header"
-        style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
-      >
+    <View style={{ marginTop: t.space.s8 }} testID="peer-vault">
+      <Text accessibilityRole="header" style={groupedHeading(t)}>
         {VAULT.title}
       </Text>
 
-      <View style={styles.statusRow}>
-        <View
-          style={[styles.statusRule, { backgroundColor: t.color[tone.rule] }]}
-        />
-        <Text
-          style={[t.type.utilityLabel, { color: t.color[tone.ink] }]}
-          testID="peer-vault-status"
-        >
-          {VAULT.status(items.length)}
-        </Text>
-      </View>
+      {/* How many items there are, in words, in the tone's ink. */}
+      <Text
+        style={[t.type.secondary, edge, { color: t.color[tone.ink] }]}
+        testID="peer-vault-status"
+      >
+        {VAULT.status(items.length)}
+      </Text>
 
       {/* A blocked Room sends nothing, so every control that would put a frame
           on the wire is disabled — and a disabled control with no sentence
@@ -500,8 +520,8 @@ export function VaultSection({
           testID="peer-vault-blocked"
           style={[
             t.type.compactBody,
-            styles.explainerLine,
-            { color: t.color.inkBody },
+            edge,
+            { marginTop: t.space.s4, color: t.color.inkBody },
           ]}
         >
           {VAULT.blocked}
@@ -515,8 +535,8 @@ export function VaultSection({
           testID="peer-vault-invite"
           style={[
             t.type.compactBody,
-            styles.explainerLine,
-            { color: t.color.inkBody },
+            edge,
+            { marginTop: t.space.s4, color: t.color.inkBody },
           ]}
         >
           {VAULT.invite}
@@ -530,335 +550,360 @@ export function VaultSection({
           keyboard up pushed both sentences off screen, so a first credential
           could be saved without the retention increase ever having been
           visible. RegisterScreen's consent card puts the trade above the
-          button it arms for the same reason, and the section's own anatomy — header, status
-          rule, explanation, action — wants the explanation here. */}
+          button it arms for the same reason, so these stay above the cell
+          rather than under it, where other groups explain themselves. */}
       {VAULT_CONSEQUENCE.map(line => (
         <Text
           key={line}
           style={[
             t.type.compactBody,
-            styles.explainerLine,
-            { color: t.color.inkMuted },
+            edge,
+            { marginTop: t.space.s4, color: t.color.inkMuted },
           ]}
         >
           {line}
         </Text>
       ))}
 
-      {items.map(item => {
-        const open = shown.has(item.id);
-        const pair = contenders.get(item.id) ?? [];
-        return (
-          <View
-            key={item.id}
-            testID={`peer-vault-item-${item.id}`}
-            style={[
-              styles.item,
-              {
-                backgroundColor: t.color.paperSheet,
-                borderColor: t.color.lineSoft,
-                // A card is a SURFACE, so it takes the app's surface weight —
-                // QrPanel's hairline and drawer radius — rather than the 1pt
-                // outline this palette uses for controls. `radius.small` is
-                // documented in theme.ts as reaction annotations.
-                borderWidth: t.hairline,
-                borderRadius: t.radius.drawer,
-              },
-            ]}
-          >
-            <Text
-              style={[t.type.bodyStrong, { color: t.color.inkStrong }]}
-              testID={`peer-vault-name-${item.id}`}
-            >
-              {item.title}
-            </Text>
-
-            {/* A CONTESTED ITEM HAS NO SINGLE VALUE, so it is not given one.
-                The collapse still picks a deterministic winner for storage, but
-                drawing that winner here with no marker is precisely the silent
-                coin flip this whole design exists to prevent — and Copy would
-                have to pick one too. Both values are below instead, labelled by
-                whoever wrote them, and the row's actions come back once one has
-                been kept. */}
-            {item.contested ? null : (
-              <>
-                <Text
-                  selectable={open}
-                  testID={`peer-vault-value-${item.id}`}
-                  style={[
-                    open ? t.type.utilityData : t.type.body,
-                    styles.value,
-                    { color: open ? t.color.inkStrong : t.color.inkMuted },
-                  ]}
-                  {...(open ? {} : { accessibilityLabel: VAULT.hidden })}
-                >
-                  {open ? item.body : MASKED_VALUE}
-                </Text>
-                <View style={styles.itemActions}>
-                  <RowAction
-                    label={open ? VAULT.hide : VAULT.show}
-                    a11y={
-                      open
-                        ? VAULT.hideLabel(item.title)
-                        : VAULT.showLabel(item.title)
-                    }
-                    onPress={() => toggleShown(item.id)}
-                    testID={`peer-vault-reveal-${item.id}`}
-                  />
-                  <RowAction
-                    label={VAULT.copy}
-                    a11y={VAULT.copyLabel(item.title)}
-                    onPress={() => copyValue(item)}
-                    testID={`peer-vault-copy-${item.id}`}
-                  />
-                  {readOnly ? null : (
-                    <RowAction
-                      label={VAULT.edit}
-                      a11y={VAULT.editLabel(item.title)}
-                      disabled={busy || blocked}
-                      onPress={() => {
-                        setRemoving(null);
-                        setNameError(null);
-                        setValueError(null);
-                        setComposing({
-                          id: item.id,
-                          title: item.title,
-                          body: item.body,
-                        });
-                      }}
-                      testID={`peer-vault-edit-${item.id}`}
-                    />
-                  )}
-                  <RowAction
-                    label={VAULT.remove}
-                    a11y={VAULT.removeLabel(item.title)}
-                    disabled={busy || blocked}
-                    onPress={() => {
-                      setComposing(null);
-                      setRemoving(item.id);
-                    }}
-                    testID={`peer-vault-remove-${item.id}`}
-                  />
-                </View>
-              </>
-            )}
-
-            {copied?.id === item.id ? (
-              <InlineNotice
-                message={VAULT.copied}
-                tone="pine"
-                seq={copied.seq}
-                testID={`peer-vault-copied-${item.id}`}
-              />
-            ) : null}
-
-            {/* BOTH VALUES, LABELLED BY AUTHOR. `contested` is true exactly
-                when neither writer had seen the other and the two differ, and
-                it is the one state in which `blankSupersededSlots` has NOT run
-                — so both strings are guaranteed to still be on disk here. */}
-            {item.contested ? (
+      {/* The items, one row each, and Add at the end of the same cell. */}
+      {items.length > 0 || showAdd ? (
+        <View style={[groupedCell(t), { marginTop: t.space.s5 }]}>
+          {items.map((item, index) => {
+            const open = shown.has(item.id);
+            const pair = contenders.get(item.id) ?? [];
+            return (
               <View
-                testID={`peer-vault-contested-panel-${item.id}`}
-                style={[
-                  styles.panel,
-                  {
-                    backgroundColor: t.color.paperLayer,
-                    borderLeftColor: t.color.warningMark,
-                  },
-                ]}
+                key={item.id}
+                testID={`peer-vault-item-${item.id}`}
+                style={groupedRow(t)}
               >
-                <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
-                  {VAULT.contested}
-                </Text>
-                <Text
+                {/* The hairline between rows runs on this box's top edge. */}
+                <View
                   style={[
-                    t.type.compactBody,
-                    styles.panelLine,
-                    { color: t.color.inkBody },
+                    groupedRowBody(t, index === 0),
+                    styles.itemBody,
+                    { paddingVertical: t.space.s5 },
                   ]}
                 >
-                  {VAULT.contestedBody}
-                </Text>
-                {readOnly ? null : (
                   <Text
-                    style={[
-                      t.type.compactBody,
-                      styles.panelLine,
-                      { color: t.color.inkBody },
-                    ]}
+                    style={[t.type.body, { color: t.color.inkStrong }]}
+                    testID={`peer-vault-name-${item.id}`}
                   >
-                    {VAULT.contestedChoose}
+                    {item.title}
                   </Text>
-                )}
-                {pair.map(slot => {
-                  const key = `${item.id}:${slot.writerId}`;
-                  const seen = shown.has(key);
-                  const mine = slot.writerId === meUserId;
-                  const whose = mine ? VAULT.yours : VAULT.theirs(who);
-                  // The spoken form is a second string rather than this one
-                  // reused: "Show the value of Your value" is what reusing it
-                  // produced, and four identical labels across two contested
-                  // items is what it produced next. The item's name goes in
-                  // every one of them.
-                  const said = mine ? VAULT.yoursSpoken : VAULT.theirsSpoken(who);
-                  return (
-                    <View key={slot.writerId} style={styles.contender}>
+
+                  {/* A CONTESTED ITEM HAS NO SINGLE VALUE, so it is not given one.
+                      The collapse still picks a deterministic winner for storage, but
+                      drawing that winner here with no marker is precisely the silent
+                      coin flip this whole design exists to prevent — and Copy would
+                      have to pick one too. Both values are below instead, labelled by
+                      whoever wrote them, and the row's actions come back once one has
+                      been kept. */}
+                  {item.contested ? null : (
+                    <>
                       <Text
+                        selectable={open}
+                        testID={`peer-vault-value-${item.id}`}
                         style={[
-                          t.type.utilityLabel,
-                          { color: t.color.inkMuted },
+                          open ? t.type.utilityData : t.type.secondary,
+                          {
+                            marginTop: t.space.s1,
+                            color: open ? t.color.inkStrong : t.color.inkMuted,
+                          },
+                        ]}
+                        {...(open ? {} : { accessibilityLabel: VAULT.hidden })}
+                      >
+                        {open ? item.body : MASKED_VALUE}
+                      </Text>
+                      <View
+                        style={[
+                          styles.itemActions,
+                          { marginTop: t.space.s2, marginLeft: -t.space.s4 },
                         ]}
                       >
-                        {whose}
-                      </Text>
-                      {/* The two sides can disagree about the NAME as well as
-                          the value, and Keep takes both — so both are shown. */}
-                      <Text
-                        style={[
-                          t.type.bodyStrong,
-                          styles.contenderName,
-                          { color: t.color.inkStrong },
-                        ]}
-                        testID={`peer-vault-slot-name-${item.id}-${slot.writerId}`}
-                      >
-                        {slot.title}
-                      </Text>
-                      <Text
-                        selectable={seen}
-                        testID={`peer-vault-slot-value-${item.id}-${slot.writerId}`}
-                        style={[
-                          seen ? t.type.utilityData : t.type.body,
-                          styles.value,
-                          { color: seen ? t.color.inkStrong : t.color.inkMuted },
-                        ]}
-                        {...(seen ? {} : { accessibilityLabel: VAULT.hidden })}
-                      >
-                        {seen ? slot.body : MASKED_VALUE}
-                      </Text>
-                      <View style={styles.itemActions}>
                         <RowAction
-                          label={seen ? VAULT.hide : VAULT.show}
+                          label={open ? VAULT.hide : VAULT.show}
                           a11y={
-                            seen
-                              ? VAULT.hideSlotLabel(said, slot.title)
-                              : VAULT.showSlotLabel(said, slot.title)
+                            open
+                              ? VAULT.hideLabel(item.title)
+                              : VAULT.showLabel(item.title)
                           }
-                          onPress={() => toggleShown(key)}
-                          testID={`peer-vault-slot-reveal-${item.id}-${slot.writerId}`}
+                          onPress={() => toggleShown(item.id)}
+                          testID={`peer-vault-reveal-${item.id}`}
+                        />
+                        <RowAction
+                          label={VAULT.copy}
+                          a11y={VAULT.copyLabel(item.title)}
+                          onPress={() => copyValue(item)}
+                          testID={`peer-vault-copy-${item.id}`}
                         />
                         {readOnly ? null : (
                           <RowAction
-                            label={VAULT.keep}
-                            a11y={VAULT.keepLabel(said, slot.title)}
+                            label={VAULT.edit}
+                            a11y={VAULT.editLabel(item.title)}
                             disabled={busy || blocked}
-                            onPress={() => void keepValue(item, slot)}
-                            testID={`peer-vault-keep-${item.id}-${slot.writerId}`}
+                            onPress={() => {
+                              setRemoving(null);
+                              setNameError(null);
+                              setValueError(null);
+                              setComposing({
+                                id: item.id,
+                                title: item.title,
+                                body: item.body,
+                              });
+                            }}
+                            testID={`peer-vault-edit-${item.id}`}
                           />
                         )}
+                        <RowAction
+                          label={VAULT.remove}
+                          a11y={VAULT.removeLabel(item.title)}
+                          tone="danger"
+                          disabled={busy || blocked}
+                          onPress={() => {
+                            setComposing(null);
+                            setRemoving(item.id);
+                          }}
+                          testID={`peer-vault-remove-${item.id}`}
+                        />
+                      </View>
+                    </>
+                  )}
+
+                  {copied?.id === item.id ? (
+                    <InlineNotice
+                      message={VAULT.copied}
+                      tone="pine"
+                      seq={copied.seq}
+                      testID={`peer-vault-copied-${item.id}`}
+                    />
+                  ) : null}
+
+                  {/* BOTH VALUES, LABELLED BY AUTHOR. `contested` is true exactly
+                      when neither writer had seen the other and the two differ, and
+                      it is the one state in which `blankSupersededSlots` has NOT run
+                      — so both strings are guaranteed to still be on disk here. */}
+                  {item.contested ? (
+                    <View
+                      testID={`peer-vault-contested-panel-${item.id}`}
+                      style={[card(t), { marginTop: t.space.s5 }]}
+                    >
+                      <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
+                        {VAULT.contested}
+                      </Text>
+                      <Text
+                        style={[
+                          t.type.compactBody,
+                          { marginTop: t.space.s4, color: t.color.inkBody },
+                        ]}
+                      >
+                        {VAULT.contestedBody}
+                      </Text>
+                      {readOnly ? null : (
+                        <Text
+                          style={[
+                            t.type.compactBody,
+                            { marginTop: t.space.s4, color: t.color.inkBody },
+                          ]}
+                        >
+                          {VAULT.contestedChoose}
+                        </Text>
+                      )}
+                      {pair.map(slot => {
+                        const key = `${item.id}:${slot.writerId}`;
+                        const seen = shown.has(key);
+                        const mine = slot.writerId === meUserId;
+                        const whose = mine ? VAULT.yours : VAULT.theirs(who);
+                        // The spoken form is a second string rather than this one
+                        // reused: "Show the value of Your value" is what reusing it
+                        // produced, and four identical labels across two contested
+                        // items is what it produced next. The item's name goes in
+                        // every one of them.
+                        const said = mine ? VAULT.yoursSpoken : VAULT.theirsSpoken(who);
+                        return (
+                          <View key={slot.writerId} style={{ marginTop: t.space.s6 }}>
+                            <Text
+                              style={[t.type.secondary, { color: t.color.inkMuted }]}
+                            >
+                              {whose}
+                            </Text>
+                            {/* The two sides can disagree about the NAME as well as
+                                the value, and Keep takes both — so both are shown. */}
+                            <Text
+                              style={[
+                                t.type.bodyStrong,
+                                { marginTop: t.space.s2, color: t.color.inkStrong },
+                              ]}
+                              testID={`peer-vault-slot-name-${item.id}-${slot.writerId}`}
+                            >
+                              {slot.title}
+                            </Text>
+                            <Text
+                              selectable={seen}
+                              testID={`peer-vault-slot-value-${item.id}-${slot.writerId}`}
+                              style={[
+                                seen ? t.type.utilityData : t.type.secondary,
+                                {
+                                  marginTop: t.space.s1,
+                                  color: seen ? t.color.inkStrong : t.color.inkMuted,
+                                },
+                              ]}
+                              {...(seen ? {} : { accessibilityLabel: VAULT.hidden })}
+                            >
+                              {seen ? slot.body : MASKED_VALUE}
+                            </Text>
+                            <View
+                              style={[
+                                styles.itemActions,
+                                { marginTop: t.space.s2, marginLeft: -t.space.s4 },
+                              ]}
+                            >
+                              <RowAction
+                                label={seen ? VAULT.hide : VAULT.show}
+                                a11y={
+                                  seen
+                                    ? VAULT.hideSlotLabel(said, slot.title)
+                                    : VAULT.showSlotLabel(said, slot.title)
+                                }
+                                onPress={() => toggleShown(key)}
+                                testID={`peer-vault-slot-reveal-${item.id}-${slot.writerId}`}
+                              />
+                              {readOnly ? null : (
+                                <RowAction
+                                  label={VAULT.keep}
+                                  a11y={VAULT.keepLabel(said, slot.title)}
+                                  disabled={busy || blocked}
+                                  onPress={() => void keepValue(item, slot)}
+                                  testID={`peer-vault-keep-${item.id}-${slot.writerId}`}
+                                />
+                              )}
+                            </View>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  ) : null}
+
+                  {/* A SAVE that never arrived. `=== 'set'` rather than `.has`: a
+                      failed REMOVAL leaves no row here to hang a warning on, and it
+                      gets its own cell below the list. A failed `del` whose item is
+                      still listed means the peer's later save won it back, so the
+                      local state is "this item is live" and there is nothing to
+                      repair. */}
+                  {!readOnly && undelivered.get(item.id) === 'set' ? (
+                    <View
+                      testID={`peer-vault-unsent-panel-${item.id}`}
+                      style={[card(t), { marginTop: t.space.s5 }]}
+                    >
+                      <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
+                        {VAULT.unsent}
+                      </Text>
+                      <Text
+                        style={[
+                          t.type.compactBody,
+                          { marginTop: t.space.s4, color: t.color.inkBody },
+                        ]}
+                      >
+                        {VAULT.unsentBody}
+                      </Text>
+                      {/* NO "Send again" WHILE CONTESTED. `item.body` is the
+                          collapse's winner, which is the one string on this screen
+                          nobody has been shown; re-sending it would resolve the
+                          disagreement to a value the person never saw and let the
+                          other be blanked. Keep, above, is itself a write, so
+                          choosing repairs the delivery in the same frame. */}
+                      {item.contested ? (
+                        <Text
+                          testID={`peer-vault-unsent-contested-${item.id}`}
+                          style={[
+                            t.type.compactBody,
+                            { marginTop: t.space.s4, color: t.color.inkBody },
+                          ]}
+                        >
+                          {VAULT.unsentContested}
+                        </Text>
+                      ) : (
+                        <View
+                          style={[
+                            styles.itemActions,
+                            { marginTop: t.space.s2, marginLeft: -t.space.s4 },
+                          ]}
+                        >
+                          <RowAction
+                            label={VAULT.retry}
+                            a11y={VAULT.retryLabel(item.title)}
+                            disabled={busy || blocked}
+                            onPress={() => void resend(item)}
+                            testID={`peer-vault-retry-${item.id}`}
+                          />
+                        </View>
+                      )}
+                    </View>
+                  ) : null}
+
+                  {/* Removing a credential from two phones is irreversible, so it
+                      gets the outline-red step and three controls, never two. The
+                      confirm names its consequence and does not repeat the word that
+                      opened it. */}
+                  {removing === item.id ? (
+                    <View style={{ marginTop: t.space.s5 }}>
+                      <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
+                        {VAULT.removeQuestion(item.title)}
+                      </Text>
+                      <Text
+                        style={[
+                          t.type.compactBody,
+                          { marginTop: t.space.s4, color: t.color.inkBody },
+                        ]}
+                      >
+                        {readOnly ? VAULT.removeBodyHereOnly : VAULT.removeBody}
+                      </Text>
+                      <OutlineButton
+                        label={readOnly ? VAULT.remove : VAULT.removeConfirm}
+                        tone="danger"
+                        onPress={() => void removeItem(item.id)}
+                        disabled={busy}
+                        testID={`peer-vault-remove-confirm-${item.id}`}
+                        style={{ marginTop: t.space.s5 }}
+                      />
+                      <View
+                        style={[
+                          styles.textActionOut,
+                          { marginTop: t.space.s2, marginLeft: -t.space.s4 },
+                        ]}
+                      >
+                        <TextAction
+                          label={VAULT.cancel}
+                          onPress={() => {
+                            if (!writeInFlight.current) setRemoving(null);
+                          }}
+                          disabled={busy}
+                          testID={`peer-vault-remove-cancel-${item.id}`}
+                        />
                       </View>
                     </View>
-                  );
-                })}
-              </View>
-            ) : null}
-
-            {/* A SAVE that never arrived. `=== 'set'` rather than `.has`: a
-                failed REMOVAL leaves no row here to hang a warning on, and it
-                gets its own panel below the list. A failed `del` whose item is
-                still listed means the peer's later save won it back, so the
-                local state is "this item is live" and there is nothing to
-                repair. */}
-            {!readOnly && undelivered.get(item.id) === 'set' ? (
-              <View
-                testID={`peer-vault-unsent-panel-${item.id}`}
-                style={[
-                  styles.panel,
-                  {
-                    backgroundColor: t.color.paperLayer,
-                    borderLeftColor: t.color.warningMark,
-                  },
-                ]}
-              >
-                <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
-                  {VAULT.unsent}
-                </Text>
-                <Text
-                  style={[
-                    t.type.compactBody,
-                    styles.panelLine,
-                    { color: t.color.inkBody },
-                  ]}
-                >
-                  {VAULT.unsentBody}
-                </Text>
-                {/* NO "Send again" WHILE CONTESTED. `item.body` is the
-                    collapse's winner, which is the one string on this screen
-                    nobody has been shown; re-sending it would resolve the
-                    disagreement to a value the person never saw and let the
-                    other be blanked. Keep, above, is itself a write, so
-                    choosing repairs the delivery in the same frame. */}
-                {item.contested ? (
-                  <Text
-                    testID={`peer-vault-unsent-contested-${item.id}`}
-                    style={[
-                      t.type.compactBody,
-                      styles.panelLine,
-                      { color: t.color.inkBody },
-                    ]}
-                  >
-                    {VAULT.unsentContested}
-                  </Text>
-                ) : (
-                  <View style={styles.itemActions}>
-                    <RowAction
-                      label={VAULT.retry}
-                      a11y={VAULT.retryLabel(item.title)}
-                      disabled={busy || blocked}
-                      onPress={() => void resend(item)}
-                      testID={`peer-vault-retry-${item.id}`}
-                    />
-                  </View>
-                )}
-              </View>
-            ) : null}
-
-            {/* Removing a credential from two phones is irreversible, so it
-                gets the outline-red step and three controls, never two. The
-                confirm names its consequence and does not repeat the word that
-                opened it. */}
-            {removing === item.id ? (
-              <View style={styles.confirm}>
-                <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
-                  {VAULT.removeQuestion(item.title)}
-                </Text>
-                <Text
-                  style={[
-                    t.type.compactBody,
-                    styles.panelLine,
-                    { color: t.color.inkBody },
-                  ]}
-                >
-                  {readOnly ? VAULT.removeBodyHereOnly : VAULT.removeBody}
-                </Text>
-                <DangerAction
-                  label={readOnly ? VAULT.remove : VAULT.removeConfirm}
-                  onPress={() => void removeItem(item.id)}
-                  disabled={busy}
-                  testID={`peer-vault-remove-confirm-${item.id}`}
-                />
-                <View style={styles.confirmOut}>
-                  <TextAction
-                    label={VAULT.cancel}
-                    onPress={() => setRemoving(null)}
-                    disabled={busy}
-                    testID={`peer-vault-remove-cancel-${item.id}`}
-                  />
+                  ) : null}
                 </View>
               </View>
-            ) : null}
-          </View>
-        );
-      })}
+            );
+          })}
+
+          {showAdd ? (
+            <AddRow
+              label={items.length === 0 ? VAULT.addFirst : VAULT.add}
+              onPress={() => {
+                setRemoving(null);
+                setNameError(null);
+                setValueError(null);
+                setFailure(null);
+                setComposing({ title: '', body: '' });
+              }}
+              disabled={busy || blocked}
+              first={items.length === 0}
+            />
+          ) : null}
+        </View>
+      ) : null}
 
       {/* A REMOVAL THAT NEVER ARRIVED, which has nothing above to attach to:
           the item is a tombstone here, so `listVaultItems` hides it and the
@@ -866,7 +911,8 @@ export function VaultSection({
           the worst kind this section can produce — the button said "Remove from
           both phones" and one of the two still has it. Unnamed on purpose: a
           tombstone drops the title along with the value, and inventing a name
-          would mean keeping one, which is the thing removal was for. */}
+          would mean keeping one, which is the thing removal was for. Each in a
+          cell of its own under the items. */}
       {[...undelivered]
         .filter(
           ([id, op]) =>
@@ -879,11 +925,8 @@ export function VaultSection({
             key={id}
             testID={`peer-vault-unsent-removal-${id}`}
             style={[
-              styles.panel,
-              {
-                backgroundColor: t.color.paperLayer,
-                borderLeftColor: t.color.warningMark,
-              },
+              groupedCell(t),
+              { marginTop: t.space.s5, padding: t.space.s6 },
             ]}
           >
             <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
@@ -892,13 +935,17 @@ export function VaultSection({
             <Text
               style={[
                 t.type.compactBody,
-                styles.panelLine,
-                { color: t.color.inkBody },
+                { marginTop: t.space.s4, color: t.color.inkBody },
               ]}
             >
               {VAULT.removeUnsentBody}
             </Text>
-            <View style={styles.itemActions}>
+            <View
+              style={[
+                styles.itemActions,
+                { marginTop: t.space.s2, marginLeft: -t.space.s4 },
+              ]}
+            >
               <RowAction
                 label={VAULT.retryRemoval}
                 disabled={busy || blocked}
@@ -910,7 +957,7 @@ export function VaultSection({
         ))}
 
       {composing ? (
-        <View style={styles.composer} testID="peer-vault-composer">
+        <View style={[edge, { marginTop: t.space.s6 }]} testID="peer-vault-composer">
           <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
             {composing.id ? VAULT.editTitle : VAULT.composeTitle}
           </Text>
@@ -920,6 +967,7 @@ export function VaultSection({
             used={composing.title.length}
             max={VAULT_TITLE_MAX}
             testID="peer-vault-name-counter"
+            marginTop={t.space.s5}
           />
           <TextInput
             value={composing.title}
@@ -932,26 +980,17 @@ export function VaultSection({
             editable={!busy}
             {...KEYBOARD_OFF}
             placeholder={VAULT.namePlaceholder}
-            placeholderTextColor={t.color.inkMuted}
+            placeholderTextColor={placeholderColor(t)}
             keyboardAppearance={t.scheme}
             selectionColor={t.color.pine}
             cursorColor={t.color.pine}
             accessibilityLabel={VAULT.nameLabel}
             testID="peer-vault-name-input"
             style={[
-              t.type.input,
-              styles.field,
-              {
-                borderRadius: t.radius.button,
-                color: t.color.inkStrong,
-                backgroundColor: t.color.paperSheet,
-                borderColor: nameError
-                  ? t.color.danger
-                  : nameFocused
-                    ? t.color.pine
-                    : t.color.lineField,
-                borderWidth: nameError || nameFocused ? 2 : 1,
-              },
+              field(t, ground),
+              nameFocused && fieldFocused(t),
+              nameError !== null && fieldError(t),
+              { marginTop: t.space.s3 },
             ]}
           />
           {nameError ? (
@@ -967,7 +1006,7 @@ export function VaultSection({
             used={composing.body.length}
             max={VAULT_BODY_MAX}
             testID="peer-vault-value-counter"
-            marginTop={16}
+            marginTop={t.space.s6}
           />
           <TextInput
             value={composing.body}
@@ -981,26 +1020,20 @@ export function VaultSection({
             multiline
             {...KEYBOARD_OFF}
             placeholder={VAULT.valuePlaceholder}
-            placeholderTextColor={t.color.inkMuted}
+            placeholderTextColor={placeholderColor(t)}
             keyboardAppearance={t.scheme}
             selectionColor={t.color.pine}
             cursorColor={t.color.pine}
             accessibilityLabel={VAULT.valueLabel}
             testID="peer-vault-value-input"
             style={[
-              t.type.input,
-              styles.field,
+              field(t, ground),
+              valueFocused && fieldFocused(t),
+              valueError !== null && fieldError(t),
               styles.valueField,
               {
-                borderRadius: t.radius.button,
-                color: t.color.inkStrong,
-                backgroundColor: t.color.paperSheet,
-                borderColor: valueError
-                  ? t.color.danger
-                  : valueFocused
-                    ? t.color.pine
-                    : t.color.lineField,
-                borderWidth: valueError || valueFocused ? 2 : 1,
+                marginTop: t.space.s3,
+                paddingTop: t.space.s5 - (valueFocused ? t.layout.focusOutline - t.hairline : 0),
               },
             ]}
           />
@@ -1020,18 +1053,26 @@ export function VaultSection({
               told nothing at all. So the counter warns while typing, and the
               refusal above says which box and by how much. Nor is the field
               given a `maxLength`: silently clipping a pasted SSH key produces a
-              credential that looks right and is wrong. */}
-          <PrimaryButton
+              credential that looks right and is wrong.
+              Outlined, not filled: on the profile the one filled button is the
+              safety number's. */}
+          <OutlineButton
             label={VAULT.save}
             onPress={() => void saveComposed()}
             disabled={busy}
             testID="peer-vault-save"
-            style={styles.action}
+            style={{ marginTop: t.space.s5 }}
           />
-          <View style={styles.confirmOut}>
+          <View
+            style={[
+              styles.textActionOut,
+              { marginTop: t.space.s2, marginLeft: -t.space.s4 },
+            ]}
+          >
             <TextAction
               label={VAULT.cancel}
               onPress={() => {
+                if (writeInFlight.current) return;
                 setComposing(null);
                 setNameError(null);
                 setValueError(null);
@@ -1041,25 +1082,12 @@ export function VaultSection({
             />
           </View>
         </View>
-      ) : readOnly ? null : (
-        <View style={styles.addOut}>
-          <TextAction
-            label={items.length === 0 ? VAULT.addFirst : VAULT.add}
-            onPress={() => {
-              setRemoving(null);
-              setNameError(null);
-              setValueError(null);
-              setFailure(null);
-              setComposing({ title: '', body: '' });
-            }}
-            disabled={busy || blocked}
-            testID="peer-vault-add"
-          />
-        </View>
-      )}
+      ) : null}
 
       {failure ? (
-        <InlineError message={failure} seq={errSeq} testID="peer-vault-error" />
+        <View style={edge}>
+          <InlineError message={failure} seq={errSeq} testID="peer-vault-error" />
+        </View>
       ) : null}
 
       {/* TIER TWO: "what this is", behind the QrPanel affordance. The
@@ -1067,7 +1095,15 @@ export function VaultSection({
           offered read-only: it describes saving and sending, which this
           conversation no longer does. */}
       {readOnly ? null : (
-        <View style={styles.explainOut}>
+        <View
+          style={[
+            styles.textActionOut,
+            {
+              marginTop: t.space.s2,
+              marginLeft: t.layout.gutter - t.space.s4,
+            },
+          ]}
+        >
           <TextAction
             label={VAULT.explainToggle}
             onPress={() => setExplain(o => !o)}
@@ -1081,8 +1117,8 @@ export function VaultSection({
               key={line}
               style={[
                 t.type.compactBody,
-                styles.explainerLine,
-                { color: t.color.inkMuted },
+                edge,
+                { marginTop: t.space.s4, color: t.color.inkMuted },
               ]}
             >
               {line}
@@ -1107,19 +1143,19 @@ function FieldHeader({
   used,
   max,
   testID,
-  marginTop = 12,
+  marginTop,
 }: {
   label: string;
   used: number;
   max: number;
   testID: string;
-  marginTop?: number;
+  marginTop: number;
 }) {
   const t = useTheme();
   const over = used > max;
   return (
     <View style={[styles.fieldHeader, { marginTop }]}>
-      <Text style={[t.type.utilityLabel, { color: t.color.inkMuted }]}>
+      <Text style={[t.type.secondary, { color: t.color.inkMuted }]}>
         {label}
       </Text>
       <Text
@@ -1136,11 +1172,11 @@ function FieldHeader({
 }
 
 /**
- * A compact pine text action inside a vault row. Local for the same reason
- * PeerProfileScreen's three are: it exists for one section, it takes a
- * REQUIRED testID because every instance is addressable, and it takes an
- * explicit accessibility label because "Show" four times over tells VoiceOver
- * nothing about which item is being shown.
+ * A compact text action inside a vault row, drawn as the shared TextAction
+ * draws one. Local because it takes an explicit accessibility label — "Show"
+ * four times over tells VoiceOver nothing about which item is being shown —
+ * and a REQUIRED testID, because every instance is addressable. `danger` is
+ * the tone of Remove.
  */
 function RowAction({
   label,
@@ -1148,14 +1184,18 @@ function RowAction({
   onPress,
   disabled,
   testID,
+  tone = 'pine',
 }: {
   label: string;
   a11y?: string;
   onPress: () => void;
   disabled?: boolean;
   testID: string;
+  tone?: 'pine' | 'danger';
 }) {
   const t = useTheme();
+  const ink = tone === 'danger' ? t.color.danger : t.color.pine;
+  const wash = tone === 'danger' ? t.color.dangerWash : t.color.pineWash;
   return (
     <Pressable
       onPress={onPress}
@@ -1166,14 +1206,19 @@ function RowAction({
       testID={testID}
       style={({ pressed }) => [
         styles.rowAction,
-        { minHeight: t.layout.touchTarget, borderRadius: t.radius.button },
-        pressed && !disabled && { backgroundColor: t.color.pineWash },
+        {
+          minHeight: t.layout.touchTarget,
+          paddingHorizontal: t.space.s4,
+          borderRadius: t.radius.button,
+        },
+        pressed && !disabled && { backgroundColor: wash },
       ]}
     >
       <Text
+        maxFontSizeMultiplier={1.6}
         style={[
           t.type.buttonCompact,
-          { color: disabled ? t.color.inkMuted : t.color.pine },
+          { color: disabled ? t.color.inkMuted : ink },
         ]}
       >
         {label}
@@ -1183,21 +1228,20 @@ function RowAction({
 }
 
 /**
- * The outline-red step. Removing an item clears the value on both phones and
- * there is no undo, which is the one thing this palette reserves red for. An
- * outline rather than a fill, for the reason PeerProfileScreen states: a
- * destructive step is a considered answer, not the page's happy path.
+ * Add, the last row of the vault's cell: the pale accent disc with its glyph
+ * and the label in the accent, a list row high, as every row that starts
+ * something is drawn.
  */
-function DangerAction({
+function AddRow({
   label,
   onPress,
   disabled,
-  testID,
+  first,
 }: {
   label: string;
   onPress: () => void;
-  disabled?: boolean;
-  testID: string;
+  disabled: boolean;
+  first: boolean;
 }) {
   const t = useTheme();
   return (
@@ -1206,75 +1250,68 @@ function DangerAction({
       disabled={disabled}
       accessibilityRole="button"
       accessibilityLabel={label}
-      accessibilityState={{ disabled: !!disabled }}
-      testID={testID}
+      accessibilityState={{ disabled }}
+      testID="peer-vault-add"
       style={({ pressed }) => [
-        styles.dangerAction,
-        {
-          minHeight: t.layout.buttonHeight,
-          borderRadius: t.radius.button,
-          borderWidth: 1,
-          borderColor: disabled ? t.color.lineSoft : t.color.danger,
-          backgroundColor: disabled
-            ? t.color.paperInset
-            : pressed
-              ? t.color.dangerWash
-              : 'transparent',
-        },
+        groupedRow(t),
+        { minHeight: t.layout.rowHeight },
+        pressed && !disabled && { backgroundColor: t.color.pineWash },
       ]}
     >
-      <Text
+      <View
         style={[
-          t.type.button,
-          { color: disabled ? t.color.inkMuted : t.color.danger },
+          styles.disc,
+          {
+            width: t.layout.actionDisc,
+            height: t.layout.actionDisc,
+            borderRadius: t.radius.circle,
+            marginRight: t.space.s5,
+            backgroundColor: t.color.accentTint,
+          },
         ]}
       >
-        {label}
-      </Text>
+        <Icon
+          name="add-outline"
+          size={t.layout.icon.action}
+          color={t.color.onAccentTint}
+        />
+      </View>
+      <View style={[groupedRowBody(t, first), { minHeight: t.layout.rowHeight }]}>
+        <Text
+          style={[
+            t.type.bodyStrong,
+            styles.rowLabel,
+            { color: disabled ? t.color.inkMuted : t.color.pine },
+          ]}
+        >
+          {label}
+        </Text>
+      </View>
     </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
-  section: { marginTop: 28 },
-  statusRow: { flexDirection: 'row', alignItems: 'center', marginTop: 8 },
-  statusRule: { width: 3, alignSelf: 'stretch', minHeight: 15, marginRight: 12 },
-  explainerLine: { marginTop: 8 },
-
-  item: { marginTop: 12, padding: 12 },
-  value: { marginTop: 6 },
-  // Negative margins keep the first label optically on the row's own padding
-  // despite each pressable's 8pt of it, as the shared inline actions do.
-  itemActions: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    marginTop: 4,
-    marginLeft: -8,
+  /** An item's text and actions, stacked down the row. */
+  itemBody: {
+    flexDirection: 'column',
+    alignItems: 'stretch',
+    justifyContent: 'center',
   },
-  rowAction: { justifyContent: 'center', paddingHorizontal: 8 },
+  itemActions: { flexDirection: 'row', flexWrap: 'wrap' },
+  rowAction: { justifyContent: 'center' },
+  /** A lone text action, its label on the edge. */
+  textActionOut: { alignSelf: 'flex-start' },
 
-  panel: { marginTop: 12, borderLeftWidth: 3, padding: 12 },
-  panelLine: { marginTop: 8 },
-  contender: { marginTop: 16 },
-  contenderName: { marginTop: 4 },
-
-  composer: { marginTop: 16 },
   fieldHeader: {
     flexDirection: 'row',
     alignItems: 'baseline',
     justifyContent: 'space-between',
   },
-  field: { marginTop: 8, minHeight: 52, paddingHorizontal: 14 },
-  valueField: { minHeight: 96, paddingTop: 14, textAlignVertical: 'top' },
-  action: { marginTop: 12 },
-  confirm: { marginTop: 16 },
-  confirmOut: { marginTop: 4, marginLeft: -8, alignSelf: 'flex-start' },
-  addOut: { marginTop: 8, marginLeft: -8, alignSelf: 'flex-start' },
-  explainOut: { marginTop: 4, marginLeft: -8, alignSelf: 'flex-start' },
-  dangerAction: {
-    marginTop: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 20,
-  },
+  valueField: { minHeight: 96, textAlignVertical: 'top' },
+
+  /** The action disc: its glyph centred. */
+  disc: { alignItems: 'center', justifyContent: 'center' },
+  /** A row's label takes the row's width, so a long one wraps. */
+  rowLabel: { flex: 1 },
 });

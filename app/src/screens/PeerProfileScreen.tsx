@@ -1,3 +1,4 @@
+import { GroundProvider } from '../ui/ground';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
@@ -26,7 +27,8 @@ import { DEVICE_NOUN } from '../deviceNoun';
 import { useKeyboardInset } from '../keyboardInset';
 import { messaging } from '../messaging';
 import { alwaysRelayEnabled } from '../call';
-import { personRef, sanitizeDisplayName, shortId } from '../person';
+import { sanitizeDisplayName, shortId, spellId } from '../person';
+import { groupId } from '../reachClassifier';
 import { LINKING_COPY } from '../linkingCopy';
 import {
   SAFETY_COPY,
@@ -41,6 +43,8 @@ import {
 } from '../safety';
 import { useTheme } from '../theme';
 import { Avatar } from '../ui/Avatar';
+import { Icon, type IconName } from '../ui/Icon';
+import { InfoDisclosure } from '../ui/InfoDisclosure';
 import {
   IdentityRow,
   InlineError,
@@ -50,7 +54,17 @@ import {
   ScreenHeader,
   TextAction,
 } from '../ui/primitives';
-import { QuietRoom } from '../ui/QuietRoom';
+import {
+  card,
+  field,
+  fieldFocused,
+  groupedCell,
+  groupedHeading,
+  groupedList,
+  groupedRow,
+  groupedRowBody,
+  placeholderColor,
+} from '../ui/recipes';
 import { useCoalescedSubscribe } from '../ui/useCoalescedSubscribe';
 import { VaultSection } from '../ui/VaultSection';
 
@@ -69,19 +83,18 @@ const NOTICE_MS = 3000;
 const COPY = {
   title: 'Profile',
   sourceNote: (who: string) =>
-    `This is the profile ${who} shared with you in this room.`,
+    `This is the profile ${who} shared with you in this chat.`,
   noProfile: 'They haven’t shared a profile yet.',
   noAbout: 'They haven’t written anything about themselves yet.',
   sharedAs: (name: string) => `Shared with you as “${name}”.`,
-  roomLabel: (ref: string) => `A private room for you and ${ref}`,
   photoLabel: (name: string) => `Photo of ${name}`,
   idLabel: 'Tacendum ID',
 
   // The device is named in the
   // platform's own words via the token.
-  nicknameLabel: `Name on this ${DEVICE_NOUN}`,
-  nicknamePlaceholder: 'A name only you see',
-  nicknamePrivacy: 'Only you see this. It is never sent to them.',
+  nicknameLabel: 'Private nickname',
+  nicknamePlaceholder: 'Add a private nickname',
+  nicknamePrivacy: 'Only you see this nickname. The other person never sees it.',
   save: 'Save',
   clear: 'Clear',
   /** Save's answer: `write()` swallows a failed record on purpose, so
@@ -103,8 +116,8 @@ const COPY = {
    * row and a row that predates the column are both null here, and the
    * profile cannot tell them apart.
    */
-  originQr: 'You started this room by scanning their code.',
-  originManual: 'You started this room by typing their ID.',
+  originQr: 'You started this chat by scanning their code.',
+  originManual: 'You started this chat by typing their ID.',
   /** All discovery classes, including the bare `discovery` mark, use generic
    * server-introduction copy. The mark may represent email, phone, or another
    * lookup class, so naming a specific identifier would claim information
@@ -125,6 +138,47 @@ const COPY = {
   timerWhileBlocked:
     'Nothing is sent to them while they’re blocked, so the timer can’t change. Unblock them first.',
 } as const;
+
+/**
+ * The labels of this screen's information lines. Each line holds teaching
+ * copy, closed until asked for: how something works, or the limits of
+ * something already chosen. The cost of a choice stays in the open, as the
+ * rule above `RELAY.explain` says.
+ */
+export const PEER_INFO = {
+  /** Under the numbers' card: what a safety number is. */
+  safety: 'How safety numbers work',
+  /** Under the block's row: what a block does and does not do. */
+  blocking: 'What blocking does',
+  /** Under the timer's choices: what the timer cannot stop. */
+  disappearing: 'How disappearing messages work',
+  /** Under their devices' cards: why each pair has its own number. */
+  devices: 'Why each device has its own number',
+} as const;
+
+/**
+ * Blocking's explanation as the deck writes it, cut after its first
+ * sentence: that sentence stands under the block's row, and the rest, word
+ * for word and in order, is what the information line holds. Cut at the
+ * first ". " the way the account screens cut a confirmation's question off
+ * at "? ". The deck's first paragraph names no person, so no name can hold
+ * the full stop the cut looks for.
+ */
+const [blockingFirst = '', ...blockingFollowing] = BLOCK_EXPLAINER;
+const [blockingLead = '', ...blockingLeadRest] = blockingFirst.split('. ');
+const BLOCKING_LEAD = `${blockingLead}.`;
+const BLOCKING_MORE = [blockingLeadRest.join('. '), ...blockingFollowing];
+
+/**
+ * The timer's limit as the deck writes it, cut after its first sentence the
+ * same way. That first sentence, what the choice does to both people's
+ * history, is the cost of the choice: it stands in the open after the
+ * sentence saying a change reaches both of you, in the same paragraph. What
+ * the timer cannot stop is what the information line holds.
+ */
+const [timerReach = '', ...timerLimitRest] = DISAPPEAR.limit.split('. ');
+const TIMER_COST = `${DISAPPEAR.shared} ${timerReach}.`;
+const TIMER_LIMIT = timerLimitRest.join('. ');
 
 /**
  * Name QR and manual introductions directly. For any discovery class,
@@ -171,7 +225,7 @@ const RELAY = {
     /** The app-wide relay switch overrides the per-person preference in
      * `relayForPeer`. Explain that override so the stored choice is not shown
      * as if it currently controlled the call. */
-    global: `Every call from this ${DEVICE_NOUN} is relayed right now — “Relay every call” is on in Settings, and it decides this one. What you choose here waits until you turn that off.`,
+    global: `Every call from this ${DEVICE_NOUN} goes through Tacendum’s relay. Your choice here takes effect when you turn off “Always relay calls” in Settings › Chats and calls.`,
     always: (who: string) =>
       `Calls with ${who} go through Tacendum’s relay, first one and every one after.`,
     direct: (who: string) =>
@@ -202,10 +256,12 @@ const RELAY = {
  * speak the never-wrong generic — the remote platform is unknowable — and slot words reach glass only through
  * `LINKING_COPY.slotLabel`, the shared source of display labels.
  */
-const PEER_DEVICES = {
+export const PEER_DEVICES = {
   title: 'Their devices',
-  intro: (who: string) =>
-    `${who}’s account spans more than one device. Each one has its own key — and its own safety number with this one.`,
+  /** The group's first sentence, under the cards. */
+  intro: (who: string) => `${who}’s account spans more than one device.`,
+  /** The group's second sentence: the first thing its information line holds. */
+  introMore: 'Each one has its own key — and its own safety number with this one.',
   // Use the shared device-class list so membership and display labels cannot
   // drift across screens.
   deviceLabel: (deviceClass: string): string =>
@@ -494,11 +550,10 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
    */
   const local = sanitizeDisplayName(chat?.localName);
   const label = local || shared;
+  const displayedId = groupId(peerId);
   const hasProfile = chat?.profileVersion != null;
   const about = (chat?.about ?? '').trim();
 
-  /** Object position ("between you and them") — see `who` for the rest. */
-  const ref = personRef(peerId, chat?.displayName, chat?.localName);
   /**
    * SAFETY_COPY interpolates its reference into subject and possessive
    * positions ("if X sets up a new phone", "X’s safety number changed", "X
@@ -562,13 +617,13 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
     }),
   ]);
   // Token keys resolved against the live theme — safety.ts names colours,
-  // theme.ts owns their values.
+  // theme.ts owns their values. The state is said in words, in its ink.
   const tone = SAFETY_STATUS[state];
-  const status = { rule: t.color[tone.rule], ink: t.color[tone.ink] };
+  const statusInk = t.color[tone.ink];
   const copy = SAFETY_COPY[state];
   // Token keys again, from the block's own deck: slate for a setting that is
-  // on, the neutral rule for one that is off. Never `danger` — a block is the
-  // person's own settled decision, not a fault.
+  // on, the muted ink for one that is off. The state's words are never
+  // `danger` — a block is the person's own settled decision, not a fault.
   const blockTone = blockStatusTone({ blockedAt });
   const checkedOn =
     chat?.safetyCheckedAt != null
@@ -742,12 +797,14 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
     state !== 'matched' &&
     state !== 'mismatched';
 
+  // The side margin of everything outside a cell: headings, sentences, the
+  // field and the buttons stand on the same edge as the cells.
+  const edge = { marginHorizontal: t.layout.gutter };
+
   return (
+  <GroundProvider ground="grouped">
     <View
-      style={[
-        styles.root,
-        { backgroundColor: t.color.paperGround, paddingBottom: keyboardInset },
-      ]}
+      style={[styles.root, groupedList(t), { paddingBottom: keyboardInset }]}
       testID="peer-profile-root"
     >
       <ScreenHeader
@@ -755,69 +812,62 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
         onBack={onBack}
         backLabel="Back"
         testIDBack="peer-profile-back"
-        right={<View style={styles.headerSpacer} />}
+        right={
+          <View
+            style={{
+              width: t.layout.touchTarget,
+              height: t.layout.touchTarget,
+            }}
+          />
+        }
       />
 
       <ScrollView
         style={styles.scroll}
         contentContainerStyle={[
           styles.scrollContent,
-          { paddingHorizontal: t.layout.gutter },
+          { paddingBottom: t.space.s9 },
         ]}
         // So Save lands on the first tap while the nickname keyboard is open.
         keyboardShouldPersistTaps="handled"
       >
         <View style={[styles.column, { maxWidth: t.layout.contentMax }]}>
-          <View style={styles.hero}>
-            <QuietRoom
-              you={{
-                peerId: me.userId,
-                displayName: me.displayName,
-                photoB64: me.avatarB64,
-              }}
-              them={{
-                peerId,
-                // The monogram follows the same precedence as the name below
-                // it, so the disc and the label can never disagree.
-                displayName: local || shared || null,
-                photoB64: chat?.avatarB64,
-              }}
-              accessibilityLabel={COPY.roomLabel(ref)}
+          {/* Who it is, centred at the top: the circle, the name, and the
+              lines under the name. */}
+          <View style={[styles.hero, edge, { marginTop: t.space.s8 }]}>
+            {/* The person's own large circle leads: no picture above it
+                repeats them. Its letters are sized from the circle. */}
+            <Avatar
+              peerId={peerId}
+              displayName={local || shared || null}
+              photoB64={chat?.avatarB64}
+              size={t.layout.avatar.hero}
+              // A shared photo is information; a monogram only restates the
+              // name announced directly below it, so it stays decorative.
+              {...(chat?.avatarB64
+                ? { accessibilityLabel: COPY.photoLabel(who) }
+                : {})}
             />
-            <View style={styles.heroAvatar}>
-              <Avatar
-                peerId={peerId}
-                displayName={local || shared || null}
-                photoB64={chat?.avatarB64}
-                size={t.layout.avatar.hero}
-                monogramSize={t.type.screenTitle.fontSize}
-                // A shared photo is information; a monogram only restates the
-                // name announced directly below it, so it stays decorative.
-                {...(chat?.avatarB64
-                  ? { accessibilityLabel: COPY.photoLabel(who) }
-                  : {})}
-              />
-            </View>
             {/* Nobody is given a name they did not choose to share: without a
                 card and without a name from me, this person is their id, set in
                 the face that says so. */}
             <Text
-              numberOfLines={2}
+              {...(label ? heroNameFit(label) : { numberOfLines: 2, accessibilityLabel: spellId(peerId) })}
               style={[
-                label ? t.type.screenTitle : t.type.utilityData,
-                styles.heroName,
-                { color: t.color.inkStrong },
+                label ? t.type.display : t.type.utilityData,
+                styles.centred,
+                { marginTop: t.space.s5, color: t.color.inkStrong },
               ]}
             >
-              {label ? label : peerId}
+              {label || displayedId}
             </Text>
             {/* Their own choice of name is never silently erased by mine. */}
             {local && shared ? (
               <Text
                 style={[
-                  t.type.compactBody,
-                  styles.heroSharedAs,
-                  { color: t.color.inkMuted },
+                  t.type.secondary,
+                  styles.heroLine,
+                  { marginTop: t.space.s2, color: t.color.inkMuted },
                 ]}
               >
                 {COPY.sharedAs(shared)}
@@ -825,9 +875,9 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
             ) : null}
             <Text
               style={[
-                t.type.body,
-                styles.heroAbout,
-                { color: about ? t.color.inkBody : t.color.inkMuted },
+                t.type.secondary,
+                styles.heroLine,
+                { marginTop: t.space.s2, color: t.color.inkMuted },
               ]}
             >
               {about ? about : hasProfile ? COPY.noAbout : COPY.noProfile}
@@ -836,8 +886,8 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
               <Text
                 style={[
                   t.type.compactBody,
-                  styles.heroSource,
-                  { color: t.color.inkMuted },
+                  styles.heroLine,
+                  { marginTop: t.space.s4, color: t.color.inkMuted },
                 ]}
               >
                 {/* Subject position, so an unnamed peer reads "they shared"
@@ -847,8 +897,10 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
             ) : null}
           </View>
 
-          <View style={styles.nickname}>
-            <Text style={[t.type.utilityLabel, { color: t.color.inkMuted }]}>
+          {/* The private nickname: its label above the field, Save and Clear
+              under it, and the sentence saying who sees it. */}
+          <View style={[edge, { marginTop: t.space.s8 }]}>
+            <Text style={[t.type.secondary, { color: t.color.inkMuted }]}>
               {COPY.nicknameLabel}
             </Text>
             <TextInput
@@ -859,25 +911,24 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
               editable={!busy}
               maxLength={NICKNAME_MAX}
               placeholder={COPY.nicknamePlaceholder}
-              placeholderTextColor={t.color.inkMuted}
+              placeholderTextColor={placeholderColor(t)}
               keyboardAppearance={t.scheme}
               selectionColor={t.color.pine}
               cursorColor={t.color.pine}
               accessibilityLabel={COPY.nicknameLabel}
               testID="peer-nickname-input"
               style={[
-                t.type.input,
-                styles.field,
-                {
-                  borderRadius: t.radius.button,
-                  color: t.color.inkStrong,
-                  backgroundColor: t.color.paperSheet,
-                  borderColor: nickFocused ? t.color.pine : t.color.lineField,
-                  borderWidth: nickFocused ? 2 : 1,
-                },
+                field(t, 'grouped'),
+                nickFocused && fieldFocused(t),
+                { marginTop: t.space.s3 },
               ]}
             />
-            <View style={styles.nicknameActions}>
+            <View
+              style={[
+                styles.inlineActions,
+                { marginLeft: -t.space.s4, marginBottom: t.space.s2 },
+              ]}
+            >
               {/* Off while nothing changed: a Save that writes
                   the bytes already stored has nothing to say. Compared on
                   the sanitized bytes, since those are what gets stored. */}
@@ -910,23 +961,11 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
             )}
           </View>
 
-          {/* Full-bleed sheet: the row keeps its own 16pt padding, so the
-              label still lines up with the rest of the column. */}
-          <View
-            style={[
-              styles.identity,
-              {
-                marginHorizontal: -t.layout.gutter,
-                backgroundColor: t.color.paperSheet,
-                borderColor: t.color.lineSoft,
-                borderTopWidth: t.hairline,
-                borderBottomWidth: t.hairline,
-              },
-            ]}
-          >
+          {/* Their ID, in a cell of its own. */}
+          <View style={[groupedCell(t), { marginTop: t.space.s8 }]}>
             <IdentityRow
               label={COPY.idLabel}
-              value={peerId}
+              value={displayedId}
               first
               valueTestID="peer-user-id"
               spellValue
@@ -938,200 +977,189 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
             />
           </View>
           {idCopied ? (
-            <InlineNotice
-              tone="pine"
-              message={COPY.idCopied(who)}
-              testID="peer-id-copied"
-            />
-          ) : null}
-
-          {/* How this chat started: under the identity sheet, above safety —
-              the place a person is already deciding how much to trust this
-              row. One line, never a section; this screen is long enough. */}
-          {originLine !== null ? (
-            <Text
-              style={[t.type.compactBody, styles.originLine, { color: t.color.inkMuted }]}
-              testID="peer-origin"
-            >
-              {originLine}
-            </Text>
-          ) : null}
-
-          <View style={styles.safety}>
-            <Text
-              accessibilityRole="header"
-              style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
-            >
-              {COPY.safetyTitle}
-            </Text>
-
-            <View style={styles.statusRow}>
-              <View
-                style={[styles.statusRule, { backgroundColor: status.rule }]}
+            <View style={edge}>
+              <InlineNotice
+                tone="pine"
+                message={COPY.idCopied(who)}
+                testID="peer-id-copied"
               />
-              <Text style={[t.type.utilityLabel, { color: status.ink }]}>
+            </View>
+          ) : null}
+
+          {/* How this chat started: under the ID's cell, above safety — the
+              place a person is already deciding how much to trust this row.
+              One line under the cell, never a section of its own. */}
+          {originLine !== null ? (
+            <Footnote testID="peer-origin">{originLine}</Footnote>
+          ) : null}
+
+          {/* The safety number: its state, the twelve groups and what to do
+              with them in a card, what the number is behind the information
+              line under it, and the comparison's buttons last. */}
+          <View style={{ marginTop: t.space.s8 }}>
+            <GroupHeading label={COPY.safetyTitle} />
+            <View style={[card(t, 'grouped'), edge]}>
+              <Text style={[t.type.secondary, { color: statusInk }]}>
                 {copy.label}
               </Text>
+              {state === 'changed' ? (
+                <>
+                  {copy.title ? (
+                    <Text
+                      style={[
+                        t.type.bodyStrong,
+                        { marginTop: t.space.s4, color: t.color.danger },
+                      ]}
+                    >
+                      {copy.title(whoCap)}
+                    </Text>
+                  ) : null}
+                  <Text
+                    style={[
+                      t.type.compactBody,
+                      { marginTop: t.space.s4, color: t.color.inkBody },
+                    ]}
+                  >
+                    {copy.body(who)}
+                  </Text>
+                  {copy.blocked ? (
+                    <Text
+                      style={[
+                        t.type.compactBody,
+                        { marginTop: t.space.s4, color: t.color.inkBody },
+                      ]}
+                    >
+                      {copy.blocked}
+                    </Text>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  {safety !== null ? (
+                    <SafetyGrid
+                      number={safety}
+                      hint={COPY.safetyHint}
+                      testID="peer-safety-number"
+                    />
+                  ) : null}
+                  <Text
+                    style={[
+                      t.type.compactBody,
+                      {
+                        // Without a number the body takes the number's place,
+                        // and with it the gap under the state.
+                        marginTop: safety === null ? t.space.s5 : t.space.s4,
+                        color: t.color.inkBody,
+                      },
+                    ]}
+                  >
+                    {copy.body(who, checkedOn)}
+                  </Text>
+                </>
+              )}
             </View>
-
-            {state === 'changed' ? (
-              <View
-                style={[
-                  styles.panel,
-                  {
-                    backgroundColor: t.color.paperLayer,
-                    borderLeftColor: t.color.danger,
-                  },
-                ]}
-              >
-                {copy.title ? (
-                  <Text style={[t.type.bodyStrong, { color: t.color.danger }]}>
-                    {copy.title(whoCap)}
-                  </Text>
-                ) : null}
-                <Text
-                  style={[
-                    t.type.compactBody,
-                    styles.panelLine,
-                    { color: t.color.inkBody },
-                  ]}
-                >
-                  {copy.body(who)}
-                </Text>
-                {copy.blocked ? (
-                  <Text
-                    style={[
-                      t.type.compactBody,
-                      styles.panelLine,
-                      { color: t.color.inkBody },
-                    ]}
-                  >
-                    {copy.blocked}
-                  </Text>
-                ) : null}
-              </View>
-            ) : (
+            {/* What the number is, why both phones show the same one, and
+                what a difference would mean, one tap away before asking for
+                a comparison: the card's own sentence already says what to
+                do with the numbers. */}
+            {state !== 'changed' ? (
               <>
-                {safety !== null ? (
-                  <SafetyGrid
-                    number={safety}
-                    hint={COPY.safetyHint}
-                    testID="peer-safety-number"
-                  />
-                ) : null}
-                <Text
-                  style={[
-                    t.type.compactBody,
-                    // Without a number the body takes the number's place, and
-                    // with it the section's gap under the status row.
-                    { marginTop: safety === null ? 12 : 8 },
-                    { color: t.color.inkBody },
-                  ]}
-                >
-                  {copy.body(who, checkedOn)}
-                </Text>
-                {/* What the number is, why both phones show the same one, and
-                    what a difference would mean before asking for a comparison. */}
-                {SAFETY_EXPLAINER.map(line => (
-                  <Text
-                    key={line}
-                    style={[
-                      t.type.compactBody,
-                      styles.explainerLine,
-                      { color: t.color.inkMuted },
-                    ]}
-                  >
-                    {line}
-                  </Text>
-                ))}
-                {copy.disclosure ? (
-                  <Text
-                    style={[
-                      t.type.compactBody,
-                      styles.explainerLine,
-                      { color: t.color.inkMuted },
-                    ]}
-                  >
-                    {copy.disclosure(who)}
-                  </Text>
-                ) : null}
-              </>
-            )}
-
-            {state === 'changed' && copy.action ? (
-              <OutlineButton
-                label={copy.action}
-                tone="danger"
-                onPress={() => void acceptChange()}
-                disabled={busy}
-                testID="peer-safety-accept"
-                style={styles.action}
-              />
-            ) : null}
-
-            {state === 'unchecked' && !confirming && copy.action ? (
-              <PrimaryButton
-                label={copy.action}
-                onPress={() => setConfirming(true)}
-                disabled={busy}
-                testID="peer-safety-mark"
-                style={styles.action}
-              />
-            ) : null}
-
-            {state === 'unchecked' && confirming ? (
-              <View style={styles.confirm}>
-                <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
-                  {COPY.confirmQuestion}
-                </Text>
-                <PrimaryButton
-                  label={COPY.confirmMatch}
-                  onPress={() => void markMatched()}
-                  disabled={busy}
-                  testID="peer-safety-match"
-                  style={styles.action}
-                />
-                <OutlineButton
-                  label={COPY.confirmMismatch}
-                  tone="danger"
-                  onPress={() => void markMismatch()}
-                  disabled={busy}
-                  testID="peer-safety-mismatch"
-                  style={styles.action}
-                />
-                {/* A question with only two answers and no exit is a trap:
-                    somebody who opened this before actually comparing must not
-                    be made to record a finding either way. */}
-                <View style={styles.confirmOut}>
-                  <TextAction
-                    label={COPY.confirmNotYet}
-                    onPress={() => setConfirming(false)}
-                    disabled={busy}
-                    testID="peer-safety-cancel"
+                <View style={[edge, { marginTop: t.space.s2 }]}>
+                  <InfoDisclosure
+                    label={PEER_INFO.safety}
+                    lines={SAFETY_EXPLAINER}
+                    testID="peer-safety-info"
                   />
                 </View>
-              </View>
+                {copy.disclosure ? (
+                  <Footnote>{copy.disclosure(who)}</Footnote>
+                ) : null}
+              </>
             ) : null}
 
-            {(state === 'matched' || state === 'mismatched') && copy.action ? (
-              <PrimaryButton
-                label={copy.action}
-                onPress={() => void compareAgain()}
-                disabled={busy}
-                testID="peer-safety-recheck"
-                style={styles.action}
-              />
-            ) : null}
+            <View style={edge}>
+              {state === 'changed' && copy.action ? (
+                <OutlineButton
+                  label={copy.action}
+                  tone="danger"
+                  onPress={() => void acceptChange()}
+                  disabled={busy}
+                  testID="peer-safety-accept"
+                  style={{ marginTop: t.space.s5 }}
+                />
+              ) : null}
 
-            {/* The change is accepted, so the state is no longer `changed` —
-                the instruction that state left behind still applies. */}
-            {showFollowUp && SAFETY_COPY.changed.followUp ? (
-              <InlineNotice
-                message={SAFETY_COPY.changed.followUp}
-                tone="pine"
-                marginTop={12}
-              />
-            ) : null}
+              {state === 'unchecked' && !confirming && copy.action ? (
+                <PrimaryButton
+                  label={copy.action}
+                  onPress={() => setConfirming(true)}
+                  disabled={busy}
+                  testID="peer-safety-mark"
+                  style={{ marginTop: t.space.s5 }}
+                />
+              ) : null}
+
+              {state === 'unchecked' && confirming ? (
+                <View style={{ marginTop: t.space.s6 }}>
+                  <Text
+                    style={[t.type.bodyStrong, { color: t.color.inkStrong }]}
+                  >
+                    {COPY.confirmQuestion}
+                  </Text>
+                  <PrimaryButton
+                    label={COPY.confirmMatch}
+                    onPress={() => void markMatched()}
+                    disabled={busy}
+                    testID="peer-safety-match"
+                    style={{ marginTop: t.space.s5 }}
+                  />
+                  <OutlineButton
+                    label={COPY.confirmMismatch}
+                    tone="danger"
+                    onPress={() => void markMismatch()}
+                    disabled={busy}
+                    testID="peer-safety-mismatch"
+                    style={{ marginTop: t.space.s5 }}
+                  />
+                  {/* A question with only two answers and no exit is a trap:
+                      somebody who opened this before actually comparing must
+                      not be made to record a finding either way. */}
+                  <View
+                    style={[
+                      styles.textActionOut,
+                      { marginTop: t.space.s2, marginLeft: -t.space.s4 },
+                    ]}
+                  >
+                    <TextAction
+                      label={COPY.confirmNotYet}
+                      onPress={() => setConfirming(false)}
+                      disabled={busy}
+                      testID="peer-safety-cancel"
+                    />
+                  </View>
+                </View>
+              ) : null}
+
+              {(state === 'matched' || state === 'mismatched') && copy.action ? (
+                <PrimaryButton
+                  label={copy.action}
+                  onPress={() => void compareAgain()}
+                  disabled={busy}
+                  testID="peer-safety-recheck"
+                  style={{ marginTop: t.space.s5 }}
+                />
+              ) : null}
+
+              {/* The change is accepted, so the state is no longer `changed` —
+                  the instruction that state left behind still applies. */}
+              {showFollowUp && SAFETY_COPY.changed.followUp ? (
+                <InlineNotice
+                  message={SAFETY_COPY.changed.followUp}
+                  tone="pine"
+                  marginTop={t.space.s5}
+                />
+              ) : null}
+            </View>
           </View>
 
           {/* THEIR DEVICES: the per-device
@@ -1141,31 +1169,34 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
               presenting a fiction. The list is THIS device's own TOFU
               record (peer_devices), rendered from verified certificates —
               never the server's word. Absent entirely for the ordinary
-              single-device contact. */}
+              single-device contact. Each device is a card of its own, its
+              number drawn the way the card above draws theirs. */}
           {peerDeviceRows.length > 0 ? (
-            <View style={styles.blocking}>
-              <Text
-                accessibilityRole="header"
-                style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
-              >
-                {PEER_DEVICES.title}
-              </Text>
-              <Text
-                style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkBody }]}
-              >
-                {PEER_DEVICES.intro(who)}
-              </Text>
-              {peerDeviceRows.map(row => (
+            <View style={{ marginTop: t.space.s8 }}>
+              <GroupHeading label={PEER_DEVICES.title} />
+              {peerDeviceRows.map((row, index) => (
                 <View
                   key={row.userId}
-                  style={styles.deviceRow}
+                  style={[
+                    card(t, 'grouped'),
+                    edge,
+                    index > 0 && { marginTop: t.space.s4 },
+                  ]}
                   testID={`peer-device-${row.userId}`}
                 >
-                  <Text style={[t.type.compactBody, { color: t.color.inkStrong }]}>
+                  <Text style={[t.type.body, { color: t.color.inkStrong }]}>
                     {PEER_DEVICES.deviceLabel(row.class)} · {shortId(row.userId)}
                   </Text>
                   <Text
-                    style={[t.type.compactBody, { color: row.state === 'pending' ? t.color.warningInk : t.color.inkMuted }]}
+                    style={[
+                      t.type.secondary,
+                      {
+                        color:
+                          row.state === 'pending'
+                            ? t.color.warningInk
+                            : t.color.inkMuted,
+                      },
+                    ]}
                     testID={`peer-device-state-${row.userId}`}
                   >
                     {row.state === 'pending'
@@ -1182,7 +1213,10 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
                     />
                   ) : (
                     <Text
-                      style={[t.type.compactBody, { color: t.color.inkMuted }]}
+                      style={[
+                        t.type.secondary,
+                        { marginTop: t.space.s4, color: t.color.inkMuted },
+                      ]}
                       testID={`peer-device-number-${row.userId}`}
                     >
                       {PEER_DEVICES.noNumber}
@@ -1201,8 +1235,9 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
                       <>
                         <Text
                           style={[
-                            t.type.compactBody,
+                            t.type.secondary,
                             {
+                              marginTop: t.space.s4,
                               color: mismatched
                                 ? t.color.danger
                                 : matched
@@ -1219,7 +1254,12 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
                               : PEER_DEVICES.pairUnchecked}
                         </Text>
                         {deviceSafety.get(row.userId) ? (
-                          <View style={styles.pairActions}>
+                          <View
+                            style={[
+                              styles.inlineActions,
+                              { marginTop: t.space.s4, marginLeft: -t.space.s4 },
+                            ]}
+                          >
                             {matched || mismatched ? (
                               <TextAction
                                 label={PEER_DEVICES.pairRecheck}
@@ -1238,7 +1278,6 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
                                   tone="danger"
                                   onPress={() => markPairMismatched(row.userId)}
                                   testID={`peer-device-mismatch-${row.userId}`}
-                                  style={styles.action}
                                 />
                               </>
                             )}
@@ -1249,11 +1288,16 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
                   })()}
                 </View>
               ))}
-              <Text
-                style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkMuted }]}
-              >
-                {PEER_DEVICES.perPair}
-              </Text>
+              {/* The group's first sentence under the cards; why each pair
+                  has its own number waits behind the information line. */}
+              <Footnote>{PEER_DEVICES.intro(who)}</Footnote>
+              <View style={[edge, { marginTop: t.space.s2 }]}>
+                <InfoDisclosure
+                  label={PEER_INFO.devices}
+                  lines={[PEER_DEVICES.introMore, PEER_DEVICES.perPair]}
+                  testID="peer-devices-info"
+                />
+              </View>
             </View>
           ) : null}
 
@@ -1265,125 +1309,128 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
               things on their side would invite exactly the wrong inference. */}
           <RelaySection peerId={peerId} who={who} whoCap={whoCap} />
 
-          {/* Blocking. Same anatomy as the safety section above — header,
-              status rule, explanation, action — because it is the same kind of
-              thing: a per-person setting this device keeps to itself. What it
-              must never share is safetyStateFor's input; see the comment there. */}
-          <View style={styles.blocking}>
-            <Text
-              accessibilityRole="header"
-              style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
-            >
-              {DISAPPEAR.title}
-            </Text>
-            <Text
-              style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkBody }]}
-              testID="peer-disappear-status"
-            >
-              {disappearLabel(disappearSec) === null
-                ? DISAPPEAR.notSet
-                : DISAPPEAR.status(disappearLabel(disappearSec)!)}
-            </Text>
-            {/* The six chips wrap: the row has to hold '5 minutes'
-                through '4 weeks' at every type size, so it is a wrapping row
-                and not a scroller. */}
-            <View style={styles.disappearRow} testID="peer-disappear-row">
-              {DISAPPEAR_OPTIONS_PEER.map(option => {
-                const active = option.seconds === disappearSec;
-                // Off while they are blocked: the chips say so to
-                // VoiceOver AND to the eye — white with a gray edge and
-                // muted ink, never opacity or a fill — and a line beneath
-                // says why. `busy` disables the tap but keeps the live look:
-                // a write in flight is not a reason the person needs telling.
-                const locked = blockedAt != null;
-                const disabled = busy || locked;
-                return (
-                  <Pressable
-                    key={option.seconds}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active, disabled }}
-                    accessibilityLabel={option.label}
-                    testID={`peer-disappear-${option.seconds}`}
-                    disabled={disabled}
-                    onPress={() => {
-                      setDisappearFailed(false);
-                      const previous = disappearSec;
-                      setDisappearSec(option.seconds);
-                      void messaging
-                        .setDisappearTimer(peerId, option.seconds)
-                        .catch(() => {
-                          // Put the control back where it was: a switch that
-                          // stayed flipped after a failed write would claim a
-                          // guarantee neither phone actually has.
-                          setDisappearSec(previous);
-                          setDisappearFailed(true);
-                        });
-                    }}
-                    style={({ pressed }) => [
-                      styles.disappearChip,
-                      {
-                        minHeight: t.layout.touchTarget,
-                        borderRadius: t.radius.button,
-                        // White at rest, selected or locked: the edge and
-                        // the label carry the state; only a press fills it.
-                        backgroundColor:
-                          pressed && !active
-                            ? t.color.paperInset
-                            : t.color.paperSheet,
-                        borderColor:
-                          active && !locked ? t.color.pineLine : t.color.lineSoft,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        t.type.compactStrong,
+          {/* Disappearing messages: what the timer is now and the choices in
+              one cell, what it means under it. */}
+          <View style={{ marginTop: t.space.s8 }}>
+            <GroupHeading label={DISAPPEAR.title} />
+            <View style={[groupedCell(t), { padding: t.space.s6 }]}>
+              <Text
+                style={[t.type.body, { color: t.color.inkBody }]}
+                testID="peer-disappear-status"
+              >
+                {disappearLabel(disappearSec) === null
+                  ? DISAPPEAR.notSet
+                  : DISAPPEAR.status(disappearLabel(disappearSec)!)}
+              </Text>
+              {/* The six chips wrap: the row has to hold '5 minutes'
+                  through '4 weeks' at every type size, so it is a wrapping row
+                  and not a scroller. */}
+              <View
+                style={[
+                  styles.disappearRow,
+                  { gap: t.space.s4, marginTop: t.space.s5 },
+                ]}
+                testID="peer-disappear-row"
+              >
+                {DISAPPEAR_OPTIONS_PEER.map(option => {
+                  const active = option.seconds === disappearSec;
+                  // Off while they are blocked: the chips say so to
+                  // VoiceOver AND to the eye — the Surface with a gray edge and
+                  // muted ink, never opacity or a fill — and a line beneath
+                  // says why. `busy` disables the tap but keeps the live look:
+                  // a write in flight is not a reason the person needs telling.
+                  const locked = blockedAt != null;
+                  const disabled = busy || locked;
+                  return (
+                    <Pressable
+                      key={option.seconds}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active, disabled }}
+                      accessibilityLabel={option.label}
+                      testID={`peer-disappear-${option.seconds}`}
+                      disabled={disabled}
+                      onPress={() => {
+                        setDisappearFailed(false);
+                        const previous = disappearSec;
+                        setDisappearSec(option.seconds);
+                        void messaging
+                          .setDisappearTimer(peerId, option.seconds)
+                          .catch(() => {
+                            // Put the control back where it was: a switch that
+                            // stayed flipped after a failed write would claim a
+                            // guarantee neither phone actually has.
+                            setDisappearSec(previous);
+                            setDisappearFailed(true);
+                          });
+                      }}
+                      style={({ pressed }) => [
+                        styles.disappearChip,
                         {
-                          color: locked
-                            ? t.color.inkMuted
-                            : active
-                              ? t.color.pine
-                              : t.color.inkBody,
+                          minHeight: t.layout.touchTarget,
+                          paddingHorizontal: t.space.s5,
+                          borderRadius: t.radius.button,
+                          // The Surface at rest, selected or locked: the edge
+                          // and the label carry the state; only a press fills it.
+                          backgroundColor:
+                            pressed && !active
+                              ? t.color.paperInset
+                              : t.color.paperSheet,
+                          borderColor:
+                            active && !locked ? t.color.pineLine : t.color.lineSoft,
                         },
                       ]}
                     >
-                      {option.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+                      <Text
+                        style={[
+                          t.type.compactStrong,
+                          {
+                            color: locked
+                              ? t.color.inkMuted
+                              : active
+                                ? t.color.pine
+                                : t.color.inkBody,
+                          },
+                        ]}
+                      >
+                        {option.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
             </View>
             {blockedAt != null ? (
-              <Text
-                style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkMuted }]}
-                testID="peer-disappear-locked"
-              >
+              <Footnote testID="peer-disappear-locked">
                 {COPY.timerWhileBlocked}
-              </Text>
+              </Footnote>
             ) : null}
             {sendsNothing ? (
-              <Text
-                style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkMuted }]}
-                testID="peer-disappear-this-device"
-              >
+              <Footnote testID="peer-disappear-this-device">
                 {DISAPPEAR.thisDeviceOnly}
-              </Text>
+              </Footnote>
             ) : (
               <>
-                <Text
-                  style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkMuted }]}
-                >
-                  {DISAPPEAR.shared}
-                </Text>
-                <Text
-                  style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkMuted }]}
-                >
-                  {DISAPPEAR.limit}
-                </Text>
+                {/* That a change reaches both of you, and removes messages
+                    from both devices, is the cost of the choice, so it stays
+                    in the open; what the timer cannot stop waits behind the
+                    information line. */}
+                <Footnote>{TIMER_COST}</Footnote>
+                <View style={[edge, { marginTop: t.space.s2 }]}>
+                  <InfoDisclosure
+                    label={PEER_INFO.disappearing}
+                    lines={[TIMER_LIMIT]}
+                    testID="peer-disappear-info"
+                  />
+                </View>
               </>
             )}
             {disappearFailed ? (
-              <InlineError message={DISAPPEAR.failed} testID="peer-disappear-error" />
+              <View style={edge}>
+                <InlineError
+                  message={DISAPPEAR.failed}
+                  testID="peer-disappear-error"
+                />
+              </View>
             ) : null}
           </View>
 
@@ -1409,115 +1456,100 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
               would read as the escalation, which is backwards. */}
           <ReportSection peerId={peerId} closerRef={closeReportRef} />
 
-          <View style={styles.blocking}>
+          {/* Blocking, the last group: its state in words, then the one row
+              that blocks (or unblocks) in a cell of its own at the end of the
+              screen. What it must never share is safetyStateFor's input; see
+              the comment there. */}
+          <View style={{ marginTop: t.space.s8 }}>
+            <GroupHeading label={BLOCK.title} />
+            {/* The word carries the state, in the tone's ink. */}
             <Text
-              accessibilityRole="header"
-              style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
+              style={[
+                t.type.secondary,
+                edge,
+                { marginBottom: t.space.s4, color: t.color[blockTone.ink] },
+              ]}
+              testID="peer-block-status"
             >
-              {BLOCK.title}
+              {blockedAt != null ? BLOCK.statusLabel : BLOCK.notBlockedLabel}
             </Text>
-
-            <View style={styles.statusRow}>
-              <View
-                style={[
-                  styles.statusRule,
-                  { backgroundColor: t.color[blockTone.rule] },
-                ]}
-              />
-              {/* The rule is decorative; the word carries the meaning. */}
-              <Text
-                style={[t.type.utilityLabel, { color: t.color[blockTone.ink] }]}
-                testID="peer-block-status"
-              >
-                {blockedAt != null ? BLOCK.statusLabel : BLOCK.notBlockedLabel}
-              </Text>
-            </View>
 
             {blockedAt == null ? (
               <>
-                {BLOCK_EXPLAINER.map(line => (
-                  <Text
-                    key={line}
-                    style={[
-                      t.type.compactBody,
-                      styles.explainerLine,
-                      { color: t.color.inkMuted },
-                    ]}
-                  >
-                    {line}
-                  </Text>
-                ))}
-                {!confirmingBlock ? (
-                  <OutlineButton
-                    label={BLOCK.action}
-                    tone="warning"
-                    onPress={() => {
-                      setBlockFailed(false);
-                      setConfirmingBlock(true);
-                    }}
-                    disabled={busy}
-                    testID="peer-block"
-                    style={styles.action}
-                  />
-                ) : (
-                  <View style={styles.confirm}>
-                    <Text
-                      style={[t.type.bodyStrong, { color: t.color.inkStrong }]}
-                    >
-                      {BLOCK.confirmQuestion}
-                    </Text>
-                    <Text
-                      style={[
-                        t.type.compactBody,
-                        styles.panelLine,
-                        { color: t.color.inkBody },
-                      ]}
-                    >
-                      {BLOCK.confirmBody}
-                    </Text>
-                    <OutlineButton
-                      label={BLOCK.confirm}
-                      tone="warning"
-                      onPress={() => void blockPerson()}
+                <View style={groupedCell(t)}>
+                  {!confirmingBlock ? (
+                    <DestructiveRow
+                      label={BLOCK.action}
+                      onPress={() => {
+                        setBlockFailed(false);
+                        setConfirmingBlock(true);
+                      }}
                       disabled={busy}
-                      testID="peer-block-confirm"
-                      style={styles.action}
+                      testID="peer-block"
                     />
-                    {/* Three controls, never two: a question with only two
-                        answers and no exit is a trap. */}
-                    <View style={styles.confirmOut}>
-                      <TextAction
-                        label={BLOCK.cancel}
-                        onPress={() => setConfirmingBlock(false)}
+                  ) : (
+                    <View style={{ padding: t.space.s6 }}>
+                      <Text
+                        style={[t.type.bodyStrong, { color: t.color.inkStrong }]}
+                      >
+                        {BLOCK.confirmQuestion}
+                      </Text>
+                      <Text
+                        style={[
+                          t.type.compactBody,
+                          { marginTop: t.space.s4, color: t.color.inkBody },
+                        ]}
+                      >
+                        {BLOCK.confirmBody}
+                      </Text>
+                      <OutlineButton
+                        label={BLOCK.confirm}
+                        tone="danger"
+                        onPress={() => void blockPerson()}
                         disabled={busy}
-                        testID="peer-block-cancel"
+                        testID="peer-block-confirm"
+                        style={{ marginTop: t.space.s5 }}
                       />
+                      {/* Three controls, never two: a question with only two
+                          answers and no exit is a trap. */}
+                      <View
+                        style={[
+                          styles.textActionOut,
+                          { marginTop: t.space.s2, marginLeft: -t.space.s4 },
+                        ]}
+                      >
+                        <TextAction
+                          label={BLOCK.cancel}
+                          onPress={() => setConfirmingBlock(false)}
+                          disabled={busy}
+                          testID="peer-block-cancel"
+                        />
+                      </View>
                     </View>
-                  </View>
-                )}
+                  )}
+                </View>
+                {/* What blocking is, in one sentence under the row; what it
+                    does and does not do waits behind the information line.
+                    Its cost is said by the question above Block. */}
+                <Footnote>{BLOCKING_LEAD}</Footnote>
+                <View style={[edge, { marginTop: t.space.s2 }]}>
+                  <InfoDisclosure
+                    label={PEER_INFO.blocking}
+                    lines={BLOCKING_MORE}
+                    testID="peer-block-info"
+                  />
+                </View>
               </>
             ) : (
-              <>
-                <View
-                  style={[
-                    styles.panel,
-                    {
-                      backgroundColor: t.color.paperLayer,
-                      borderLeftColor: t.color.warningMark,
-                    },
-                  ]}
-                  testID="peer-blocked-panel"
-                >
-                  <Text
-                    style={[t.type.bodyStrong, { color: t.color.inkStrong }]}
-                  >
+              <View style={groupedCell(t)}>
+                <View style={{ padding: t.space.s6 }} testID="peer-blocked-panel">
+                  <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
                     {BLOCK.blockedTitle}
                   </Text>
                   <Text
                     style={[
                       t.type.compactBody,
-                      styles.panelLine,
-                      { color: t.color.inkBody },
+                      { marginTop: t.space.s4, color: t.color.inkBody },
                     ]}
                   >
                     {BLOCK.blockedBody}
@@ -1525,28 +1557,30 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
                   <Text
                     style={[
                       t.type.compactBody,
-                      styles.panelLine,
-                      { color: t.color.inkMuted },
+                      { marginTop: t.space.s4, color: t.color.inkMuted },
                     ]}
                   >
                     {BLOCK.blockedQuiet}
                   </Text>
                 </View>
                 {/* One tap, no second confirm: the sentence naming what is lost
-                    is read directly above the button, as `Compare again` is,
+                    is read directly above the row, as `Compare again` is,
                     and this app does not nag. */}
-                <PrimaryButton
+                <ActionRow
                   label={BLOCK.unblock}
+                  icon="lock-open-outline"
                   onPress={() => void unblockPerson()}
                   disabled={busy}
                   testID="peer-unblock"
-                  style={styles.action}
+                  first={false}
                 />
-              </>
+              </View>
             )}
 
             {blockFailed ? (
-              <InlineError message={BLOCK.failed} testID="peer-block-error" />
+              <View style={edge}>
+                <InlineError message={BLOCK.failed} testID="peer-block-error" />
+              </View>
             ) : null}
 
             {blockPartial ? (
@@ -1555,15 +1589,183 @@ export function PeerProfileScreen({ peerId, me, onBack }: Props) {
               // written, not which change it was carrying, and after a
               // relaunch nobody remembers. The action-moment announcements
               // above keep the directional sentences.
-              <InlineError
-                message={BLOCK.mirrorStale}
-                testID="peer-block-partial"
-              />
+              <View style={edge}>
+                <InlineError
+                  message={BLOCK.mirrorStale}
+                  testID="peer-block-partial"
+                />
+              </View>
             ) : null}
           </View>
         </View>
       </ScrollView>
     </View>
+  </GroundProvider>
+  );
+}
+
+/**
+ * How a name standing large stays readable at every text size: it grows only
+ * to 1.3x, a name of one word stays on one line and shrinks to fit rather than
+ * breaking inside the word, and a longer name takes at most two lines.
+ */
+function heroNameFit(name: string) {
+  return /\s/.test(name)
+    ? ({ numberOfLines: 2, maxFontSizeMultiplier: 1.3 } as const)
+    : ({
+        numberOfLines: 1,
+        adjustsFontSizeToFit: true,
+        minimumFontScale: 0.7,
+        maxFontSizeMultiplier: 1.3,
+      } as const);
+}
+
+/** A group's heading: the shared heading recipe, offered as a heading. */
+function GroupHeading({ label }: { label: string }) {
+  const t = useTheme();
+  return (
+    <Text accessibilityRole="header" style={groupedHeading(t)}>
+      {label}
+    </Text>
+  );
+}
+
+/** A sentence under a group that explains it: small print in the muted ink,
+ * on the edge the group's heading stands on. */
+function Footnote({
+  children,
+  testID,
+}: {
+  children: React.ReactNode;
+  testID?: string;
+}) {
+  const t = useTheme();
+  return (
+    <Text
+      {...(testID ? { testID } : {})}
+      style={[
+        t.type.compactBody,
+        {
+          marginTop: t.space.s4,
+          marginHorizontal: t.layout.gutter,
+          color: t.color.inkMuted,
+        },
+      ]}
+    >
+      {children}
+    </Text>
+  );
+}
+
+/**
+ * A row that starts something: the pale accent disc with its glyph, the label
+ * in the accent, at least a list row high. `first` is false for a row under
+ * another in the same cell, which draws the hairline from the label's edge.
+ */
+function ActionRow({
+  label,
+  icon,
+  onPress,
+  disabled,
+  testID,
+  first = true,
+}: {
+  label: string;
+  icon: IconName;
+  onPress: () => void;
+  disabled?: boolean;
+  testID: string;
+  first?: boolean;
+}) {
+  const t = useTheme();
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled: !!disabled }}
+      testID={testID}
+      style={({ pressed }) => [
+        groupedRow(t),
+        { minHeight: t.layout.rowHeight },
+        pressed && !disabled && { backgroundColor: t.color.pineWash },
+      ]}
+    >
+      <View
+        style={[
+          styles.disc,
+          {
+            width: t.layout.actionDisc,
+            height: t.layout.actionDisc,
+            borderRadius: t.radius.circle,
+            marginRight: t.space.s5,
+            backgroundColor: t.color.accentTint,
+          },
+        ]}
+      >
+        <Icon
+          name={icon}
+          size={t.layout.icon.action}
+          color={t.color.onAccentTint}
+        />
+      </View>
+      <View style={[groupedRowBody(t, first), { minHeight: t.layout.rowHeight }]}>
+        <Text
+          style={[
+            t.type.bodyStrong,
+            styles.rowLabel,
+            { color: disabled ? t.color.inkMuted : t.color.pine },
+          ]}
+        >
+          {label}
+        </Text>
+      </View>
+    </Pressable>
+  );
+}
+
+/**
+ * A row that destroys or cuts something off: the label alone in danger, no
+ * chevron, in a cell of its own at the end of the screen.
+ */
+function DestructiveRow({
+  label,
+  onPress,
+  disabled,
+  testID,
+}: {
+  label: string;
+  onPress: () => void;
+  disabled?: boolean;
+  testID: string;
+}) {
+  const t = useTheme();
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled: !!disabled }}
+      testID={testID}
+      style={({ pressed }) => [
+        groupedRow(t),
+        pressed && !disabled && { backgroundColor: t.color.dangerWash },
+      ]}
+    >
+      <View style={groupedRowBody(t, true)}>
+        <Text
+          style={[
+            t.type.body,
+            styles.rowLabel,
+            { color: disabled ? t.color.inkMuted : t.color.danger },
+          ]}
+        >
+          {label}
+        </Text>
+      </View>
+    </Pressable>
   );
 }
 
@@ -1590,7 +1792,7 @@ function SafetyGrid({
       accessible
       accessibilityLabel={spokenSafetyNumber(number)}
       {...(hint ? { accessibilityHint: hint } : {})}
-      style={styles.grid}
+      style={[styles.grid, { marginTop: t.space.s5 }]}
     >
       {safetyGroups(number).map((group, i) => (
         <Text
@@ -1601,7 +1803,7 @@ function SafetyGrid({
           importantForAccessibility="no-hide-descendants"
           adjustsFontSizeToFit
           numberOfLines={1}
-          // Charcoal: digits are text, and forest marks an action.
+          // The strong ink: digits are text, and the accent marks an action.
           style={[t.type.safetyNumber, styles.cell, { color: t.color.inkStrong }]}
         >
           {group}
@@ -1684,169 +1886,165 @@ function ReportSection({
   }, [peerId, reason]);
 
   return (
-    <View style={styles.report} testID="peer-report">
-      <Text
-        accessibilityRole="header"
-        style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
-      >
-        {REPORT_COPY.title}
-      </Text>
+    <View style={{ marginTop: t.space.s8 }} testID="peer-report">
+      <GroupHeading label={REPORT_COPY.title} />
 
       {sentId !== null ? (
-        <View
-          style={[
-            styles.panel,
-            {
-              backgroundColor: t.color.paperLayer,
-              borderLeftColor: t.color.pineLine,
-            },
-          ]}
-          testID="peer-report-sent"
-        >
-          <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
-            {REPORT_COPY.sentTitle}
-          </Text>
-          <Text
-            style={[
-              t.type.compactBody,
-              styles.panelLine,
-              { color: t.color.inkBody },
-            ]}
-          >
-            {REPORT_COPY.sentBody}
-          </Text>
-          {/* Reporting is not blocking, and someone who has just reported
-              harassment is exactly the person who should be told so. */}
-          <Text
-            style={[
-              t.type.compactBody,
-              styles.panelLine,
-              { color: t.color.inkMuted },
-            ]}
-          >
-            {REPORT_COPY.sentBlockHint}
-          </Text>
-          <Text
-            style={[t.type.timeStatus, styles.panelLine, { color: t.color.inkMuted }]}
-            testID="peer-report-reference"
-          >
-            {REPORT_COPY.sentReference(sentId)}
-          </Text>
+        <View style={groupedCell(t)}>
+          <View style={{ padding: t.space.s6 }} testID="peer-report-sent">
+            <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
+              {REPORT_COPY.sentTitle}
+            </Text>
+            <Text
+              style={[
+                t.type.compactBody,
+                { marginTop: t.space.s4, color: t.color.inkBody },
+              ]}
+            >
+              {REPORT_COPY.sentBody}
+            </Text>
+            {/* Reporting is not blocking, and someone who has just reported
+                harassment is exactly the person who should be told so. */}
+            <Text
+              style={[
+                t.type.compactBody,
+                { marginTop: t.space.s4, color: t.color.inkMuted },
+              ]}
+            >
+              {REPORT_COPY.sentBlockHint}
+            </Text>
+            <Text
+              style={[
+                t.type.compactBody,
+                { marginTop: t.space.s4, color: t.color.inkMuted },
+              ]}
+              testID="peer-report-reference"
+            >
+              {REPORT_COPY.sentReference(sentId)}
+            </Text>
+          </View>
         </View>
       ) : step === 'idle' ? (
         <>
-          <Text
-            style={[
-              t.type.compactBody,
-              styles.explainerLine,
-              { color: t.color.inkMuted },
-            ]}
-          >
-            {REPORT_COPY.intro}
-          </Text>
-          <TextAction
-            label={REPORT_COPY.action}
-            onPress={() => {
-              setFailure(null);
-              setStep('choosing');
-            }}
-            disabled={busy}
-            testID="peer-report-start"
-          />
-        </>
-      ) : (
-        <View style={styles.confirm}>
-          <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
-            {REPORT_COPY.reasonQuestion}
-          </Text>
-          {/* The timer's and the relay's idiom: chips in a
-              row, one selected — and SAID to be, so VoiceOver hears
-              "selected" rather than a bullet read out as a word. */}
-          <View style={styles.reasonRow}>
-            {REPORT_COPY.reasons.map(option => {
-              const active = reason === option.value;
-              return (
-                <Pressable
-                  key={option.value}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: active, disabled: busy }}
-                  accessibilityLabel={option.label}
-                  testID={`peer-report-reason-${option.value}`}
-                  disabled={busy}
-                  onPress={() => setReason(option.value)}
-                  style={({ pressed }) => [
-                    styles.reasonChip,
-                    {
-                      minHeight: t.layout.touchTarget,
-                      borderRadius: t.radius.button,
-                      backgroundColor:
-                        pressed && !active
-                          ? t.color.paperInset
-                          : t.color.paperSheet,
-                      borderColor: active ? t.color.pineLine : t.color.lineSoft,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      t.type.compactStrong,
-                      { color: active ? t.color.pine : t.color.inkBody },
-                    ]}
-                  >
-                    {option.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          {/* The consent sentence, above the send control. Its first clause is
-              the surprising fact — that nothing they wrote is included — since
-              in an encrypted messenger the surprise is that anything could
-              be. */}
-          <Text
-            style={[
-              t.type.compactBody,
-              styles.panelLine,
-              { color: t.color.inkBody },
-            ]}
-            testID="peer-report-consent"
-          >
-            {REPORT_COPY.attachIntro}
-          </Text>
-          <Text
-            style={[
-              t.type.compactBody,
-              styles.panelLine,
-              { color: t.color.inkMuted },
-            ]}
-            testID="peer-report-attached"
-          >
-            {REPORT_COPY.attachNone}
-          </Text>
-          <PrimaryButton
-            label={REPORT_COPY.submit}
-            onPress={() => void send()}
-            disabled={busy || reason === null}
-            testID="peer-report-submit"
-            style={styles.action}
-          />
-          {/* Three controls, never two — same rule as the block confirm. */}
-          <View style={styles.confirmOut}>
-            <TextAction
-              label={REPORT_COPY.cancel}
+          <View style={groupedCell(t)}>
+            <ActionRow
+              label={REPORT_COPY.action}
+              icon="flag-outline"
               onPress={() => {
-                setStep('idle');
-                setReason(null);
+                setFailure(null);
+                setStep('choosing');
               }}
               disabled={busy}
-              testID="peer-report-cancel"
+              testID="peer-report-start"
             />
+          </View>
+          <Footnote>{REPORT_COPY.intro}</Footnote>
+        </>
+      ) : (
+        <View style={groupedCell(t)}>
+          <View style={{ padding: t.space.s6 }}>
+            <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>
+              {REPORT_COPY.reasonQuestion}
+            </Text>
+            {/* The timer's and the relay's idiom: chips in a
+                row, one selected — and SAID to be, so VoiceOver hears
+                "selected" rather than a bullet read out as a word. */}
+            <View
+              style={[styles.reasonRow, { gap: t.space.s4, marginTop: t.space.s5 }]}
+            >
+              {REPORT_COPY.reasons.map(option => {
+                const active = reason === option.value;
+                return (
+                  <Pressable
+                    key={option.value}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active, disabled: busy }}
+                    accessibilityLabel={option.label}
+                    testID={`peer-report-reason-${option.value}`}
+                    disabled={busy}
+                    onPress={() => setReason(option.value)}
+                    style={({ pressed }) => [
+                      styles.reasonChip,
+                      {
+                        minHeight: t.layout.touchTarget,
+                        paddingHorizontal: t.space.s5,
+                        borderRadius: t.radius.button,
+                        backgroundColor:
+                          pressed && !active
+                            ? t.color.paperInset
+                            : t.color.paperSheet,
+                        borderColor: active ? t.color.pineLine : t.color.lineSoft,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        t.type.compactStrong,
+                        { color: active ? t.color.pine : t.color.inkBody },
+                      ]}
+                    >
+                      {option.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            {/* The consent sentence, above the send control. Its first clause is
+                the surprising fact — that nothing they wrote is included — since
+                in an encrypted messenger the surprise is that anything could
+                be. */}
+            <Text
+              style={[
+                t.type.compactBody,
+                { marginTop: t.space.s4, color: t.color.inkBody },
+              ]}
+              testID="peer-report-consent"
+            >
+              {REPORT_COPY.attachIntro}
+            </Text>
+            <Text
+              style={[
+                t.type.compactBody,
+                { marginTop: t.space.s4, color: t.color.inkMuted },
+              ]}
+              testID="peer-report-attached"
+            >
+              {REPORT_COPY.attachNone}
+            </Text>
+            {/* Outlined, not filled: the screen's one filled button is the
+                safety number's. */}
+            <OutlineButton
+              label={REPORT_COPY.submit}
+              onPress={() => void send()}
+              disabled={busy || reason === null}
+              testID="peer-report-submit"
+              style={{ marginTop: t.space.s5 }}
+            />
+            {/* Three controls, never two — same rule as the block confirm. */}
+            <View
+              style={[
+                styles.textActionOut,
+                { marginTop: t.space.s2, marginLeft: -t.space.s4 },
+              ]}
+            >
+              <TextAction
+                label={REPORT_COPY.cancel}
+                onPress={() => {
+                  setStep('idle');
+                  setReason(null);
+                }}
+                disabled={busy}
+                testID="peer-report-cancel"
+              />
+            </View>
           </View>
         </View>
       )}
 
       {failure !== null ? (
-        <InlineError message={failure} testID="peer-report-error" />
+        <View style={{ marginHorizontal: t.layout.gutter }}>
+          <InlineError message={failure} testID="peer-report-error" />
+        </View>
       ) : null}
     </View>
   );
@@ -1939,144 +2137,117 @@ function RelaySection({
   };
 
   return (
-    <View style={styles.calls} testID="peer-relay">
-      <Text
-        accessibilityRole="header"
-        style={[t.type.sectionTitle, { color: t.color.inkStrong }]}
-      >
-        {RELAY.title}
-      </Text>
-      <Text
-        style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkBody }]}
-        testID="peer-relay-status"
-      >
-        {status}
-      </Text>
-      <View style={styles.relayRow}>
-        {RELAY_OPTIONS.map(option => {
-          const active = choice === option.value;
-          return (
-            <Pressable
-              key={option.id}
-              accessibilityRole="button"
-              accessibilityState={{ selected: active }}
-              accessibilityLabel={option.label}
-              testID={`peer-relay-${option.id}`}
-              onPress={() => choose(option.value)}
-              style={({ pressed }) => [
-                styles.relayChip,
-                {
-                  minHeight: t.layout.touchTarget,
-                  borderRadius: t.radius.button,
-                  backgroundColor:
-                    pressed && !active
-                      ? t.color.paperInset
-                      : t.color.paperSheet,
-                  borderColor: active ? t.color.pineLine : t.color.lineSoft,
-                },
-              ]}
-            >
-              <Text
-                style={[
-                  t.type.compactStrong,
-                  { color: active ? t.color.pine : t.color.inkBody },
+    <View style={{ marginTop: t.space.s8 }} testID="peer-relay">
+      <GroupHeading label={RELAY.title} />
+      {/* What the next call will do and the three choices in one cell; the
+          price of each choice under it. */}
+      <View style={[groupedCell(t), { padding: t.space.s6 }]}>
+        <Text
+          style={[t.type.body, { color: t.color.inkBody }]}
+          testID="peer-relay-status"
+        >
+          {status}
+        </Text>
+        <View
+          style={[styles.relayRow, { gap: t.space.s4, marginTop: t.space.s5 }]}
+        >
+          {RELAY_OPTIONS.map(option => {
+            const active = choice === option.value;
+            return (
+              <Pressable
+                key={option.id}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                accessibilityLabel={option.label}
+                testID={`peer-relay-${option.id}`}
+                onPress={() => choose(option.value)}
+                style={({ pressed }) => [
+                  styles.relayChip,
+                  {
+                    minHeight: t.layout.touchTarget,
+                    paddingHorizontal: t.space.s5,
+                    borderRadius: t.radius.button,
+                    backgroundColor:
+                      pressed && !active
+                        ? t.color.paperInset
+                        : t.color.paperSheet,
+                    borderColor: active ? t.color.pineLine : t.color.lineSoft,
+                  },
                 ]}
               >
-                {option.label}
-              </Text>
-            </Pressable>
-          );
-        })}
+                <Text
+                  style={[
+                    t.type.compactStrong,
+                    { color: active ? t.color.pine : t.color.inkBody },
+                  ]}
+                >
+                  {option.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
       </View>
       {RELAY.explain(who, whoCap).map(line => (
-        <Text
-          key={line}
-          style={[t.type.compactBody, styles.explainerLine, { color: t.color.inkMuted }]}
-        >
-          {line}
-        </Text>
+        <Footnote key={line}>{line}</Footnote>
       ))}
-      {failed ? <InlineError message={RELAY.failed} testID="peer-relay-error" /> : null}
+      {failed ? (
+        <View style={{ marginHorizontal: t.layout.gutter }}>
+          <InlineError message={RELAY.failed} testID="peer-relay-error" />
+        </View>
+      ) : null}
     </View>
   );
 }
 
-// Shared action components keep button padding and disabled states consistent
-// across screens.
-
 const styles = StyleSheet.create({
   root: { flex: 1 },
   scroll: { flex: 1 },
-  scrollContent: { flexGrow: 1, paddingBottom: 32, alignItems: 'center' },
+  scrollContent: { flexGrow: 1, alignItems: 'center' },
   column: { width: '100%' },
-  headerSpacer: { width: 44, height: 44 },
 
-  hero: { marginTop: 24, alignItems: 'center' },
-  heroAvatar: { marginTop: 20 },
-  heroName: { marginTop: 16, textAlign: 'center' },
-  heroSharedAs: { marginTop: 6, maxWidth: 320, textAlign: 'center' },
-  heroAbout: { marginTop: 6, maxWidth: 320, textAlign: 'center' },
-  heroSource: { marginTop: 12, maxWidth: 320, textAlign: 'center' },
+  hero: { alignItems: 'center' },
+  centred: { textAlign: 'center' },
+  /** A line under the name: centred, at a reading width. */
+  heroLine: { maxWidth: 320, textAlign: 'center' },
 
-  nickname: { marginTop: 28 },
-  field: { marginTop: 8, minHeight: 52, paddingHorizontal: 14 },
-  nicknameActions: { flexDirection: 'row', marginLeft: -8, marginBottom: 4 },
+  /** Text actions side by side; the caller pulls the first label onto the
+   * edge despite the action's own padding. */
+  inlineActions: { flexDirection: 'row', alignItems: 'center' },
+  /** A lone text action under a question, its label on the edge. */
+  textActionOut: { alignSelf: 'flex-start' },
 
-  identity: { marginTop: 28 },
-
-  safety: { marginTop: 28 },
-  blocking: { marginTop: 28 },
-  deviceRow: { marginTop: 12 },
-  pairActions: { flexDirection: 'row', alignItems: 'center', marginLeft: -8 },
-  report: { marginTop: 28 },
-  statusRow: { flexDirection: 'row', alignItems: 'center', marginTop: 8 },
-  statusRule: {
-    width: 3,
-    alignSelf: 'stretch',
-    minHeight: 15,
-    marginRight: 12,
-  },
-  grid: { marginTop: 12, flexDirection: 'row', flexWrap: 'wrap' },
+  grid: { flexDirection: 'row', flexWrap: 'wrap' },
   cell: { width: '33.333%' },
-  disappearRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12 },
+  disappearRow: { flexDirection: 'row', flexWrap: 'wrap' },
   disappearChip: {
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 14,
     borderWidth: 1,
   },
-  calls: { marginTop: 28 },
   // The timer chips' geometry, under its own name rather than shared with
   // them: three labels that are words rather than durations wrap at a
   // different width, and a shared token would make tuning one retune the
   // other. `flexWrap` earns its place here — "Always relay" and "Allow direct"
   // do not fit beside each other on a small phone at large text sizes.
-  relayRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12 },
+  relayRow: { flexDirection: 'row', flexWrap: 'wrap' },
   relayChip: {
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 14,
     borderWidth: 1,
   },
-  explainerLine: { marginTop: 8 },
-  /** Its own breathing room under the identity sheet — one line, no rule,
-   * no heading; it is context, not a section. */
-  originLine: { marginTop: 12 },
-  panel: { marginTop: 12, borderLeftWidth: 3, padding: 12 },
-  panelLine: { marginTop: 8 },
-  action: { marginTop: 12 },
-  confirm: { marginTop: 16 },
-  // Negative margin keeps the label optically on the gutter despite the
-  // pressable's own padding, as the shared inline actions do.
-  confirmOut: { marginTop: 4, marginLeft: -8, alignSelf: 'flex-start' },
   // The report reasons' chip geometry, under its own name for the relay
   // row's reason: five labels that are phrases wrap at their own width,
   // and a shared token would make tuning one retune the others.
-  reasonRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12 },
+  reasonRow: { flexDirection: 'row', flexWrap: 'wrap' },
   reasonChip: {
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 14,
     borderWidth: 1,
   },
+
+  /** The action disc: its glyph centred. */
+  disc: { alignItems: 'center', justifyContent: 'center' },
+  /** A row's label takes the row's width, so a long one wraps. */
+  rowLabel: { flex: 1 },
 });

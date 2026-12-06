@@ -10,9 +10,9 @@
  *  - granted: it was a cancel (or no usable camera, which both scanners
  *    report as a cancel) — silent, and nothing on screen changes;
  *  - refused on iOS: the Link-device sentence, word for word, and Open
- *    Settings;
+ *    system settings;
  *  - refused on Android: Try again first, which asks the system directly
- *    (RN core's PermissionsAndroid) and turns into Open Settings in place
+ *    (RN core's PermissionsAndroid) and turns into Open system settings in place
  *    once Android will not ask any more — without launching the scanner, so
  *    a permanent refusal never flashes the black secure scanner screen.
  *
@@ -186,7 +186,7 @@ describe('a scan that reads nothing', () => {
     expect(nativeCall.cameraPermission).toHaveBeenCalledTimes(1);
   });
 
-  test('iOS, refused: the Link-device sentence and Open Settings, which opens Settings', async () => {
+  test('iOS, refused: the Link-device sentence and Open system settings, which opens them', async () => {
     setPlatform('ios');
     const settings = jest.spyOn(Linking, 'openSettings');
     const tree = await render();
@@ -208,7 +208,7 @@ describe('a scan that reads nothing', () => {
   });
 
   test.each(['undetermined', 'denied'])(
-    'Android, %s: the first refusal offers Try again; a second refused scan offers Open Settings',
+    'Android, %s: the first refusal offers Try again; a second refused scan offers Open system settings',
     async permission => {
       setPlatform('android');
       const tree = await render();
@@ -242,7 +242,7 @@ describe('Android Try again asks the system directly', () => {
     expect(has(tree, 'start-chat-error')).toBe(false);
   });
 
-  test('never ask again: Open Settings replaces it in place, the scanner is not launched, and focus moves to the new button', async () => {
+  test('never ask again: Open system settings replaces it in place, the scanner is not launched, and focus moves to the new button', async () => {
     setPlatform('android');
     jest.spyOn(PermissionsAndroid, 'request').mockResolvedValue('never_ask_again');
     const focusSpy = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus');

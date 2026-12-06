@@ -15,14 +15,19 @@
  * jest Keychain in between): request on one mount, unmount (the relock),
  * mount again inside the window. Clock and timers move in lock-step. */
 import React from 'react';
-import ReactTestRenderer from 'react-test-renderer';
+import { StyleSheet, Text } from 'react-native';
+import ReactTestRenderer, { type ReactTestInstance } from 'react-test-renderer';
 import * as api from '../src/api';
 import * as accounts from '../src/accounts';
 import { ACCOUNTS_COPY } from '../src/accountsCopy';
+import { DEVICE_NOUN } from '../src/deviceNoun';
 import * as db from '../src/db';
 import * as reauth from '../src/reauth';
 import { RecoveryScreen } from '../src/screens/RecoveryScreen';
 import { session } from '../src/session';
+import { ThemeProvider, themeTokens } from '../src/theme';
+import { OutlineButton, PrimaryButton, ScreenHeader } from '../src/ui/primitives';
+import * as recipes from '../src/ui/recipes';
 
 jest.mock('../src/registration', () => ({
   createOrRestoreAccount: jest.fn(),
@@ -238,5 +243,101 @@ describe('the resend minute and the pending wait', () => {
     expect(ACCOUNTS_COPY.waitLabel(60_000)).toBe('1 minute');
     expect(ACCOUNTS_COPY.waitLabel(20_000)).toBe('less than a minute');
     expect(ACCOUNTS_COPY.waitLabel(-5)).toBe('less than a minute');
+  });
+});
+
+/* ── how the screen is drawn ──────── */
+
+describe('the set-up screen’s anatomy', () => {
+  const t = themeTokens('light');
+  const styleOf = (n: ReactTestInstance) => StyleSheet.flatten(n.props.style) as Record<string, unknown>;
+  const host = (tree: ReactTestRenderer.ReactTestRenderer, testID: string) =>
+    tree.root.findAll(n => n.props.testID === testID && typeof n.type === 'string')[0]!;
+
+  test('a bar with Back alone, and the title in the page: centred, in the display role, a header', async () => {
+    const tree = await mount();
+    const bar = tree.root.findByType(ScreenHeader);
+    expect(bar.props.title).toBeUndefined();
+    expect(bar.props.testIDBack).toBe('recovery-back');
+    const title = host(tree, 'recovery-title');
+    expect(title.props.children).toBe(ACCOUNTS_COPY.recoverTitle);
+    expect(title.props.accessibilityRole).toBe('header');
+    expect(title.props.maxFontSizeMultiplier).toBe(1.3);
+    expect(styleOf(title)).toMatchObject({ ...t.type.display, textAlign: 'center' });
+    tree.unmount();
+  });
+
+  test('the address is labelled above the shared field, which takes the pine outline while focused', async () => {
+    const tree = await mount();
+    const label = tree.root
+      .findAllByType(Text)
+      .find(n => n.props.children === ACCOUNTS_COPY.recoverEmailLabel)!;
+    expect(styleOf(label)).toMatchObject({ ...t.type.secondary, color: t.color.inkMuted });
+    const field = () => host(tree, 'recovery-email-input');
+    expect(styleOf(field())).toMatchObject(recipes.field(t));
+    expect(field().props.placeholderTextColor).toBe(recipes.placeholderColor(t));
+    await ReactTestRenderer.act(async () => {
+      node(tree, 'recovery-email-input', 'onFocus')!.props.onFocus();
+    });
+    expect(styleOf(field())).toMatchObject({ ...recipes.field(t), ...recipes.fieldFocused(t) });
+    tree.unmount();
+  });
+
+  test('the code is typed into the shared field in the monospace face it is compared in', async () => {
+    const tree = await mount();
+    await press(tree, 'recovery-have-code');
+    const field = host(tree, 'recovery-code-input');
+    expect(styleOf(field)).toMatchObject({
+      backgroundColor: recipes.field(t).backgroundColor,
+      borderRadius: recipes.field(t).borderRadius,
+      minHeight: recipes.field(t).minHeight,
+      ...t.type.utilityData,
+    });
+    tree.unmount();
+  });
+
+  test('once the code field is open, Start recovery is the one filled button and asking again is outlined, with the same label and press', async () => {
+    const send = jest.spyOn(api, 'apiRecoveryRequestCode').mockResolvedValue(undefined);
+    const tree = await mount();
+    expect(tree.root.findAllByType(PrimaryButton).map(n => n.props.testID)).toEqual([
+      'recovery-request-code',
+    ]);
+    await type(tree, 'recovery-email-input', 'alice@example.com');
+    await press(tree, 'recovery-request-code');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(tree.root.findAllByType(PrimaryButton).map(n => n.props.testID)).toEqual([
+      'recovery-verify',
+    ]);
+    const again = tree.root.findAllByType(OutlineButton);
+    expect(again.map(n => n.props.testID)).toEqual(['recovery-request-code']);
+    expect(again[0]!.props.label).toBe(ACCOUNTS_COPY.requestAgainIn('1:00'));
+    expect(again[0]!.props.disabled).toBe(true);
+    tree.unmount();
+  });
+
+  test.each(['light', 'dark'] as const)('in %s, before an account exists, the step names this device over the one filled button', async mode => {
+    const tokens = themeTokens(mode);
+    let tree!: ReactTestRenderer.ReactTestRenderer;
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(
+        <ThemeProvider mode={mode}>
+          <RecoveryScreen
+            profile={null}
+            onBack={jest.fn()}
+            onCreateIdentity={jest.fn()}
+            onDone={jest.fn()}
+          />
+        </ThemeProvider>,
+      );
+    });
+    const step = tree.root
+      .findAllByType(Text)
+      .find(n => n.props.children === ACCOUNTS_COPY.recoverNeedsIdentity)!;
+    expect(styleOf(step)).toMatchObject({ ...tokens.type.secondary, color: tokens.color.inkMuted });
+    expect(tree.root.findAllByType(PrimaryButton).map(n => n.props.testID)).toEqual([
+      'recovery-create-identity',
+    ]);
+    expect(tree.root.findByType(PrimaryButton).props.label).toBe(`Set up this ${DEVICE_NOUN}`);
+    tree.unmount();
   });
 });

@@ -21,11 +21,11 @@
  * workspace — App.tsx calls this after `enterRealWorkspace` routed to
  * chats, and on the foreground edge under the same
  * `session.mode === 'real'` gate the socket resume uses. The decoy arm
- * calls it to DISCARD: a tap must not decorate the decoy with a thread its
- * database cannot explain, and the intent must not outlive the coerced
- * session to teleport a later real unlock. Nothing here touches lock.ts
- * and nothing here can — the tap path ends in a file, the unlock rules,
- * and this runs strictly after the verdict.
+ * DISCARDS it unread (`discardPendingNav`): a tap must not decorate the
+ * decoy with a thread its database cannot explain, and the intent must not
+ * outlive the coerced session to teleport a later real unlock. Nothing here
+ * touches lock.ts and nothing here can — the tap path ends in a file, the
+ * unlock rules, and this runs strictly after the verdict.
  */
 
 import { deleteSharedState, readSharedState } from 'tacendum-crypto';
@@ -84,4 +84,20 @@ export async function consumePendingNav(
   if (now - ts > PENDING_NAV_TTL_MS) return null;
   if (ts - now > MAX_FUTURE_SKEW_MS) return null;
   return m[3];
+}
+
+/**
+ * Delete a waiting tap WITHOUT reading it: the decoy arm's call. The line
+ * names a real-workspace conversation and when it was tapped, and neither
+ * may enter a decoy session; deleting it also stops it from opening that
+ * conversation in a later one. Delete-of-absent is success on both
+ * platforms, so there is nothing to look at first. Never throws.
+ */
+export async function discardPendingNav(): Promise<void> {
+  try {
+    await deleteSharedState(PENDING_NAV_FILE);
+  } catch {
+    // A tap that could not be deleted stays unread, and must not stop the
+    // decoy opening.
+  }
 }

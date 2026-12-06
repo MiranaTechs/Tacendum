@@ -108,9 +108,10 @@ describe('what the section says about itself', () => {
     expect(open).toContain('kept until one of you removes it');
     expect(open).toContain('disappear on a timer');
     expect(open).toContain('pasteboard');
-    // "every app on this iPhone" — the noun rides the device token
-    // (jest's default Platform is iOS-phone), naming the device it really is.
-    expect(open).toContain('every app on this iPhone');
+    expect(VAULT_CONSEQUENCE[1]).toBe(
+      'Copy puts the value on the iPhone pasteboard, where apps on this iPhone can read it — and, with Universal Clipboard on, so can your other Apple devices. If Tacendum is still running, it tries to clear it after a minute.',
+    );
+    expect(open).not.toMatch(/sign(ed)? (in|out)/i);
 
     // The rest is "what this is", behind the affordance.
     expect(behind).toContain('not a stronger lock');

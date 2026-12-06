@@ -464,14 +464,37 @@ test('the real code opens the real workspace', async () => {
 
 const NUDGE_USER_ID = '01KYDBSSDJSPC9J0E5N2AWMJ5Y';
 
-/** A real workspace holding a finished, NAMED account (back.android's
- * fixture): the naming nudge is not owed, so the lock nudge is the one on
- * the list. */
+/** A real workspace holding a finished, NAMED account with one chat
+ * (back.android's fixture, plus the chat): the naming nudge is not owed, and
+ * the lock nudge waits for a list with a chat, so it is the one on the
+ * list. */
 function seedRealWorkspaceWithProfile(): void {
   const instance: FakeDb = {
     name: 'tacendum.sqlite',
     execute: jest.fn(async (sql: string) => {
       const s = String(sql);
+      if (s.includes('FROM chats ORDER BY')) {
+        return {
+          rows: [
+            {
+              peerId: '01HQBBBB00000000000000000A',
+              displayName: 'Sam',
+              lastMessageAt: 1,
+              lastMessageText: 'see you',
+              about: null,
+              avatarB64: null,
+              profileVersion: null,
+              safetyCheckedAt: null,
+              localName: null,
+              createdAt: 1,
+              lastOpenedAt: null,
+              identityChangedAt: null,
+              safetyMismatchAt: null,
+              pinnedAt: null,
+            },
+          ],
+        };
+      }
       if (s.includes('FROM profile')) {
         return {
           rows: [

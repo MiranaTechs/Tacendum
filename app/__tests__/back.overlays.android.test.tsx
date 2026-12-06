@@ -54,7 +54,7 @@ jest.mock('react-native/Libraries/Utilities/Platform', () => ({
 // as AccountPhoneScreen.test.tsx does.
 jest.mock('../src/phoneUi', () => ({ PHONE_UI_ENABLED: true }));
 jest.mock('../src/registration', () => ({
-  createOrRestoreAccount: jest.fn(),
+  registerAccount: jest.fn(),
   deleteAccount: jest.fn(),
 }));
 // ProfileScreen reaches the photo picker through `../src/media`; the pod is
@@ -159,6 +159,20 @@ async function unmount(
 ): Promise<void> {
   await ReactTestRenderer.act(async () => {
     tree.unmount();
+  });
+}
+
+/** A finger held on a chat row: what opens its actions drawer. */
+async function longPress(
+  tree: ReactTestRenderer.ReactTestRenderer,
+  peerId: string,
+): Promise<void> {
+  const row = tree.root
+    .findAllByProps({ testID: `chat-${peerId}` })
+    .find(n => typeof n.props.onLongPress === 'function');
+  if (!row) throw new Error(`no chat row for ${peerId}`);
+  await ReactTestRenderer.act(async () => {
+    row.props.onLongPress();
   });
 }
 
@@ -356,7 +370,6 @@ describe('ChatListScreen', () => {
         onOpenChat={jest.fn()}
         onOpenProfile={jest.fn()}
         onStartChat={jest.fn()}
-        onStartRoom={jest.fn()}
       />,
     );
   }
@@ -368,7 +381,7 @@ describe('ChatListScreen', () => {
     // route means leaving the app. Consuming it here would trap a person.
     expect(await pressBack()).toBe(false);
 
-    await press(tree, `chat-more-${SAM}`);
+    await longPress(tree, SAM);
     expect(has(tree, `chat-drawer-${SAM}`)).toBe(true);
     expect(await pressBack()).toBe(true);
     expect(has(tree, `chat-drawer-${SAM}`)).toBe(false);
@@ -376,7 +389,7 @@ describe('ChatListScreen', () => {
 
     // From the delete question, one press closes the drawer entirely — the
     // same place its own "Keep" goes, not back to the actions row.
-    await press(tree, `chat-more-${SAM}`);
+    await longPress(tree, SAM);
     await press(tree, `chat-delete-${SAM}`);
     expect(has(tree, `chat-delete-confirm-${SAM}`)).toBe(true);
     expect(await pressBack()).toBe(true);
@@ -388,7 +401,7 @@ describe('ChatListScreen', () => {
 
   it('closes the block question the same way', async () => {
     const tree = await render();
-    await press(tree, `chat-more-${SAM}`);
+    await longPress(tree, SAM);
     await press(tree, `chat-block-${SAM}`);
     expect(has(tree, `chat-block-panel-${SAM}`)).toBe(true);
     expect(await pressBack()).toBe(true);
@@ -414,8 +427,6 @@ describe('ProfileScreen', () => {
         profile={PROFILE}
         onBack={jest.fn()}
         onProfileChanged={jest.fn()}
-        onOpenSettings={jest.fn()}
-        onSignedOut={jest.fn()}
       />,
     );
   }
@@ -434,51 +445,6 @@ describe('ProfileScreen', () => {
     expect(has(tree, 'profile-edit')).toBe(true);
     expect(await pressBack()).toBe(false);
     await unmount(tree);
-  });
-
-  it('closes the sign-out question', async () => {
-    const tree = await render();
-    await press(tree, 'profile-sign-out');
-    expect(has(tree, 'profile-sign-out-confirm')).toBe(true);
-    expect(await pressBack()).toBe(true);
-    expect(has(tree, 'profile-sign-out-confirm')).toBe(false);
-    expect(await pressBack()).toBe(false);
-    await unmount(tree);
-  });
-
-  it('refuses the press in the very tick the delete starts', async () => {
-    // WHY THE MID-FLIGHT GUARD READS A REF AND NOT THE STATE MIRROR.
-    // `confirmSignOut` sets its synchronous latch and only then asks React
-    // for a render. A press landing between the two — one tick, and the tick
-    // a real thumb can hit — must see the latch. Reading the state mirror
-    // instead closes the panel while `deleteAccount` is already running, and
-    // the router pops the route out from under it.
-    jest
-      .spyOn(lock, 'status')
-      .mockResolvedValue({ enabled: false, autolockSec: 0 });
-    const { deleteAccount } = jest.requireMock('../src/registration') as {
-      deleteAccount: jest.Mock;
-    };
-    deleteAccount.mockImplementation(() => new Promise<void>(() => {}));
-
-    const tree = await render();
-    await press(tree, 'profile-sign-out');
-    const confirm = tree.root
-      .findAllByProps({ testID: 'profile-sign-out-confirm' })
-      .find(n => typeof n.props.onPress === 'function');
-    if (!confirm) throw new Error('no sign-out confirm');
-
-    let consumed = false;
-    await ReactTestRenderer.act(async () => {
-      confirm.props.onPress();
-      consumed = dispatch();
-    });
-
-    expect(deleteAccount).toHaveBeenCalled();
-    expect(consumed).toBe(true);
-    expect(has(tree, 'profile-sign-out-confirm')).toBe(true);
-    await unmount(tree);
-    deleteAccount.mockReset();
   });
 });
 
@@ -517,6 +483,65 @@ describe('SettingsScreen', () => {
     expect(has(tree, 'settings-category-privacy')).toBe(true);
     expect(await pressBack()).toBe(false);
     await unmount(tree);
+  });
+
+  async function renderAccount() {
+    return mount(
+      <SettingsScreen
+        initialSection="account"
+        onOpenLinkedDevices={jest.fn()}
+        onOpenAccountEmail={jest.fn()}
+        onSignedOut={jest.fn()}
+      />,
+    );
+  }
+
+  it('closes the Delete account question before the Account page under it', async () => {
+    const tree = await renderAccount();
+    await press(tree, 'profile-sign-out');
+    expect(has(tree, 'profile-sign-out-confirm')).toBe(true);
+    expect(await pressBack()).toBe(true);
+    expect(has(tree, 'profile-sign-out-confirm')).toBe(false);
+    expect(has(tree, 'profile-sign-out')).toBe(true);
+    // Then the Account page itself, to the Settings root.
+    expect(await pressBack()).toBe(true);
+    expect(has(tree, 'settings-category-account')).toBe(true);
+    await unmount(tree);
+  });
+
+  it('refuses the press in the very tick the delete starts', async () => {
+    // WHY THE MID-FLIGHT GUARD READS A REF AND NOT THE STATE MIRROR.
+    // `confirmSignOut` sets its synchronous latch and only then asks React
+    // for a render. A press landing between the two — one tick, and the tick
+    // a real thumb can hit — must see the latch. Reading the state mirror
+    // instead closes the panel while `deleteAccount` is already running, and
+    // the router pops the route out from under it.
+    jest
+      .spyOn(lock, 'status')
+      .mockResolvedValue({ enabled: false, autolockSec: 0 });
+    const { deleteAccount } = jest.requireMock('../src/registration') as {
+      deleteAccount: jest.Mock;
+    };
+    deleteAccount.mockImplementation(() => new Promise<void>(() => {}));
+
+    const tree = await renderAccount();
+    await press(tree, 'profile-sign-out');
+    const confirm = tree.root
+      .findAllByProps({ testID: 'profile-sign-out-confirm' })
+      .find(n => typeof n.props.onPress === 'function');
+    if (!confirm) throw new Error('no sign-out confirm');
+
+    let consumed = false;
+    await ReactTestRenderer.act(async () => {
+      confirm.props.onPress();
+      consumed = dispatch();
+    });
+
+    expect(deleteAccount).toHaveBeenCalled();
+    expect(consumed).toBe(true);
+    expect(has(tree, 'profile-sign-out-confirm')).toBe(true);
+    await unmount(tree);
+    deleteAccount.mockReset();
   });
 
   it('returns the licences page to the menu, the way its own Done does', async () => {
@@ -775,31 +800,30 @@ describe('GroupProfileScreen', () => {
   });
 });
 
-describe('RegisterScreen — the amendment, not a ninth registration', () => {
-  // This screen already answered the press: it refused while the create call
-  // was in flight and yielded otherwise, which meant the consent
-  // sheet — a hovering surface with a scrim and a "Not yet" of its own — was
-  // one of the overlays back popped straight through, to the landing screen.
-  // The existing handler grows the case it lacked.
+describe('RegisterScreen — one page, no sheet to close', () => {
+  // The set-up screen has no overlay of its own any more: back yields to the
+  // router (register pops to Welcome) whenever no create call is running,
+  // ticked consent or not, and is swallowed while one is, so the answer has
+  // a surface to land on.
   async function render() {
     return mount(
       <RegisterScreen onRegistered={jest.fn()} onBack={jest.fn()} />,
     );
   }
 
-  it('dismisses the consent sheet instead of leaving for the landing screen', async () => {
+  it('yields to the router, and refuses only while the account is being made', async () => {
+    const reg = jest.requireMock('../src/registration') as {
+      registerAccount: jest.Mock;
+    };
+    reg.registerAccount.mockReturnValueOnce(new Promise(() => {}));
     const tree = await render();
     expect(await pressBack()).toBe(false);
 
     await press(tree, 'register-consent');
-    await press(tree, 'create-identity');
-    expect(has(tree, 'register-sheet')).toBe(true);
-
-    expect(await pressBack()).toBe(true);
-    expect(has(tree, 'register-sheet')).toBe(false);
-    // The consent is not undone by walking out of the sheet — the checkbox
-    // stays ticked, which is what "Not yet" has always done.
     expect(await pressBack()).toBe(false);
+
+    await press(tree, 'create-identity');
+    expect(await pressBack()).toBe(true);
     await unmount(tree);
   });
 });

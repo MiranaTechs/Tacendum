@@ -1,11 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The adaptive icon's foreground: the app icon's two bars, in
-     its 1024 space, mapped onto the 72dp visible area centred in the
-     108dp layer (scale 72/1024, offset 18dp), so the mark keeps the iOS
-     icon's proportions and stays inside the 66dp safe zone. The upper-left
-     bar is OUTLINED (a 42-unit forest stroke, transparent fill) and the
-     lower-right bar is SOLID forest: the two are told apart by value, never
-     by hue. -->
+<!-- The adaptive icon's foreground: the mark's two speech bubbles in white,
+     the app icon's paths in its 1024 space, mapped onto the 72dp visible
+     area centred in the 108dp layer (scale 72/1024, offset 18dp, less the
+     icon's lift of 46 units: 18 - 46 x 72/1024 = 14.765625), so the mark
+     keeps the iOS icon's proportions. The mark's box is 32.1..75.9 x
+     35.9..72.3, and no point of it, tails included, lies more than 25.7dp
+     from the centre: inside the 33dp radius of the 66dp safe zone.
+     The upper-left bubble is a ring (evenOdd: its inside stays clear and
+     shows the background layer); the lower-right bubble is filled. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
@@ -13,16 +15,18 @@
     android:viewportHeight="108">
     <group
         android:translateX="18"
-        android:translateY="18"
+        android:translateY="14.765625"
         android:scaleX="0.0703125"
         android:scaleY="0.0703125">
         <path
-            android:strokeColor="#0E6B45"
-            android:strokeWidth="42"
-            android:fillColor="#00000000"
-            android:pathData="M300.5,400 h228 a42.5,42.5 0 0 1 0,85 h-228 a42.5,42.5 0 0 1 0,-85 z"/>
+            android:fillColor="#FFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M300 300 H600 A100 100 0 0 1 600 500 H300 A100 100 0 0 1 300 300 Z M300 344 H600 A56 56 0 0 1 600 456 H300 A56 56 0 0 1 300 344 Z"/>
         <path
-            android:fillColor="#0E6B45"
-            android:pathData="M496.5,535 h248 a63.5,63.5 0 0 1 0,127 h-248 a63.5,63.5 0 0 1 0,-127 z"/>
+            android:fillColor="#FFFFFF"
+            android:pathData="M292 488 L404 498 L262 574 Q242 584 246 562 Z"/>
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M424 532 H724 A100 100 0 0 1 724 732 L766 808 Q772 822 758 816 L632 732 H424 A100 100 0 0 1 424 532 Z"/>
     </group>
 </vector>

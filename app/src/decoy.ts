@@ -199,7 +199,7 @@ export function garbleSentence(rng: Rng): string {
 function fakePeerId(rng: Rng): string {
   let id = '';
   for (let i = 0; i < 26; i++) {
-    id += CROCKFORD[Math.floor(rng() * CROCKFORD.length)];
+    id += CROCKFORD[Math.floor(rng() * (i === 0 ? 8 : CROCKFORD.length))];
   }
   return id;
 }

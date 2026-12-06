@@ -18,7 +18,10 @@ import React from 'react';
 import { StyleSheet } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import { ThemeProvider, themeTokens } from '../src/theme';
+import { GroundProvider } from '../src/ui/ground';
+import { InlineError } from '../src/ui/primitives';
 import { QrPanel } from '../src/ui/QrPanel';
+import { card } from '../src/ui/recipes';
 
 const nativeQr = jest.requireMock('tacendum-qr') as {
   encodePng: jest.Mock;
@@ -64,10 +67,10 @@ describe('QrPanel encodes a scannable code in either palette', () => {
 
     const [text, , darkHex, lightHex] = nativeQr.encodePng.mock.calls[0];
     expect(darkHex).toBe(light.color.inkStrong);
-    expect(lightHex).toBe(light.color.paperSheet);
+    expect(lightHex).toBe(light.color.paperGround);
     // The failure this pins: handing the dark tokens over inverts the code.
     expect(darkHex).not.toBe(dark.color.inkStrong);
-    expect(lightHex).not.toBe(dark.color.paperSheet);
+    expect(lightHex).not.toBe(dark.color.paperGround);
     // And the payload is still the bare id — no URL, no scheme (QR guardrail).
     expect(text).toBe(ID);
 
@@ -87,7 +90,8 @@ describe('QrPanel encodes a scannable code in either palette', () => {
     // card it sits on is not. A regression that themed the code by theming
     // the panel would fail the assertion above and pass this one.
     expect(panelStyle(tree).backgroundColor).toBe(dark.color.paperSheet);
-    expect(panelStyle(tree).borderColor).toBe(dark.color.lineSoft);
+    // The card has no outline: its fill alone sets it off the page.
+    expect(panelStyle(tree).borderWidth).toBeUndefined();
 
     await ReactTestRenderer.act(() => {
       tree.unmount();
@@ -103,7 +107,8 @@ describe('QrPanel encodes a scannable code in either palette', () => {
 
     const [, , darkHex, lightHex] = nativeQr.encodePng.mock.calls[0];
     expect(darkHex).toBe(light.color.inkStrong);
-    expect(lightHex).toBe(light.color.paperSheet);
+    // The code prints on white; the panel around it is the Surface.
+    expect(lightHex).toBe(light.color.paperGround);
     expect(panelStyle(tree).backgroundColor).toBe(light.color.paperSheet);
 
     await ReactTestRenderer.act(() => {
@@ -137,4 +142,44 @@ describe('QrPanel encodes a scannable code in either palette', () => {
       tree.unmount();
     });
   });
+});
+
+describe('QrPanel is the shared card', () => {
+  test.each(['light', 'dark'] as const)(
+    'in %s, the panel takes the card recipe: its fill, the card radius and its padding, with no outline',
+    async mode => {
+      const t = themeTokens(mode);
+      const tree = await render(
+        <ThemeProvider mode={mode}>
+          <QrPanel id={ID} />
+        </ThemeProvider>,
+      );
+
+      const style = panelStyle(tree);
+      expect(style.backgroundColor).toBe(card(t).backgroundColor);
+      expect(style.borderRadius).toBe(t.radius.card);
+      expect(style.padding).toBe(card(t).padding);
+      expect(style.borderWidth).toBeUndefined();
+      expect(style.borderColor).toBeUndefined();
+
+      await ReactTestRenderer.act(() => {
+        tree.unmount();
+      });
+    },
+  );
+});
+
+test.each(['light', 'dark'] as const)('in %s, the QR card and its draw error use the grouped cell fill', async mode => {
+  nativeQr.encodePng.mockRejectedValueOnce(new Error('cannot encode'));
+  const tree = await render(
+    <ThemeProvider mode={mode}>
+      <GroundProvider ground="grouped">
+        <QrPanel id={ID} />
+      </GroundProvider>
+    </ThemeProvider>,
+  );
+  const t = themeTokens(mode);
+  expect(panelStyle(tree)).toMatchObject(card(t, 'grouped'));
+  expect(tree.root.findByType(InlineError).props.surface).toBe(t.color.paperLayer);
+  await ReactTestRenderer.act(() => tree.unmount());
 });

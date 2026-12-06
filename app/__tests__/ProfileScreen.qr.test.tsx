@@ -60,8 +60,6 @@ async function render(): Promise<ReactTestRenderer.ReactTestRenderer> {
         profile={PROFILE}
         onBack={jest.fn()}
         onProfileChanged={jest.fn()}
-        onOpenSettings={jest.fn()}
-        onSignedOut={jest.fn()}
       />,
     );
   });
@@ -151,21 +149,19 @@ test('the panel is drawn for the owner’s own id and nothing else', async () =>
 });
 
 /**
- * THE GUTTER THE SHEET DOES NOT HAVE.
+ * THE EDGE THE CELL STANDS ON.
  *
- * `styles.identity` is rendered full-bleed — `marginHorizontal:
- * -t.layout.gutter` — so every child re-adds the column's own 16pt itself,
- * and `IdentityRow` does it internally. A `QrPanel` dropped in bare would
- * draw a rounded, hairline-bordered card whose border ran off both edges of
- * the viewport with its corners clipped, on a sheet of the same colour, and
- * its own side maths (`width - 2 * gutter - 2 * s8`) would subtract a gutter
- * that was not there.
+ * The ID stands in a grouped cell, inset from the screen's sides by the
+ * gutter, and the QR block sits under the cell on the same edge. A `QrPanel`
+ * dropped in bare would draw its card from one screen edge to the other, and
+ * its own side maths (`width - 2 * gutter - 2 * the card's padding`) would
+ * subtract a gutter that was not there.
  *
  * Two insets, not one: the panel takes the full gutter, and the disclosure
  * takes 8pt less because `TextAction` spends 8pt of its own on the pressed
  * wash ("callers with a gutter to respect wrap it and spend the overhang
- * themselves" — primitives.tsx). Net, the word "Show QR code" starts on the
- * same column as the ID label above it.
+ * themselves" — primitives.tsx). Net, the words "Show QR code" start on the
+ * edge the cell stands on.
  */
 describe('the QR block sits on the column, not on the screen edge', () => {
   /** `TextAction`'s own horizontal padding (primitives.tsx `styles.textAction`)
@@ -186,7 +182,7 @@ describe('the QR block sits on the column, not on the screen edge', () => {
     };
   }
 
-  test('the disclosure label starts on the gutter the rows above it use', async () => {
+  test('the disclosure label starts on the edge the ID’s cell stands on', async () => {
     const tree = await render();
     const t = themeTokens();
 
@@ -197,14 +193,14 @@ describe('the QR block sits on the column, not on the screen edge', () => {
     await ReactTestRenderer.act(() => tree.unmount());
   });
 
-  test('the panel is inset by the whole gutter and clears the sheet’s bottom rule', async () => {
+  test('the panel is inset by the whole gutter, with room under it', async () => {
     const tree = await render();
     await press(tree, 'profile-show-qr');
     const t = themeTokens();
 
     const panel = inset(tree, 'profile-qr-inset');
     expect(panel.paddingHorizontal).toBe(t.layout.gutter);
-    // A bordered card must not sit on the hairline that closes the sheet.
+    // The card keeps space under it before the end of the screen.
     expect(panel.paddingBottom).toBeGreaterThan(0);
 
     await ReactTestRenderer.act(() => tree.unmount());

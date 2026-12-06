@@ -1,37 +1,7 @@
 /**
- * The palette's 4.5:1 promise, measured.
- *
- * theme.ts says "every resting text pairing holds 4.5:1" and app-spec §1
- * repeats it. Until this file, nothing in the repository computed a contrast
- * ratio — the type system guarantees every token HAS a dark value, and
- * nothing guaranteed any of them was readable. This walks both palettes and
- * does the arithmetic (sRGB relative luminance, WCAG 2.x).
- *
- * WHAT IS ASSERTED, AND WHY THAT AND NOT MORE. A rule that swept up every
- * token pair would be red the day it landed, and the first agent to meet it
- * would weaken it — which is worse than not having it. So the sets are named,
- * the exclusions are named WITH their reason, and a token that is neither is a
- * test failure: adding a colour to this design system means saying which kind
- * of colour it is.
- *
- * Measured margins at the time of writing (palette v2, 2026-10-04), so the
- * next palette edit knows where the floor is:
- *   both   onBubbleOutTick on bubbleOut              3.23:1  (a mark, floor 3)
- *   both   onBubbleOutMuted on bubbleOut             4.77:1
- *   light  tickMuted on paperGround                  3.36:1  (a mark; dark 3.46:1)
- *   dark   danger / pine / inkMuted on the highlight over paperSheet
- *                                                    4.75-4.76:1
- *   dark   danger / pine / inkMuted on paperInset    4.82-4.83:1
- *   light  tightest text  inkMuted on paperInset     4.95:1
- *   light  tightest mark  warningMark on paperInset  3.55:1
- *   light  pine on paperInset                        5.15:1
- *   both   lineField boundary                        3.87-4.06:1  (floor 3)
- *   light  QR anchor  inkStrong on paperSheet        17.76:1  (asserted > 17)
- *
- * The last describe is not about colour: it pins ScreenHeader's headerCenter
- * flex, which is the layout contract a third trailing control in the thread
- * header depends on. It lives here because this file is where this release
- * puts the design-system rules that are otherwise only claims in a comment.
+ * The contrast contract for each colour table. Each token has a role so a
+ * new colour cannot escape the floors for text, marks and control edges.
+ * The type and shape tests below pin the scale shared by the colour themes.
  */
 
 import React from 'react';
@@ -119,19 +89,18 @@ function isNeutral(value: string): boolean {
   return rgb !== null && rgb[0] === rgb[1] && rgb[1] === rgb[2];
 }
 
-/**
- * True when a colour is forest drawn at less than full strength: an rgba()
- * of 14,107,69 with alpha under 1, or the 8-digit hex form of the same.
- */
-function isForestTint(value: string): boolean {
+/** True when a translucent colour uses the RGB channels of the accent. */
+function isAccentTint(value: string, accent: string): boolean {
   const rgba =
     /^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*\)$/.exec(value);
   if (rgba) {
-    const [r, g, b] = rgba.slice(1, 4).map(part => parseInt(part, 10));
-    return r === 14 && g === 107 && b === 69 && Number(rgba[4]) < 1;
+    return Number(rgba[4]) < 1 && [1, 3, 5].every(
+      (offset, i) => Number(rgba[i + 1]) === parseInt(accent.slice(offset, offset + 2), 16),
+    );
   }
-  const hex8 = /^#0e6b45([0-9a-f]{2})$/i.exec(value);
-  return hex8 !== null && hex8[1].toLowerCase() !== 'ff';
+  const hex8 = /^#[0-9a-f]{8}$/i.test(value);
+  return hex8 && value.slice(0, 7).toUpperCase() === accent.toUpperCase()
+    && value.slice(7).toLowerCase() !== 'ff';
 }
 
 // ------------------------------------------------------------- the token sets
@@ -149,12 +118,19 @@ const INKS: ColorName[] = [
   'warningInk',
 ];
 
-/** The four grounds anything can be drawn on. */
+/**
+ * The grounds anything can be drawn on: the four paper steps, the ground of
+ * the tab bar and the composer's tray, the ground behind a grouped list, and
+ * the ground behind a conversation's messages.
+ */
 const SURFACES: ColorName[] = [
   'paperGround',
   'paperLayer',
   'paperInset',
   'paperSheet',
+  'barGround',
+  'groupedGround',
+  'chatBackground',
 ];
 
 /** Inks that live on one fill only, asserted against that fill and no other. */
@@ -162,6 +138,16 @@ const FIXED: [ColorName, ColorName][] = [
   ['onPine', 'pine'],
   ['onPine', 'danger'],
   ['onBubbleOut', 'bubbleOut'],
+  ['bubbleOutText', 'bubbleOut'],
+  ['bubbleOutText', 'bubbleOutPressed'],
+  ['bubbleOutMeta', 'bubbleOut'],
+  ['bubbleOutMeta', 'bubbleOutPressed'],
+  ['bubbleInText', 'bubbleIn'],
+  ['bubbleInMeta', 'bubbleIn'],
+  ['inkStrong', 'bubbleIn'],
+  ['inkBody', 'bubbleIn'],
+  ['inkMuted', 'bubbleIn'],
+  ['pine', 'bubbleIn'],
   ['mediaInk', 'mediaBlack'],
   ['mediaInkMuted', 'mediaBlack'],
   ['dangerOnMedia', 'mediaBlack'],
@@ -171,58 +157,51 @@ const FIXED: [ColorName, ColorName][] = [
   ['onBubbleOutMuted', 'bubbleOutPressed'],
   ['mediaInk', 'mediaAccent'],
   ['mediaInk', 'mediaDanger'],
+  // The name circles: each pair's letters and icon on its own ground.
+  ['circle1Ink', 'circle1Fill'],
+  ['circle2Ink', 'circle2Fill'],
+  ['circle3Ink', 'circle3Fill'],
+  ['circle4Ink', 'circle4Fill'],
+  ['circle5Ink', 'circle5Fill'],
+  ['circle6Ink', 'circle6Fill'],
+  // An unselected tab's icon and label, on the tab bar.
+  ['tabInactive', 'barGround'],
 ];
 
 /**
  * Marks that live on one fill only, at the 3:1 graphical-object floor: the
  * sent and delivered tick inside an outgoing bubble, and the delivered tick
- * off the bubble (jumbo emoji, photo rows), where read is forest and the two
- * must differ by luminance, not hue.
+ * off the bubble (jumbo emoji, photo rows). Also the read tick inside an
+ * outgoing bubble, at rest and pressed, and the glyphs on their tiles.
  */
 const FIXED_MARKS: [ColorName, ColorName][] = [
   ['onBubbleOutTick', 'bubbleOut'],
   ['tickMuted', 'paperGround'],
+  ['bubbleOutReadTick', 'bubbleOut'],
+  ['bubbleOutReadTick', 'bubbleOutPressed'],
+  ['onAccentTint', 'accentTint'],
+  ['onSettingsTileNeutral', 'settingsTileNeutral'],
 ];
 
-/**
- * Non-text marks: 3:1, the WCAG floor for a graphical object. warningMark is
- * deliberately NOT in INKS — in light it measures 4.52 on the three white
- * surfaces and 3.55 on paperInset, under the text rule there and barely over
- * it elsewhere. It is a status marker with warningInk as its text partner
- * (theme.ts says so), and a mark is never the only channel carrying
- * information in this product.
- */
+/** Non-text status marks. Warning text uses warningInk instead. */
 const MARKS: ColorName[] = ['warningMark'];
 
 /**
- * Excluded, each with the reason, because an exclusion nobody can audit is a
- * hole. Every name here is either an rgba() token that composites over a
- * ground it does not know about, or a pressed state rather than a state.
+ * Colours outside the ink-on-surface matrix:
  *
  *   lineSoft, lineStrong, pineLine, mediaLine, bubbleOutLine,
- *   bubbleOutLinePressed  — hairlines. lineSoft at 0.16 alpha over white
- *                           composites to 1.40:1, and it is a rule, not a
- *                           word. Nothing in this product is legible only
- *                           because a hairline was there.
- *   lineField             — an rgba() boundary, asserted as a boundary in
- *                           FIELD below.
- *   pineWash, pineWashFaint, dangerWash — the one neutral highlight,
- *                           asserted under text in WASHED below.
- *   pinePressed as a SURFACE, bubbleOutPressed as a surface — the moment a
- *                           finger is down. pinePressed is asserted as an
- *                           INK above, and both carry their labels in FIXED.
- *   mediaHud              — translucent video backing, measured over white
- *                           below.
- *   mediaWash             — a translucent fill over the fixed media black;
- *                           its ink, mediaInk, is asserted on mediaBlack.
- *
- * The paper* tokens are compared with each other once, in LADDER below
- * (pressed, off and disabled must exist). Otherwise adjacent surfaces are
- * separated by a hairline and by content, never by contrast alone, and a
- * floor on any other gray step would fail the white.
+ *   bubbleOutLinePressed, barLine — decorative edges, with no floor.
+ *   lineField             — an outline that identifies a control (FIELD).
+ *   lineInput             — a resting outline. Fill and placeholder identify
+ *                           the input, and the focused outline has a floor (INPUT).
+ *   pineWash, pineWashFaint, dangerWash — the highlight under text (WASHED).
+ *   bubbleOutPressed      — carries its own labels and marks (FIXED).
+ *   mediaHud              — translucent video backing, measured over white.
+ *   mediaWash             — translucent over mediaBlack, where its ink is measured.
  */
 const EXCLUDED: ColorName[] = [
   'lineSoft',
+  'barLine',
   'lineStrong',
   'pineLine',
   'pineWash',
@@ -234,10 +213,11 @@ const EXCLUDED: ColorName[] = [
   'bubbleOutLinePressed',
   'bubbleOutPressed',
   'lineField',
+  'lineInput',
   'mediaWash',
 ];
 
-/** The one neutral highlight, under its three historical names. */
+/** The shared highlight for press and selection. */
 const WASHES: ColorName[] = ['pineWash', 'pineWashFaint', 'dangerWash'];
 
 /**
@@ -256,24 +236,8 @@ const WASHED_INKS: ColorName[] = [
   'warningInk',
 ];
 
-/** Every colour that must have no hue, in both modes. */
+/** Neutral media colours do not take on the theme's accent. */
 const NEUTRALS: ColorName[] = [
-  'paperGround',
-  'paperLayer',
-  'paperInset',
-  'paperSheet',
-  'inkStrong',
-  'inkBody',
-  'inkMuted',
-  'lineSoft',
-  'lineStrong',
-  'lineField',
-  'pineWash',
-  'pineWashFaint',
-  'dangerWash',
-  'tickMuted',
-  'onBubbleOutMuted',
-  'onBubbleOutTick',
   'mediaBlack',
   'mediaInk',
   'mediaInkMuted',
@@ -282,11 +246,14 @@ const NEUTRALS: ColorName[] = [
   'mediaWash',
 ];
 
-const MODES = ['light', 'dark'] as const;
+const TABLES = [
+  { look: 'blue', mode: 'light', t: themeTokens('light') },
+  { look: 'blue', mode: 'dark', t: themeTokens('dark') },
+  { look: 'green', mode: 'light', t: themeTokens('light', 'green') },
+  { look: 'green', mode: 'dark', t: themeTokens('dark', 'green') },
+] as const;
 
-describe.each(MODES)('the %s palette', mode => {
-  const t = themeTokens(mode);
-
+describe.each(TABLES)('the $look $mode palette', ({ t }) => {
   test('every ink reaches 4.5:1 on every surface', () => {
     const failures: string[] = [];
     for (const ink of INKS) {
@@ -325,7 +292,7 @@ describe.each(MODES)('the %s palette', mode => {
     });
   });
 
-  test('call text stays readable over an entirely white video frame', () => {
+  test('call text and photo timestamps stay readable over entirely white media', () => {
     // composite() accepts only the no-space rgba() form, so a reshaped
     // mediaHud throws here instead of passing unmeasured.
     const hud = composite(t.color.mediaHud, '#FFFFFF');
@@ -350,7 +317,7 @@ describe.each(MODES)('the %s palette', mode => {
     expect(failures).toEqual([]);
   });
 
-  describe('WASHED: text on the neutral highlight', () => {
+  describe('WASHED: text on the highlight', () => {
     test('every washed ink reaches 4.5:1 on each wash, over each resting ground', () => {
       const failures: string[] = [];
       for (const wash of WASHES) {
@@ -372,12 +339,42 @@ describe.each(MODES)('the %s palette', mode => {
     });
   });
 
-  describe('FIELD: a white field on a white page has only its border', () => {
+  test('incoming bubble text stays readable through press and mention highlights', () => {
+    const press = composite(t.color.pineWash, t.color.bubbleIn);
+    for (const ink of ['bubbleInText', 'bubbleInMeta', 'inkBody', 'inkMuted', 'pine'] as const) {
+      expect(contrast(t.color[ink], press)).toBeGreaterThanOrEqual(4.5);
+    }
+    expect(contrast(t.color.pinePressed, composite(t.color.pineWash, press))).toBeGreaterThanOrEqual(4.5);
+  });
+
+  describe('FIELD: a control that only its outline identifies keeps a 3:1 outline', () => {
+    // A checkbox, a radio, an unselected chip: nothing but lineField tells
+    // them from the ground, so the outline itself carries the 3:1 floor.
     test.each(['paperGround', 'paperSheet'] as ColorName[])(
       'lineField over %s reaches 3:1 against it',
       ground => {
         const edge = composite(t.color.lineField, t.color[ground]);
         expect(contrast(edge, t.color[ground])).toBeGreaterThanOrEqual(3);
+      },
+    );
+  });
+
+  describe('INPUT: a text input is told apart by its fill and its placeholder', () => {
+    // A text field, the search field and the composer are drawn as every
+    // messenger people know draws them: a filled shape (paperSheet) with a
+    // placeholder, so their resting outline, lineInput, is light. The floors
+    // move to what identifies the input: the words on its fill, and the pine
+    // outline it takes while focused.
+    test('the placeholder and the typed text reach 4.5:1 on the input fill', () => {
+      for (const ink of ['inkMuted', 'inkStrong'] as const) {
+        expect(contrast(t.color[ink], t.color.paperSheet)).toBeGreaterThanOrEqual(4.5);
+      }
+    });
+
+    test.each(['paperSheet', 'paperGround'] as ColorName[])(
+      'the focused outline, pine, reaches 3:1 against %s',
+      ground => {
+        expect(contrast(t.color.pine, t.color[ground])).toBeGreaterThanOrEqual(3);
       },
     );
   });
@@ -422,9 +419,10 @@ describe('the predicate itself', () => {
   test('agrees with the known anchors', () => {
     expect(contrast('#000000', '#FFFFFF')).toBeCloseTo(21, 5);
     expect(contrast('#FFFFFF', '#FFFFFF')).toBeCloseTo(1, 5);
-    // theme.ts's own claim about the QR ink, now measured rather than quoted.
+    // theme.ts's own claim about the QR ink, now measured rather than quoted:
+    // the code prints the light inkStrong on the light page ground.
     const t = themeTokens('light');
-    expect(contrast(t.color.inkStrong, t.color.paperSheet)).toBeGreaterThan(17);
+    expect(contrast(t.color.inkStrong, t.color.paperGround)).toBeGreaterThan(17);
   });
 
   test('refuses a token it cannot measure rather than passing it', () => {
@@ -442,41 +440,48 @@ describe('the predicate itself', () => {
   });
 });
 
-describe("the palette rule (2026-10-04): white, charcoal, forest", () => {
-  const light = themeTokens('light');
+describe.each(TABLES)('how the $look $mode colours work together', ({ look, mode, t }) => {
+  const palette = t.color;
 
-  test('every light surface is exactly white', () => {
-    expect([
-      light.color.paperGround,
-      light.color.paperLayer,
-      light.color.paperSheet,
-    ]).toEqual(['#FFFFFF', '#FFFFFF', '#FFFFFF']);
+  if (mode === 'light') {
+    test('the light page and layers are white, and the Surface stands off the page', () => {
+      expect([palette.paperGround, palette.paperLayer]).toEqual([
+        '#FFFFFF',
+        '#FFFFFF',
+      ]);
+      expect(palette.paperSheet).not.toBe(palette.paperGround);
+      expect(contrast(palette.paperSheet, palette.paperGround)).toBeGreaterThanOrEqual(1.05);
+    });
+  }
+
+  test('the media neutrals have no hue', () => {
+    expect(NEUTRALS.filter(name => !isNeutral(palette[name]))).toEqual([]);
   });
 
-  test.each(MODES)(
-    '%s: every neutral and every wash is R = G = B (no green cast, no hue on a press)',
-    mode => {
-      const palette = themeTokens(mode).color;
-      const hued = NEUTRALS.filter(name => !isNeutral(palette[name])).map(
-        name => `${name} ${palette[name]}`,
-      );
-      expect(hued).toEqual([]);
-    },
-  );
-
-  test('light: no token is a translucent tint of forest (full strength only)', () => {
-    const tints = (Object.keys(light.color) as ColorName[])
-      .filter(name => isForestTint(light.color[name]))
-      .map(name => `${name} ${light.color[name]}`);
-    expect(tints).toEqual([]);
-  });
-
-  test.each(MODES)('%s: the three washes are one highlight', mode => {
-    const palette = themeTokens(mode).color;
+  test('the three washes are one accent highlight', () => {
     expect(palette.pineWashFaint).toBe(palette.pineWash);
     expect(palette.dangerWash).toBe(palette.pineWash);
+    expect(isAccentTint(palette.pineWash, palette.pine)).toBe(true);
   });
 
+  test.each([
+    ['inkBody', 'inkStrong'],
+    ['pineLine', 'pine'],
+    ['onBubbleOut', 'bubbleOutText'],
+    ['onBubbleOutMuted', 'bubbleOutMeta'],
+    ['bubbleOutLine', 'bubbleOut'],
+    ['bubbleOutLinePressed', 'bubbleOutPressed'],
+    ...(look === 'blue'
+      ? [['tabInactive', 'inkMuted'], ['lineInput', 'lineSoft'], ['barLine', 'barGround']]
+      : [['chatBackground', 'paperGround'], ['settingsTileNeutral', 'paperInset'],
+        ['onSettingsTileNeutral', 'inkMuted'], ['barLine', 'lineSoft']]),
+    ...(mode === 'dark' ? [['groupedGround', 'paperGround']] : [['bubbleOut', 'pine']]),
+  ] as [ColorName, ColorName][])('%s matches %s', (name, source) => {
+    expect(palette[name]).toBe(palette[source]);
+  });
+});
+
+describe('the colour predicates reject counterexamples', () => {
   test('the neutral predicate can fail', () => {
     expect(isNeutral('#EFF2EB')).toBe(false); // vocab-allow: falsifier
     expect(isNeutral('#E4E4E4')).toBe(true);
@@ -484,11 +489,174 @@ describe("the palette rule (2026-10-04): white, charcoal, forest", () => {
     expect(isNeutral('not a colour')).toBe(false);
   });
 
-  test('the forest-tint predicate can fail', () => {
-    expect(isForestTint('rgba(14,107,69,0.5)')).toBe(true);
-    expect(isForestTint('#0E6B4580')).toBe(true);
-    expect(isForestTint('#0E6B45')).toBe(false);
-    expect(isForestTint('rgba(14,107,69,1)')).toBe(false);
+  test('the tint predicate can fail', () => {
+    const accent = themeTokens('light').color.pine;
+    const [r, g, b] = [1, 3, 5].map(i => parseInt(accent.slice(i, i + 2), 16));
+    expect(isAccentTint(`rgba(${r},${g},${b},0.5)`, accent)).toBe(true);
+    expect(isAccentTint(`${accent}80`, accent)).toBe(true);
+    expect(isAccentTint(accent, accent)).toBe(false);
+    expect(isAccentTint(`rgba(${r},${g},${b},1)`, accent)).toBe(false);
+    expect(isAccentTint('rgba(24,24,24,0.05)', accent)).toBe(false);
+  });
+});
+
+describe('type separates interface text from character comparison', () => {
+  const t = themeTokens();
+
+  test('utility labels use the system face without forced capitals or tracking', () => {
+    expect(t.type.utilityLabel).not.toHaveProperty('fontFamily');
+    expect(t.type.utilityLabel).not.toHaveProperty('textTransform');
+    expect(t.type.utilityLabel).not.toHaveProperty('letterSpacing');
+  });
+
+  test('times and counters use system tabular figures', () => {
+    for (const role of [t.type.timeStatus, t.type.counter, t.type.rowMeta, t.type.tabBadge]) {
+      expect(role).not.toHaveProperty('fontFamily');
+      expect(role.fontVariant).toEqual(['tabular-nums']);
+    }
+  });
+
+  test('IDs, safety numbers and codes keep their monospace face', () => {
+    for (const role of [t.type.utilityData, t.type.safetyNumber, t.type.verificationCode, t.type.idDisplay]) {
+      expect(role.fontFamily).toBe(t.mono);
+    }
+  });
+
+  test('every other role, the wordmark included, uses the system face', () => {
+    const compared = new Set<string>(['utilityData', 'safetyNumber', 'verificationCode', 'idDisplay']);
+    const faced = (Object.keys(t.type) as (keyof Theme['type'])[]).filter(
+      role => !compared.has(role) && 'fontFamily' in t.type[role],
+    );
+    expect(faced).toEqual([]);
+  });
+});
+
+describe('the type scale every look shares', () => {
+  const t = themeTokens();
+
+  /** role: [size, weight, line height, letter spacing (0 when none is set)] */
+  const SCALE: Record<keyof Theme['type'], [number, string, number, number]> = {
+    brandHero: [34, '700', 41, -0.5],
+    brandCompact: [24, '700', 30, -0.3],
+    display: [28, '700', 34, -0.4],
+    largeTitle: [24, '700', 30, -0.3],
+    screenTitle: [17, '600', 21, -0.2],
+    sectionTitle: [15, '600', 20, -0.1],
+    rowTitle: [16.5, '600', 22, -0.2],
+    body: [17, '400', 22, 0],
+    bodyStrong: [17, '600', 22, 0],
+    secondary: [14.5, '400', 20, 0],
+    message: [16.5, '400', 21, -0.2],
+    compactBody: [13, '400', 18, 0],
+    compactStrong: [13, '600', 18, 0],
+    button: [17, '600', 22, 0],
+    buttonCompact: [15, '500', 20, 0],
+    input: [17, '400', 22, 0],
+    utilityLabel: [13, '400', 18, 0],
+    utilityData: [12, '400', 17, 0],
+    timeStatus: [11.5, '400', 15, 0],
+    rowMeta: [14, '400', 19, 0],
+    tabLabel: [12, '500', 16, 0],
+    tabLabelSelected: [12, '700', 16, 0],
+    tabBadge: [12, '700', 19, 0],
+    safetyNumber: [14, '400', 22, 0],
+    verificationCode: [22, '700', 30, 0],
+    idDisplay: [22, '400', 30, 0],
+    emojiChoice: [22, '400', 28, 0],
+    counter: [11, '400', 15, 0],
+  };
+
+  test.each(Object.keys(SCALE) as (keyof Theme['type'])[])('%s', role => {
+    const style = t.type[role] as {
+      fontSize: number;
+      fontWeight: string;
+      lineHeight: number;
+      letterSpacing?: number;
+    };
+    expect([
+      style.fontSize,
+      style.fontWeight,
+      style.lineHeight,
+      style.letterSpacing ?? 0,
+    ]).toEqual(SCALE[role]);
+  });
+
+  test('a selected tab label changes weight but not size or spacing', () => {
+    expect(t.type.tabLabelSelected).toEqual({ ...t.type.tabLabel, fontWeight: '700' });
+  });
+
+  test('a displayed ID shares the code style at regular weight', () => {
+    expect(t.type.idDisplay).toEqual({ ...t.type.verificationCode, fontWeight: '400' });
+  });
+
+  test('the table names every role and no other', () => {
+    expect(Object.keys(t.type).sort()).toEqual(Object.keys(SCALE).sort());
+  });
+});
+
+describe('the shape tables every look shares', () => {
+  const t = themeTokens();
+
+  test('radius: the corner of each shape', () => {
+    expect(t.radius).toEqual({
+      room: 2,
+      tail: 6,
+      small: 10,
+      button: 26,
+      drawer: 14,
+      bubble: 19,
+      composer: 23,
+      circle: 999,
+      card: 14,
+      field: 12,
+      search: 24,
+      photo: 18,
+      dayChip: 9,
+      note: 12,
+      checkbox: 7,
+      tabPill: 16,
+      settingsTile: 8,
+    });
+  });
+
+  test('layout: the sizes of rows, controls and glyphs', () => {
+    expect(t.layout).toMatchObject({
+      gutter: 16,
+      headerHeight: 60,
+      touchTarget: 44,
+      buttonHeight: 52,
+      rowHeight: 56,
+      chatRowHeight: 74,
+      separatorInset: 81,
+      sendDisc: 46,
+      composerDisc: 44,
+      avatar: { room: 32, header: 40, row: 52, hero: 104, person: 40 },
+      searchHeight: 48,
+      composerHeight: 46,
+      composerMaxHeight: 110,
+      tabBarHeight: 62,
+      tabPill: { width: 60, height: 32 },
+      tabBadge: 19,
+      settingsTile: 30,
+      focusOutline: 2,
+      checkbox: 24,
+      actionDisc: 40,
+      icon: { tab: 22, header: 24, row: 24, action: 22, chevron: 18, tile: 18 },
+    });
+  });
+
+  test('a list separator starts at the text: gutter, then the row circle, then 13', () => {
+    expect(t.layout.separatorInset).toBe(
+      t.layout.gutter + t.layout.avatar.row + 13,
+    );
+  });
+
+  test('the selected tab pill is round-ended', () => {
+    expect(t.radius.tabPill * 2).toBe(t.layout.tabPill.height);
+  });
+
+  test('the composer pill is round-ended: its radius is half its height', () => {
+    expect(t.radius.composer * 2).toBe(t.layout.composerHeight);
   });
 });
 
@@ -509,7 +677,7 @@ describe('ScreenHeader yields the middle, not the sides', () => {
 
     // The contract a trailing group depends on: the title's box absorbs the
     // squeeze, so adding a third control to the right of a header compresses
-    // the TITLE (which already wraps to two lines at a 1.8x cap) instead of
+    // the TITLE (which already wraps to two lines at a 1.6x cap) instead of
     // pushing the controls off the screen. Removing this flex is a silent
     // layout regression on every pushed surface at once.
     const centres = tree.root

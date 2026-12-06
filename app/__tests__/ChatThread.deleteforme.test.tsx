@@ -133,6 +133,7 @@ test('deleteForMe removes the row and only then notifies', async () => {
     .spyOn(db, 'deleteMessage')
     .mockImplementation(async () => {
       order.push('deleted');
+      return true;
     });
   const off = messaging.subscribe(() => order.push('notified'));
 

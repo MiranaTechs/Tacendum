@@ -21,8 +21,10 @@
 
 import type { RosterSlot } from '@tacendum/shared/group-fold';
 import React from 'react';
+import { Text } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
+import { messaging } from '../src/messaging';
 import { ChatThreadScreen } from '../src/screens/ChatThreadScreen';
 import { session } from '../src/session';
 
@@ -66,9 +68,9 @@ const SLOT_ROWS: RosterSlot[] = [
  */
 function installDb(
   messageRows: Row[],
-  opts: { failureRows?: Row[]; room?: boolean; dbName?: string } = {},
+  opts: { failureRows?: Row[]; room?: boolean; dbName?: string; chat?: Row } = {},
 ) {
-  const { failureRows = [], room = true, dbName = 'tacendum.sqlite' } = opts;
+  const { failureRows = [], room = true, dbName = 'tacendum.sqlite', chat } = opts;
   const instance = sqlite.instances.get(dbName)!;
   const base = instance.execute.getMockImplementation()!;
   instance.execute.mockImplementation(
@@ -86,6 +88,9 @@ function installDb(
       }
       if (s.includes('FROM group_members')) {
         return room && params?.[0] === ROOM ? { rows: SLOT_ROWS } : { rows: [] };
+      }
+      if (s.includes('FROM chats WHERE peerId = ?') && chat && params?.[0] === chat.peerId) {
+        return { rows: [chat] };
       }
       if (s.includes('FROM chats') && s.includes('ORDER BY')) {
         return { rows: NAME_ROWS };
@@ -105,6 +110,7 @@ function installDb(
 
 async function renderThread(
   peerId: string,
+  onStartCall?: () => void,
 ): Promise<ReactTestRenderer.ReactTestRenderer> {
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(() => {
@@ -114,6 +120,7 @@ async function renderThread(
         onBack={jest.fn()}
         onOpenPeerProfile={jest.fn()}
         onOpenPhoto={jest.fn()}
+        onStartCall={onStartCall}
       />,
     );
   });
@@ -229,6 +236,20 @@ test('an ANNOUNCEMENT row with a failed leg says so too — the event-row branch
   expect(text).toContain('You stopped sharing');
 });
 
+test('a group event puts a delivery failure in the same line and opens only local Remove', async () => {
+  installDb([consentEventRow()], {
+    failureRows: [{ localMsgId: EVENT_ID, failed: 1, total: 2 }],
+  });
+  const tree = await renderThread(ROOM);
+  const line = tree.root.findByProps({ testID: `room-event-${EVENT_ID}-control` });
+  expect(line.props.accessibilityLabel).toContain('Not delivered to 1 of 2');
+  expect(line.findAllByType(Text)[0]?.findByProps({ testID: `fanout-notice-${EVENT_ID}` })).toBeDefined();
+  expect(tree.root.findAllByProps({ testID: `remove-${EVENT_ID}` })).toHaveLength(0);
+  await ReactTestRenderer.act(() => line.props.onLongPress());
+  const menu = tree.root.findByProps({ testID: `message-action-strip-${EVENT_ID}` });
+  expect(menu.findAllByType(Text).map(n => n.props.children)).toEqual(['Remove']);
+});
+
 test('an all-delivered announcement row shows nothing extra — the event-row notice is null while nothing has failed', async () => {
   installDb([consentEventRow()], { failureRows: [] });
   const tree = await renderThread(ROOM);
@@ -252,4 +273,48 @@ test('duress shows nothing: a decoy send has NO legs, so the decoy ledger answer
   const tree = await renderThread(ROOM);
   expect(noticeNodes(tree)).toHaveLength(0);
   expect(renderedText(tree)).not.toContain('Not delivered');
+});
+
+
+test('the decoy conversation uses its own rows for the same notice, bubbles, time and delivery marks', async () => {
+  const message = { ...outRow(BEN), body: 'a message from the other workspace' };
+  installDb([message], {
+    room: false,
+    chat: { peerId: BEN, displayName: 'Name from the other workspace', safetyCheckedAt: 1 },
+  });
+  jest.spyOn(messaging, 'getSafetyNumber').mockResolvedValue('0123456789'.repeat(6));
+  const real = await renderThread(BEN, jest.fn());
+  expect(renderedText(real)).toContain(message.body);
+  expect(renderedText(real)).toContain('Safety number checked');
+
+  const visible = (tree: ReactTestRenderer.ReactTestRenderer) => tree.root.findAll(
+    n => typeof n.type === 'string' && [
+      'thread-encryption-notice', 'start-call-audio', `msg-${OUT_ID}`,
+      `message-time-${OUT_ID}`, `status-${OUT_ID}-sent`,
+    ].includes(n.props.testID),
+  ).map(n => n.props.testID).sort();
+  const expected = visible(real);
+  expect(expected).toHaveLength(5);
+  await ReactTestRenderer.act(() => real.unmount());
+
+  await db.close();
+  session.setMode('duress');
+  db.setWorkspace('decoy');
+  await db.initDb();
+  const network = jest.spyOn(globalThis, 'fetch');
+  const requestsBefore = network.mock.calls.length;
+  installDb([outRow(BEN)], {
+    room: false,
+    dbName: 'tacendum-decoy.sqlite',
+    chat: { peerId: BEN, displayName: 'Ben from this workspace' },
+  });
+  const decoy = await renderThread(BEN, jest.fn());
+  const text = renderedText(decoy);
+  expect(visible(decoy)).toEqual(expected);
+  expect(text).toContain('Messages and calls in this chat are end-to-end encrypted.');
+  expect(text).toContain('Ben from this workspace');
+  expect(text).toContain(outRow(BEN).body);
+  expect(text).not.toMatch(/other workspace|Safety number checked/);
+  expect(network.mock.calls).toHaveLength(requestsBefore);
+  await ReactTestRenderer.act(() => decoy.unmount());
 });

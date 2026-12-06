@@ -3,7 +3,8 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useTheme } from '../theme';
 
 /**
- * A call, rendered inline in the thread.
+ * A call, rendered inline in the thread: one of the conversation's chips,
+ * centred in the timeline, with the incoming bubble's fill and the day chip's corner.
  *
  * **These rows are LOCAL.** Each side derives its own from its own state
  * machine and the two never exchange log data, so a peer cannot write into
@@ -80,13 +81,6 @@ export function callDuration(row: CallLogRowData): string | null {
     : `${mm}:${String(seconds).padStart(2, '0')}`;
 }
 
-/** Arrow direction, or a distinct mark for missed. Paired with a colour, never
- * carried by colour alone. */
-export function callGlyph(row: CallLogRowData): string {
-  if (row.missed) return '⤫';
-  return row.direction === 'out' ? '↗' : '↙';
-}
-
 export function CallLogRow({ row, onRedial }: CallLogRowProps): React.JSX.Element {
   const theme = useTheme();
   const styles = useMemo(() => makeStyles(theme), [theme]);
@@ -94,20 +88,28 @@ export function CallLogRow({ row, onRedial }: CallLogRowProps): React.JSX.Elemen
   const label = callLabel(row);
   const duration = callDuration(row);
   // Missed rows are `danger`; everything else is subdued. Colour is a second
-  // signal — the glyph and the words already carry it, so a person who cannot
-  // distinguish the colours loses nothing.
-  const tone = row.missed ? theme.color.danger : theme.color.inkMuted;
+  // signal — the words already say the direction and whether it was missed,
+  // so a person who cannot distinguish the colours loses nothing.
+  const tone = row.missed ? theme.color.danger : theme.color.bubbleInMeta;
 
-  const content = (
-    <>
-      <Text style={[styles.glyph, { color: tone }]} accessibilityElementsHidden importantForAccessibility="no">
-        {callGlyph(row)}
-      </Text>
-      <Text style={[styles.label, { color: tone }]} numberOfLines={1}>
+  // The chip is drawn at its own height inside a frame at least 44 points
+  // high, so the target stays a full one while the chip stays a chip. A long
+  // label wraps inside the chip rather than being cut.
+  const chip = (pressed: boolean) => (
+    <View
+      testID="call-log-chip"
+      style={[
+        styles.chip,
+        { backgroundColor: pressed ? theme.color.paperInset : theme.color.bubbleIn },
+      ]}
+    >
+      <Text style={[theme.type.compactBody, styles.label, { color: tone }]}>
         {label}
       </Text>
-      {duration !== null && <Text style={styles.duration}>{duration}</Text>}
-    </>
+      {duration !== null && (
+        <Text style={[theme.type.compactBody, styles.duration]}>{duration}</Text>
+      )}
+    </View>
   );
   if (!onRedial) {
     return (
@@ -116,7 +118,7 @@ export function CallLogRow({ row, onRedial }: CallLogRowProps): React.JSX.Elemen
         accessibilityLabel={duration ? `${label}, ${duration}.` : `${label}.`}
         style={styles.row}
       >
-        {content}
+        {chip(false)}
       </View>
     );
   }
@@ -125,33 +127,34 @@ export function CallLogRow({ row, onRedial }: CallLogRowProps): React.JSX.Elemen
       onPress={() => onRedial(row.kind)}
       accessibilityRole="button"
       accessibilityLabel={duration ? `${label}, ${duration}. Call back.` : `${label}. Call back.`}
-      style={({ pressed }) => [styles.row, pressed && { backgroundColor: theme.color.pineWashFaint }]}
+      style={styles.row}
     >
-      {content}
+      {({ pressed }) => chip(pressed)}
     </Pressable>
   );
 }
 
 function makeStyles(theme: ReturnType<typeof useTheme>) {
   return StyleSheet.create({
+    /** The frame: centred in the timeline, at least a touch target high. */
     row: {
+      alignSelf: 'center',
+      justifyContent: 'center',
+      maxWidth: '100%',
+      minHeight: theme.layout.touchTarget,
+    },
+    /** The chip: its fill stands off the conversation's ground, so it needs
+     * no outline. */
+    chip: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 8,
-      alignSelf: 'center',
-      paddingVertical: 8,
-      paddingHorizontal: 14,
-      marginVertical: 4,
-      borderRadius: 999,
-      minHeight: 44,
-      // A white pill in a white thread has only its edge: the hairline is
-      // what makes it a pill rather than loose words.
-      backgroundColor: theme.color.paperLayer,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: theme.color.lineSoft,
+      gap: theme.space.s4,
+      paddingVertical: theme.space.s2,
+      paddingHorizontal: theme.space.s5,
+      borderRadius: theme.radius.dayChip,
     },
-    glyph: { fontSize: 14 },
-    label: { fontSize: 13 },
-    duration: { fontSize: 13, color: theme.color.inkMuted, fontVariant: ['tabular-nums'] },
+    label: { flexShrink: 1, textAlign: 'center' },
+    /** The duration's figures keep one width, so the chip does not jitter. */
+    duration: { color: theme.color.bubbleInMeta, fontVariant: ['tabular-nums'] },
   });
 }

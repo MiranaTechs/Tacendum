@@ -1,34 +1,8 @@
 /**
- * STARTING A CHAT YOU ALREADY HAVE OPENS IT.
- *
- * The scanner's most likely repeat use is scanning a friend again — at a
- * party, on a second device, because someone asked. Until build 27 that path
- * upserted the row it already had and then asked "Who is this?" with an empty
- * field, about someone named months ago. `saveName` only writes a non-empty
- * field, so nothing was clobbered; the QUESTION was wrong, and a question
- * nobody can answer usefully is the same defect as a control that does
- * nothing.
- *
- * The second half is not cosmetic. A room's conversation row IS its ULID
- * (`pushnav.ts`), so typing or scanning a room id used to `upsertChat` a
- * PERSON-shaped row over a room — the shape `ChatListScreen` already routes
- * around when it deletes, because it "would strand queued fan-out legs".
- *
- * Since build 33 the screen says so BEFORE the press: a full ID of someone
- * you named shows "You already have a room with …" and its button is spoken
- * "Open room with …"; a group's shows "Your group “…”". (Since the
- * 2026-10-05 vocabulary ruling every one of these buttons reads "Open room",
- * a new ID's included, so the name is what tells them apart.) The hint and
- * the spoken name come from a local read that is keyed to the ID it
- * answers, so an edit can never leave a stale name over a different ID —
- * and the commit path reads again anyway, so a label can never change what
- * the press does.
- *
- * Harness: the real `db` over the recorded op-sqlite fake (so an INSERT is
- * evidence and its absence is evidence too), with the two READS this feature
- * turns on stubbed, because the fake answers every SELECT with no rows.
+ * A reviewed ID names a known chat or group before the Message press.
+ * The label stays keyed to the ID it describes. The press reads again so
+ * it never replaces a group conversation with a person row.
  */
-
 jest.mock('react-native-image-picker', () => ({
   launchImageLibrary: jest.fn(),
   launchCamera: jest.fn(),
@@ -46,7 +20,9 @@ jest.mock('../src/db', () => {
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
+import { groupId } from '../src/reachClassifier';
 import { StartChatScreen } from '../src/screens/StartChatScreen';
+import { session } from '../src/session';
 
 const dbMock = db as unknown as {
   getChat: jest.Mock;
@@ -108,6 +84,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await db.close();
+  session.setMode('real');
 });
 
 async function render(
@@ -194,7 +171,6 @@ async function unmount(tree: ReactTestRenderer.ReactTestRenderer) {
   });
 }
 
-/** The naming takeover is on screen. */
 function asking(tree: ReactTestRenderer.ReactTestRenderer): boolean {
   return byId(tree, 'peer-nickname-input').length > 0;
 }
@@ -246,36 +222,16 @@ test('scanning a named friend still fills in a provenance mark the row never had
   await unmount(tree);
 });
 
-test('a chat that exists without a name still asks, prefilled with the name they shared', async () => {
-  dbMock.getChat.mockResolvedValue({
-    peerId: PEER_ID,
-    localName: null,
-    displayName: 'Sam',
-  });
+test.each(['Sam', null])('an existing chat with no nickname opens without asking (shared name: %s)', async displayName => {
+  dbMock.getChat.mockResolvedValue({ peerId: PEER_ID, localName: null, displayName });
   const onOpenChat = jest.fn();
   const tree = await render(onOpenChat);
 
   await start(tree, PEER_ID);
 
-  // This is the case where asking HELPS: the row has no name of my own on it.
-  expect(asking(tree)).toBe(true);
-  expect(byId(tree, 'peer-nickname-input')[0]!.props.value).toBe('Sam');
-  expect(onOpenChat).not.toHaveBeenCalled();
-  await unmount(tree);
-});
-
-test('a chat with neither name asks with an empty field, exactly as before', async () => {
-  dbMock.getChat.mockResolvedValue({
-    peerId: PEER_ID,
-    localName: null,
-    displayName: null,
-  });
-  const tree = await render(jest.fn());
-
-  await start(tree, PEER_ID);
-
-  expect(asking(tree)).toBe(true);
-  expect(byId(tree, 'peer-nickname-input')[0]!.props.value).toBe('');
+  expect(onOpenChat).toHaveBeenCalledWith(PEER_ID);
+  expect(asking(tree)).toBe(false);
+  expect(chatWrites()[0]?.params[1]).toBeNull();
   await unmount(tree);
 });
 
@@ -300,55 +256,93 @@ test('a room ULID opens the room and never writes a person-shaped row over it', 
   await unmount(tree);
 });
 
-test('someone new is still a new chat: the row is written and the name is asked for', async () => {
+test('repeated Message presses during the local open write once and open once', async () => {
   const onOpenChat = jest.fn();
   const tree = await render(onOpenChat);
+  await type(tree, PEER_ID);
 
-  await start(tree, PEER_ID);
+  const read = deferred<null>();
+  dbMock.getGroup.mockReturnValue(read.promise);
+  const message = control(tree, 'start-chat');
+  await ReactTestRenderer.act(async () => {
+    message.props.onPress();
+    message.props.onPress();
+    expect(onOpenChat).not.toHaveBeenCalled();
+    read.resolve(null);
+  });
 
   expect(chatInserts()).toBe(1);
-  expect(asking(tree)).toBe(true);
-  expect(onOpenChat).not.toHaveBeenCalled();
+  expect(onOpenChat).toHaveBeenCalledTimes(1);
+  expect(onOpenChat).toHaveBeenCalledWith(PEER_ID);
+  expect(asking(tree)).toBe(false);
   await unmount(tree);
 });
 
-/* ── build 33: the label tells the truth before the press ─────────────── */
+test('leaving during a local group read does not write or open a chat afterward', async () => {
+  const onOpenChat = jest.fn();
+  const tree = await render(onOpenChat);
+  await type(tree, PEER_ID);
 
-// Added for build 33: the label tells the truth before the press.
-test('a named friend’s full ID reads "Open room", spoken with their name, before any press, with no write', async () => {
+  const read = deferred<null>();
+  dbMock.getGroup.mockReturnValueOnce(read.promise);
+  await ReactTestRenderer.act(async () => {
+    control(tree, 'start-chat').props.onPress();
+  });
+  await unmount(tree);
+  await ReactTestRenderer.act(async () => {
+    read.resolve(null);
+  });
+
+  expect(chatInserts()).toBe(0);
+  expect(onOpenChat).not.toHaveBeenCalled();
+});
+
+test('a failed group read leaves an error instead of opening or upserting the reviewed ID', async () => {
+  const onOpenChat = jest.fn();
+  const tree = await render(onOpenChat);
+  await type(tree, PEER_ID);
+
+  dbMock.getGroup.mockRejectedValueOnce(new Error());
+  await ReactTestRenderer.act(async () => {
+    control(tree, 'start-chat').props.onPress();
+  });
+
+  expect(chatInserts()).toBe(0);
+  expect(onOpenChat).not.toHaveBeenCalled();
+  expect(textIn(byId(tree, 'start-chat-error')[0]!)).toBe('Couldn’t open this chat. Try again.');
+  await unmount(tree);
+});
+
+test('a named friend’s full ID reads "Message", spoken with their name, before any press, with no write', async () => {
   dbMock.getChat.mockResolvedValue({ peerId: PEER_ID, localName: 'Mum', displayName: null });
   const tree = await render(jest.fn());
   await type(tree, PEER_ID);
 
-  expect(action(tree)).toEqual({ label: 'Open room', spoken: 'Open room with Mum' });
-  expect(textIn(byId(tree, 'reach-status')[0]!)).toBe('You already have a room with Mum');
+  expect(action(tree)).toEqual({ label: 'Message', spoken: 'Message Mum' });
+  expect(textIn(byId(tree, 'reach-status')[0]!)).toBe('You already have a chat with Mum');
   expect(chatInserts()).toBe(0);
   await unmount(tree);
 });
 
-test('a group’s ID reads "Open room", and the hint names the group; a nameless group says One of your groups', async () => {
+test('a group’s ID reads "Message", and the hint names the group; a nameless group says One of your groups', async () => {
   dbMock.getGroup.mockResolvedValue({ groupId: ROOM_ID, ownerId: PROFILE.userId, name: 'Kitchen' });
   const tree = await render(jest.fn());
   await type(tree, ROOM_ID);
 
-  // The name opens with the visible label, unbroken (WCAG 2.5.3 Label in
-  // Name): "Tap Open room" reaches it by voice. It said "Open the room …".
-  expect(action(tree)).toEqual({ label: 'Open room', spoken: 'Open room Kitchen' });
+  // Keep the visible label first so the action can be invoked by voice.
+  expect(action(tree)).toEqual({ label: 'Message', spoken: 'Message the group Kitchen' });
   expect(textIn(byId(tree, 'reach-status')[0]!)).toBe('Your group “Kitchen”');
   await unmount(tree);
 
   dbMock.getGroup.mockResolvedValue({ groupId: ROOM_ID, ownerId: PROFILE.userId, name: null });
   const nameless = await render(jest.fn());
   await type(nameless, ROOM_ID);
-  expect(action(nameless)).toEqual({ label: 'Open room', spoken: 'Open room' });
+  expect(action(nameless)).toEqual({ label: 'Message', spoken: 'Message' });
   expect(textIn(byId(nameless, 'reach-status')[0]!)).toBe('One of your groups');
   expect(chatInserts()).toBe(0);
   await unmount(nameless);
 });
 
-// Added for build 33: the hint and the spoken name are keyed to the ID they
-// answer, so a stale name can never sit over a different ID, not even for one
-// render. (Every button reads "Open room" now, so the name is the tell.)
 test('stale label: replacing the last character of a named ID drops the name in that same render; a 27th character shows no button', async () => {
   const slow = deferred<null>();
   dbMock.getChat.mockImplementation(async (id: string) =>
@@ -356,17 +350,17 @@ test('stale label: replacing the last character of a named ID drops the name in 
   );
   const tree = await render(jest.fn());
   await type(tree, PEER_ID);
-  expect(action(tree)).toEqual({ label: 'Open room', spoken: 'Open room with Mum' });
+  expect(action(tree)).toEqual({ label: 'Message', spoken: 'Message Mum' });
 
   // A different complete ID whose own read has not answered yet.
   await type(tree, OTHER_ID);
-  expect(action(tree)).toEqual({ label: 'Open room', spoken: 'Open room' });
+  expect(action(tree)).toEqual({ label: 'Message', spoken: 'Message' });
   expect(textIn(tree.root)).not.toContain('Mum');
 
   await type(tree, `${OTHER_ID}X`);
   expect(action(tree)).toBeNull();
   expect(textIn(tree.root)).not.toContain('Mum');
-  expect(textIn(tree.root)).not.toContain('Open room');
+  expect(textIn(tree.root)).not.toContain('Message');
 
   await ReactTestRenderer.act(async () => {
     slow.resolve(null);
@@ -386,13 +380,119 @@ test('an edit after a slow read never paints a stale label (sequence guard)', as
   await type(tree, PEER_ID);
   await type(tree, OTHER_ID);
   await type(tree, PEER_ID);
-  expect(action(tree)).toEqual({ label: 'Open room', spoken: 'Open room' });
+  expect(action(tree)).toEqual({ label: 'Message', spoken: 'Message' });
 
   // The FIRST read for PEER_ID answers last, with a name it no longer has.
   await ReactTestRenderer.act(async () => {
     first.resolve({ peerId: PEER_ID, localName: 'Mum', displayName: null });
   });
-  expect(action(tree)).toEqual({ label: 'Open room', spoken: 'Open room' });
+  expect(action(tree)).toEqual({ label: 'Message', spoken: 'Message' });
   expect(textIn(tree.root)).not.toContain('Mum');
   await unmount(tree);
+});
+
+
+const OLD_PEERS = Array.from('0123456789ABCDEFGHJKMNPQRSTVWXYZ', first =>
+  first + PEER_ID.slice(1),
+);
+const REAL_PEER = 'Y' + OTHER_ID.slice(1);
+const MEMBER = 'Z' + OTHER_ID.slice(1);
+
+function seedPeople(workspace: 'real' | 'decoy', ids: string[], member?: string) {
+  const file = sqlite.instances.get(
+    workspace === 'real' ? 'tacendum.sqlite' : 'tacendum-decoy.sqlite',
+  )!;
+  const chats = ids.map((peerId, i) => ({ peerId, localName: `Person ${i}` }));
+  const base = file.execute.getMockImplementation()!;
+  file.execute.mockImplementation((sql: string, params?: string[]) => {
+    if (sql.includes('FROM chats ORDER BY')) return { rows: chats };
+    if (sql.includes('FROM chats WHERE peerId = ?')) {
+      return { rows: chats.filter(row => row.peerId === params?.[0]) };
+    }
+    if (member && sql.includes('FROM groups') && !params) {
+      return { rows: [{ groupId: ROOM_ID, ownerId: PROFILE.userId, name: 'Kitchen' }] };
+    }
+    if (member && sql.includes('FROM group_members WHERE groupId = ?')) {
+      return { rows: [{ memberId: member, writerId: PROFILE.userId, seq: 1, state: 'in' }] };
+    }
+    return base(sql, params);
+  });
+  dbMock.getChat.mockImplementation(jest.requireActual('../src/db').getChat);
+}
+
+async function openDecoy() {
+  await db.close();
+  session.advanceEpoch();
+  session.setMode('duress');
+  db.setWorkspace('decoy');
+  await db.initDb();
+}
+
+test.each(['typed plain', 'typed in groups', 'pasted'])(
+  'an issued peer and each stored decoy peer open their existing chat when %s',
+  async entrance => {
+    const onOpenChat = jest.fn();
+    async function roundTrip(tree: ReactTestRenderer.ReactTestRenderer, id: string) {
+      await type(tree, '');
+      const written = entrance === 'typed plain' ? id : groupId(id);
+      if (entrance === 'pasted') {
+        await type(tree, written);
+        expect(textIn(tree.root)).toContain('Found one ID');
+      } else {
+        for (let length = 1; length <= written.length; length += 1) {
+          await type(tree, written.slice(0, length));
+        }
+      }
+      expect(action(tree)?.label).toBe('Message');
+      expect(textIn(byId(tree, 'reach-status')[0]!)).toContain('You already have a chat with Person ');
+      expect(onOpenChat).not.toHaveBeenCalled();
+      await ReactTestRenderer.act(async () => control(tree, 'start-chat').props.onPress());
+      expect(onOpenChat.mock.calls).toEqual([[id]]);
+      onOpenChat.mockClear();
+    }
+
+    seedPeople('real', [PEER_ID]);
+    const real = await render(onOpenChat);
+    await roundTrip(real, PEER_ID);
+    await unmount(real);
+
+    await openDecoy();
+    seedPeople('decoy', OLD_PEERS);
+    const decoy = await render(onOpenChat);
+    try {
+      for (const id of OLD_PEERS) await roundTrip(decoy, id);
+    } finally {
+      await unmount(decoy);
+    }
+  },
+  30_000,
+);
+
+test('only the open workspace supplies chat peers and group members', async () => {
+  seedPeople('real', [REAL_PEER]);
+  const onOpenChat = jest.fn();
+  const tree = await render(onOpenChat);
+  try {
+    await type(tree, REAL_PEER);
+    expect(action(tree)?.label).toBe('Message');
+
+    await openDecoy();
+    seedPeople('decoy', [OLD_PEERS[31]!], MEMBER);
+    await type(tree, '');
+    await type(tree, REAL_PEER);
+    expect(action(tree)).toBeNull();
+
+    await type(tree, groupId(MEMBER));
+    expect(action(tree)?.label).toBe('Message');
+    await ReactTestRenderer.act(async () => control(tree, 'start-chat').props.onPress());
+    expect(onOpenChat.mock.calls).toEqual([[MEMBER]]);
+
+    for (const unrelated of ['X' + OTHER_ID.slice(1), 'oliverjameswilliamsdavidxy']) {
+      await type(tree, '');
+      await type(tree, unrelated);
+      expect(action(tree)).toBeNull();
+    }
+  } finally {
+    await unmount(tree);
+  }
 });

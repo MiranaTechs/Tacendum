@@ -11,17 +11,17 @@ import {
 import { clearMissedCallNotices, useCallState } from '../call';
 import {
   callDuration,
-  callGlyph,
   callLabel,
   type CallLogRowData,
 } from '../components/CallLogRow';
 import * as db from '../db';
+import { DEVICE_NOUN } from '../deviceNoun';
 import { messaging } from '../messaging';
 import { personName, sanitizeDisplayName } from '../person';
 import { useTheme, type Theme } from '../theme';
 import { timeLabel } from '../time';
 import { Avatar } from '../ui/Avatar';
-import { PhoneGlyph, VideoGlyph } from '../ui/CallGlyph';
+import { Icon } from '../ui/Icon';
 import { HomeHeader, InlineError } from '../ui/primitives';
 
 /**
@@ -51,12 +51,6 @@ interface Props {
     peerId: string,
     kind: 'audio' | 'video',
   ): void | Promise<string | null | void>;
-  /**
-   * The profile door in the shared home header: the same disc, in the same
-   * corner, as the Chats tab. Both are optional; when absent, the header omits the
-   * control so it cannot expose an action that does nothing. */
-  profile?: Pick<db.ProfileRow, 'userId' | 'displayName' | 'avatarB64'> | null;
-  onOpenProfile?(): void;
 }
 
 /** The rotor action's name, and the label a screen reader speaks for it. */
@@ -68,9 +62,9 @@ interface CallListItem {
   name: string;
   /**
    * The raw stored name for the disc, kept separate from the resolved `name`:
-   * personName's id-fragment fallback is a label, not a name, and a monogram
-   * sliced from "…KX7A9QZ2" reads "…K" where the disc's documented nameless
-   * fallback is the id tail.
+   * personName's id-fragment fallback is a label, not a name. Handed
+   * "…KX7A9QZ2", the disc would take "…" for an initial; handed nothing, it
+   * draws the person icon, as it does for everyone with no name.
    */
   rawName: string | null;
   avatarB64: string | null;
@@ -97,8 +91,6 @@ function toRowData(r: db.CallLogRow): CallLogRowData {
 export function CallsScreen({
   onOpenChat,
   onCall,
-  profile,
-  onOpenProfile,
 }: Props): React.JSX.Element {
   const t = useTheme();
   const styles = useMemo(() => makeStyles(t), [t]);
@@ -255,27 +247,37 @@ export function CallsScreen({
               >
                 {item.name}
               </Text>
-              <Text style={[t.type.compactBody, styles.detail]} numberOfLines={1}>
-                <Text style={data.missed ? styles.missedGlyph : styles.glyph}>
-                  {callGlyph(data)}
+              {/* Direction and kind in words — "Outgoing video call, 12:04",
+                  "Missed audio call" — so no mark has to carry them. The
+                  arrow beside the words points away for a call this side
+                  placed and in for one it received; a missed call is told by
+                  the danger colour of its name and arrow too. */}
+              <View style={styles.detailLine}>
+                <Icon
+                  name={data.direction === 'out' ? 'arrow-up' : 'arrow-down'}
+                  rotation={45}
+                  size={t.layout.icon.chevron}
+                  color={data.missed ? t.color.danger : t.color.inkMuted}
+                  testID={`call-direction-${data.direction}`}
+                />
+                <Text style={[t.type.secondary, styles.detail]} numberOfLines={1}>
+                  {callLabel(data)}
+                  {duration ? `, ${duration}` : ''}
                 </Text>
-                {'  '}
-                {callLabel(data)}
-                {duration ? ` · ${duration}` : ''}
-              </Text>
+              </View>
             </View>
             {/* One line, like the chat list's own timestamp: this Text is a
                 flex child of the row beside the name column, and at large
                 Dynamic Type a relative time long enough to be measured
                 against the space left over wraps to two and drags the row
                 open. */}
-            <Text style={[t.type.timeStatus, styles.when]} numberOfLines={1}>
+            <Text style={[t.type.rowMeta, styles.when]} numberOfLines={1}>
               {timeLabel(item.row.startedAt)}
             </Text>
           </Pressable>
-          {/* The glyph kit, not a typographic stand-in: the
-              same camera and handset the thread's call buttons draw, in a
-              full 44pt disc. */}
+          {/* The shared icons, not a typographic stand-in: a handset
+              or a camera for the kind of call it places, in pine on a full
+              44pt target. */}
           {item.noCallBack ? null : (
             <Pressable
               onPress={() => { void placeCall(item.row.peerId, item.row.kind); }}
@@ -285,11 +287,11 @@ export function CallsScreen({
               } call ${item.name}`}
               style={({ pressed }) => [styles.redial, pressed && styles.redialPressed]}
             >
-              {item.row.kind === 'video' ? (
-                <VideoGlyph size={20} color={t.color.pine} />
-              ) : (
-                <PhoneGlyph size={20} color={t.color.pine} />
-              )}
+              <Icon
+                name={item.row.kind === 'video' ? 'videocam-outline' : 'call-outline'}
+                size={t.layout.icon.header}
+                color={t.color.pine}
+              />
             </Pressable>
           )}
         </View>
@@ -307,13 +309,9 @@ export function CallsScreen({
           the cap never engages. */}
       <View style={styles.clamp}>
         {/* The home header the Chats tab shares: the same title
-            role, height and profile door, so a tab switch changes the word
-            and nothing else. */}
-        <HomeHeader
-          title="Calls"
-          profile={profile}
-          onOpenProfile={onOpenProfile}
-        />
+            role and height, so a tab switch changes the word and nothing
+            else. */}
+        <HomeHeader title="Calls" />
         {/* Refusal copy stays below the header in layout, moving the list
             down. Persistent text remains available to VoiceOver readers
             instead of disappearing before they can reach it. */}
@@ -329,10 +327,9 @@ export function CallsScreen({
       </View>
       {items.length === 0 ? (
         <View style={[styles.empty, styles.clamp]}>
-          <Text style={[t.type.sectionTitle, styles.emptyTitle]}>No calls yet</Text>
-          <Text style={[t.type.body, styles.emptyBody]}>
-            Calls you make and receive stay on this device — nobody else holds
-            this list, so nobody else can rewrite it.
+          <Text style={[t.type.rowTitle, styles.emptyTitle]}>No calls yet</Text>
+          <Text style={[t.type.secondary, styles.emptyBody]}>
+            {`Calls you make and receive stay on this ${DEVICE_NOUN} — nobody else holds this list, so nobody else can rewrite it.`}
           </Text>
         </View>
       ) : (
@@ -356,17 +353,19 @@ function makeStyles(t: Theme) {
     listContent: { paddingBottom: t.space.s8 },
     /** The refusal notice sits on the rows' own gutter, not the screen edge. */
     noticeWrap: { paddingHorizontal: t.layout.gutter },
-    /** Row and redial side by side, one gutter around the pair. The wrapper
-     * carries NO accessibility props of its own — it is a box, and a box
-     * that spoke would put the two elements back inside one. */
+    /** Row and redial side by side, the redial's glyph on the gutter. The
+     * wrapper carries NO accessibility props of its own — it is a box, and a
+     * box that spoke would put the two elements back inside one. */
     rowWrap: {
       flexDirection: 'row',
       alignItems: 'center',
-      paddingRight: t.layout.gutter,
-      gap: t.space.s2,
+      paddingRight:
+        t.layout.gutter - (t.layout.touchTarget - t.layout.icon.header) / 2,
     },
-    // The chat list's row geometry: the row disc, the row
-    // height, and type off the scale — so the two tabs' lists read as one.
+    // The chat list's row geometry: the row disc, the row height, the words
+    // starting at the lists' text inset, and type off the scale — so the two
+    // tabs' lists read as one. No line is drawn between rows: they are parted
+    // by their height and their circles.
     row: {
       flex: 1,
       flexDirection: 'row',
@@ -375,33 +374,37 @@ function makeStyles(t: Theme) {
       paddingLeft: t.layout.gutter,
       paddingRight: t.space.s4,
       paddingVertical: t.space.s4,
-      gap: t.space.s5,
     },
     rowPressed: { backgroundColor: t.color.pineWashFaint },
-    rowBody: { flex: 1, minWidth: 0 },
+    rowBody: {
+      flex: 1,
+      minWidth: 0,
+      marginLeft: t.layout.separatorInset - t.layout.gutter - t.layout.avatar.row,
+    },
     name: { color: t.color.inkStrong },
     missedName: { color: t.color.danger },
-    detail: { color: t.color.inkMuted, marginTop: t.space.s1 },
-    glyph: { color: t.color.pine },
-    missedGlyph: { color: t.color.danger },
+    /** The arrow, then the words, on the line under the name. */
+    detailLine: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: t.space.s2,
+      marginTop: t.space.s1,
+    },
+    detail: { color: t.color.inkMuted, flexShrink: 1 },
     /** flexShrink written down rather than left to Yoga's default: it is 0
      * here, not the 1 a reader coming from CSS expects, and the time giving
      * up width to the name column would be the wrong trade. */
-    when: { color: t.color.inkMuted, flexShrink: 0 },
-    /** The row's one action: a white disc with a hairline edge, so it stands
-     * off the white row, and the forest glyph inside it says it acts. A
-     * press moves the disc to the gray fill, away from the page. */
+    when: { color: t.color.inkMuted, flexShrink: 0, marginLeft: t.space.s4 },
+    /** The row's one action: the glyph of the call's kind in pine on a 44pt
+     * target, with no disc behind it. A press shows the wash. */
     redial: {
       width: t.layout.touchTarget,
       height: t.layout.touchTarget,
       borderRadius: t.radius.circle,
       alignItems: 'center',
       justifyContent: 'center',
-      backgroundColor: t.color.paperSheet,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: t.color.lineSoft,
     },
-    redialPressed: { backgroundColor: t.color.paperInset },
+    redialPressed: { backgroundColor: t.color.pineWash },
     empty: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 32, gap: t.space.s4 },
     emptyTitle: { color: t.color.inkStrong },
     emptyBody: { color: t.color.inkMuted, textAlign: 'center' },

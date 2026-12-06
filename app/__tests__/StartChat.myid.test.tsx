@@ -1,17 +1,3 @@
-/**
- * MY ID IS ONE TAP (Start a chat, build 33).
- *
- * Your own ID and your QR code used to sit behind two nested toggles inside
- * the reach-someone page. Now they are one section under a hairline, "My ID",
- * collapsed on every visit: one tap shows the ID in large mono type, Copy ID,
- * Share ID and the QR code — and only then is the QR encoded.
- *
- * Never "code" for your own identifier: shipped copy uses "your code" for
- * the App Lock passcode and the duress code, and "share your code" is the
- * classic social-engineering line. Share sends the ID as a message only,
- * never as a link (the bare-ID guardrail).
- */
-
 import React from 'react';
 import {
   AccessibilityInfo,
@@ -26,7 +12,7 @@ import * as db from '../src/db';
 import { shareIdMessage } from '../src/peerId';
 import { spellId } from '../src/person';
 import { StartChatScreen } from '../src/screens/StartChatScreen';
-import { themeTokens } from '../src/theme';
+import { ThemeProvider, themeTokens } from '../src/theme';
 
 jest.mock('react-native-image-picker', () => ({
   launchImageLibrary: jest.fn(),
@@ -79,16 +65,18 @@ afterEach(async () => {
   await db.close();
 });
 
-async function render(): Promise<Tree> {
+async function render(mode: 'light' | 'dark' = 'light'): Promise<Tree> {
   let tree!: Tree;
   await ReactTestRenderer.act(async () => {
     tree = ReactTestRenderer.create(
-      <StartChatScreen
-        profile={PROFILE}
-        onBack={jest.fn()}
-        onOpenChat={jest.fn()}
-        onOpenAccountEmail={jest.fn()}
-      />,
+      <ThemeProvider mode={mode}>
+        <StartChatScreen
+          profile={PROFILE}
+          onBack={jest.fn()}
+          onOpenChat={jest.fn()}
+          onOpenAccountEmail={jest.fn()}
+        />
+      </ThemeProvider>,
     );
   });
   await ReactTestRenderer.act(async () => {});
@@ -142,21 +130,23 @@ function scrollSpy(tree: Tree): jest.Mock {
 }
 
 describe('collapsed on every visit', () => {
-  test('no ID and no QR in the tree, nothing encoded, and My ID is a heading', async () => {
+  test('the Show my QR code row keeps the ID and QR hidden until opened', async () => {
     const tree = await render();
 
     expect(has(tree, 'self-user-id')).toBe(false);
     expect(has(tree, 'self-qr-image')).toBe(false);
     expect(nativeQr.encodePng).not.toHaveBeenCalled();
-    expect(hosts(tree, 'my-id-title')[0]!.props.accessibilityRole).toBe('header');
-    expect(control(tree, 'show-self-id').props.accessibilityState.expanded).toBe(false);
-    expect(control(tree, 'show-self-id').props.accessibilityLabel).toBe('Show my ID');
+    expect(has(tree, 'my-id-title')).toBe(false);
+    expect(hosts(tree, 'show-self-id')[0]!.props.accessibilityHint).toBe('So someone can add you');
+    expect(hosts(tree, 'show-self-id')[0]!.props.accessibilityState.expanded).toBe(false);
+    expect(hosts(tree, 'show-self-id')[0]!.props.accessibilityLabel).toBe('Show my QR code');
   });
 });
 
 describe('one tap opens it all', () => {
-  test('the ID in groups with a break after the fourth, spelled for VoiceOver, and one encode of the QR', async () => {
-    const tree = await render();
+  test.each(['light', 'dark'] as const)('in %s, the ID in groups with a break after the fourth, spelled for VoiceOver, and one encode of the QR', async mode => {
+    const t = themeTokens(mode);
+    const tree = await render(mode);
     await press(tree, 'show-self-id');
 
     const id = hosts(tree, 'self-user-id')[0]!;
@@ -166,8 +156,22 @@ describe('one tap opens it all', () => {
     expect(id.props.maxFontSizeMultiplier).toBe(2);
     expect(has(tree, 'self-qr-image')).toBe(true);
     expect(nativeQr.encodePng).toHaveBeenCalledTimes(1);
-    expect(control(tree, 'show-self-id').props.accessibilityState.expanded).toBe(true);
-    expect(control(tree, 'show-self-id').props.accessibilityLabel).toBe('Hide my ID');
+    expect(nativeQr.encodePng.mock.calls[0]?.[0]).toBe(SELF);
+    expect(hosts(tree, 'my-id-title')[0]!.props.accessibilityRole).toBe('header');
+    expect(hosts(tree, 'my-id-title')[0]!.props.children).toBe('My ID');
+    // The heading and the large, regular-weight ID have separate roles.
+    expect(StyleSheet.flatten(hosts(tree, 'my-id-title')[0]!.props.style)).toMatchObject({
+      ...t.type.sectionTitle,
+      color: t.color.inkMuted,
+    });
+    expect(StyleSheet.flatten(id.props.style)).toMatchObject({
+      ...t.type.idDisplay,
+      color: t.color.inkStrong,
+    });
+    expect(hosts(tree, 'show-self-id')[0]!.props.accessibilityState.expanded).toBe(true);
+    expect(hosts(tree, 'show-self-id')[0]!.props.accessibilityLabel).toBe('Hide my QR code');
+    expect(hosts(tree, 'show-self-id')[0]!.props.accessibilityHint).toBeUndefined();
+    expect(hosts(tree, 'show-self-id')[0]!.findAll(node => node.props.children === 'So someone can add you')).toHaveLength(0);
     // The buttons say what they carry.
     expect(control(tree, 'copy-self-id').props.label).toBe('Copy ID');
     expect(control(tree, 'share-self-id').props.label).toBe('Share ID');
@@ -183,6 +187,9 @@ describe('one tap opens it all', () => {
 
     expect(write).toHaveBeenCalledWith(SELF);
     expect(has(tree, 'self-id-copied')).toBe(true);
+    expect(tree.root.findAll(node => typeof node.type === 'string' &&
+      node.props.children === 'Copied. Paste it into a message or read it aloud in groups of four characters.'))
+      .not.toHaveLength(0);
     await ReactTestRenderer.act(async () => {
       jest.advanceTimersByTime(2999);
     });
@@ -191,6 +198,15 @@ describe('one tap opens it all', () => {
       jest.advanceTimersByTime(1);
     });
     expect(has(tree, 'self-id-copied')).toBe(false);
+  });
+
+  test('Copy ID reports a clipboard failure without showing success', async () => {
+    jest.spyOn(Clipboard, 'setString').mockImplementation(() => { throw new Error(); });
+    const tree = await render();
+    await press(tree, 'show-self-id');
+    await press(tree, 'copy-self-id');
+    expect(has(tree, 'self-id-copied')).toBe(false);
+    expect(has(tree, 'self-id-copy-error')).toBe(true);
   });
 
   test('Share ID shares the ID as a message only, never a link', async () => {
@@ -238,28 +254,19 @@ describe('it fits large text and small targets', () => {
     );
   });
 
-  test('the chevron is at least 44 points both ways; the header row adds no screen-reader stop of its own', async () => {
+  test('one accessible button covers the entire QR row', async () => {
     const tree = await render();
-    const chevron = control(tree, 'show-self-id');
-    const style = StyleSheet.flatten(
-      typeof chevron.props.style === 'function'
-        ? chevron.props.style({ pressed: false })
-        : chevron.props.style,
-    ) as { minWidth?: number; minHeight?: number };
-    expect(style.minWidth).toBeGreaterThanOrEqual(theme.layout.touchTarget);
-    expect(style.minHeight).toBeGreaterThanOrEqual(theme.layout.touchTarget);
-
-    const row = tree.root.findAll(
-      n => n.props.testID === 'my-id-row' && typeof n.props.onPress === 'function',
-    )[0]!;
-    expect(row.props.accessible).toBe(false);
-    expect(row.props.focusable).toBe(false);
-    expect(row.props.importantForAccessibility).toBe('no');
+    const button = hosts(tree, 'show-self-id')[0]!;
+    const row = hosts(tree, 'my-id-row')[0]!;
+    expect(button.props.accessibilityRole).toBe('button');
+    expect(StyleSheet.flatten(button.props.style).minHeight).toBeGreaterThanOrEqual(theme.layout.touchTarget);
+    expect(row.props.accessibilityRole).toBeUndefined();
+    expect(row.props.onPress).toBeUndefined();
   });
 });
 
 describe('every opening scrolls the section into view', () => {
-  test('the chevron scrolls to the section top less 16, animated', async () => {
+  test('the QR row scrolls to the section top less 16, animated', async () => {
     const tree = await render();
     await layOut(tree, 640);
     const scroll = scrollSpy(tree);
@@ -269,7 +276,7 @@ describe('every opening scrolls the section into view', () => {
     expect(scroll).toHaveBeenCalledWith({ y: 624, animated: true });
   });
 
-  test('Show my ID in the self notice does the same, and not animated under Reduce Motion', async () => {
+  test('Show my QR code in the self notice does the same, and not animated under Reduce Motion', async () => {
     // Replaced and put back by hand: the preset ships this as a mock with a
     // default answer, so a spy has no original to restore.
     const original = AccessibilityInfo.isReduceMotionEnabled;

@@ -1,5 +1,5 @@
 import * as native from 'tacendum-qr';
-import { extractId, URI_SHAPED } from './peerId';
+import { extractId, isCanonicalId } from './peerId';
 
 /**
  * An account id as a picture, in both directions.
@@ -16,8 +16,8 @@ import { extractId, URI_SHAPED } from './peerId';
  * unit-testable with the native side replaced.
  *
  * The read direction is a trust boundary. A decoded payload is attacker-
- * controlled text out of an arbitrary image file, and `extractId` is the only
- * thing permitted to turn it into an id.
+ * controlled text out of an arbitrary image file. Only a bare, canonical ID
+ * is accepted, not an ID extracted from other text.
  *
  * Nothing here talks to the network. This file must not import `./api`,
  * `./ws`, `./messaging`, `./registration` or `./db`: reading a QR produces a
@@ -35,20 +35,8 @@ import { extractId, URI_SHAPED } from './peerId';
  */
 export const QR_PIXELS = 768;
 
-/**
- * The longest payload we will even consider. A Tacendum QR is 26 characters;
- * the headroom is for a code someone generated elsewhere with a sentence
- * around the id. Beyond this it is somebody else's QR, not ours.
- */
+/** An upper bound on the trimmed text considered from one symbol. */
 export const MAX_PAYLOAD_CHARS = 64;
-
-/*
- * The URI-shape guard (`URI_SHAPED`, a scheme then a colon: `WIFI:`,
- * `https:`, `mailto:`, `otpauth:`) lives in `peerId.ts` so the paste path
- * refuses by exactly the same shape. It is matched before `extractId` ever
- * sees the payload — see `idFromPayloads` for why that ordering is the
- * security property.
- */
 
 /* ── errors ───────────────────────────────────────────────── */
 /* Classes, not codes: the screen maps the class to a sentence, and
@@ -209,31 +197,18 @@ export function idFromPayloads(payloads: string[], selfId: string): string {
 
   const payload = distinct[0]!;
 
-  // Two guards that both run before `extractId`, because `extractId` finds a
-  // 26-character Crockford run ANYWHERE in a string. A Wi-Fi code with a long
-  // random password, or a URL with a long slug, can contain one by accident —
-  // and a false id addresses a real stranger.
-  if (payload.length > MAX_PAYLOAD_CHARS) throw new QrNotAnId();
-  if (URI_SHAPED.test(payload)) throw new QrNotAnId();
+  if (payload.length > MAX_PAYLOAD_CHARS || !isCanonicalId(payload)) throw new QrNotAnId();
 
-  // `extractId` is the only validator. The decoded string is never trusted,
-  // sliced, uppercased or regexed here. Its fold() maps O→0 and I/L→1, and
-  // deliberately reports U rather than folding it to V — so a misread of
-  // those characters surfaces as a refusal instead of a different account.
-  const id = extractId(payload);
-  if (id === null) throw new QrNotAnId();
+  if (payload === selfId) throw new QrOwnId();
 
-  if (id === selfId) throw new QrOwnId();
-
-  return id;
+  return payload;
 }
 
 /**
  * Read a peer id from the live camera.
  *
- * Shares `idFromPayloads` with the still-image path, so the ambiguity, length
- * and URI-shape refusals apply identically — the camera is a different way to
- * obtain payloads, not a different set of rules for judging them.
+ * Shares `idFromPayloads` with the still-image path, so both require a single
+ * distinct symbol containing a canonical ID.
  *
  * A cancelled scan resolves with no payloads and surfaces as `QrNoCode`, which
  * is the same outcome as pointing the camera at a wall. The caller decides

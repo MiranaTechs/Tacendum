@@ -7,7 +7,7 @@
  * - the drawer's ORDER: reversible above irreversible, so Pin and Mark
  * unread sit above Block and Delete — the doctrine the drawer already
  * states in its own comment;
- * - the pinned MARK: a glyph in the unread gutter, hidden from assistive
+ * - the pinned MARK: a glyph in the gutter beside the circle, hidden from assistive
  * tech and frozen against Dynamic Type, with the WORD in the row's label.
  * Two channels, never the glyph alone;
  * - Mark unread is WITHHELD when the conversation has nothing inbound
@@ -15,17 +15,18 @@
  * that does nothing is the same defect as one that claims something;
  * - no cap, and the screen sorts nothing — the order comes from
  * `listChats` and the list renders it as given;
- * - NO COUNT, ever.
+ * - an unread chat's count, drawn in a badge and said in the row's label.
  *
  * Harness: the recorded op-sqlite fake, with a lever per statement.
  */
 
 import React from 'react';
-import { Text, View } from 'react-native';
+import { Text } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
 import { ChatListScreen } from '../src/screens/ChatListScreen';
 import { themeTokens } from '../src/theme';
+import { Icon } from '../src/ui/Icon';
 
 interface FakeDb {
   name: string;
@@ -151,7 +152,6 @@ async function renderList(): Promise<ReactTestRenderer.ReactTestRenderer> {
         onOpenChat={jest.fn()}
         onOpenProfile={jest.fn()}
         onStartChat={jest.fn()}
-        onStartRoom={jest.fn()}
       />,
     );
   });
@@ -540,31 +540,32 @@ describe('a pinned conversation you then blocked', () => {
 });
 
 describe('the pinned row itself', () => {
-  test('wears a mark in the gutter, hidden from VoiceOver and frozen against Dynamic Type', async () => {
+  test('wears the pin icon in the gutter, hidden from VoiceOver and frozen against Dynamic Type', async () => {
     state.chats = [chatRow(SAM, 'Sam', T0), chatRow(KIM, 'Kim')];
     const tree = await renderList();
 
-    const mark = byId(tree, `pin-mark-${SAM}`)[0];
-    expect(mark).toBeTruthy();
-    // A glyph in a 56pt row cannot be allowed to grow without limit — the
-    // "…" precedent in this same file.
-    expect(mark!.props.allowFontScaling).toBe(false);
+    const marks = byId(tree, `pin-mark-${SAM}`);
+    // An icon from the shared set, never a text character.
+    const icon = marks.find(n => n.type === Icon);
+    expect(icon).toBeTruthy();
+    expect(icon!.props.name).toBe('pin-outline');
+    expect(byId(tree, `chat-${SAM}`)[0]!.findAllByType(Text).some(
+      n => n.props.children === '▲',
+    )).toBe(false);
+    // A drawing in a 72pt row cannot be allowed to grow without limit.
+    expect(icon!.props.allowFontScaling ?? false).toBe(false);
+    // It fits the 12pt column the unread dot owns.
+    expect(icon!.props.size).toBeLessThanOrEqual(12);
     // Visual only: the row is ONE element and the word rides its label.
-    expect(mark!.props.accessibilityElementsHidden).toBe(true);
-    expect(mark!.props.importantForAccessibility).toBe('no-hide-descendants');
-    // In the muted ink: the forest dot in this column means unread.
     expect(
-      byId(tree, `pin-mark-${SAM}`).some(
+      marks.some(
         n =>
-          (n.props.style as { color?: string } | undefined)?.color ===
-            theme.color.inkMuted ||
-          (Array.isArray(n.props.style) &&
-            n.props.style.some(
-              (s: { color?: string } | undefined) =>
-                s?.color === theme.color.inkMuted,
-            )),
+          n.props.accessibilityElementsHidden === true &&
+          n.props.importantForAccessibility === 'no-hide-descendants',
       ),
     ).toBe(true);
+    // In the muted ink: the forest dot in this column means unread.
+    expect(icon!.props.color).toBe(theme.color.inkMuted);
 
     // The unpinned row wears nothing: a mark on every row distinguishes
     // nothing.
@@ -582,30 +583,33 @@ describe('the pinned row itself', () => {
     await ReactTestRenderer.act(() => tree.unmount());
   });
 
-  test('the unread dot outranks the mark in the one column they share', async () => {
+  test('the pin mark stays beside the circle when the chat has news; the badge is at the other end', async () => {
     state.chats = [chatRow(SAM, 'Sam', T0)];
     state.unread = [{ peerId: SAM, n: 1 }];
     const tree = await renderList();
 
-    // The gutter is 12pt wide and holds one thing. News outranks placement.
-    expect(has(tree, `pin-mark-${SAM}`)).toBe(false);
+    // The gutter beside the circle holds the pin and nothing else, so an
+    // arrival no longer hides it.
+    expect(has(tree, `pin-mark-${SAM}`)).toBe(true);
+    expect(has(tree, `unread-badge-${SAM}`)).toBe(true);
     // …and the pinned word still travels, alongside the news.
     const label = String(byId(tree, `chat-${SAM}`)[0]!.props.accessibilityLabel);
     expect(label).toContain('pinned');
-    expect(label).toContain('new messages');
+    expect(label).toContain('1 new message');
 
     await ReactTestRenderer.act(() => tree.unmount());
   });
 
-  test('no count is ever rendered', async () => {
+  test('the badge draws the count, and the label says it', async () => {
     state.unread = [{ peerId: SAM, n: 37 }];
     const tree = await renderList();
 
-    // The mark is there…
-    const gutter = byId(tree, `chat-${SAM}`)[0]!.findAllByType(View);
-    expect(gutter.length).toBeGreaterThan(0);
-    // …and the number is nowhere in the row's text.
-    expect(rowText(tree, SAM)).not.toContain('37');
+    const badge = byId(tree, `unread-badge-${SAM}`)[0]!;
+    expect(badge.findAllByType(Text).map(n => n.props.children)).toEqual(['37']);
+    expect(rowText(tree, SAM)).toContain('37');
+    expect(String(byId(tree, `chat-${SAM}`)[0]!.props.accessibilityLabel)).toContain(
+      'Sam, 37 new messages',
+    );
 
     await ReactTestRenderer.act(() => tree.unmount());
   });

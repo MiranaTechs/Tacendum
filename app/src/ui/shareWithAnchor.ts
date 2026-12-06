@@ -1,7 +1,7 @@
 /**
- * THE ONE DOOR TO THE OS SHARE SHEET ("Share anchor sites, exactly four,
- * all through the pinned `shareWithAnchor`
- * helper").
+ * THE ONE DOOR TO THE OS SHARE SHEET. All five share sites go through it: the
+ * profile's Share, New chat's Share ID, the empty chat list's Share ID,
+ * Settings' Invite a friend, and the QR panel's Share as a picture.
  *
  * On the phone idiom `Share.share` presents a bottom sheet and an anchor is
  * meaningless. On iPad the same call presents a POPOVER, and un-anchored it

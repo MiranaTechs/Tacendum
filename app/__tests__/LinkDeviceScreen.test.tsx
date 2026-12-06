@@ -15,12 +15,18 @@
  * The readers and the ceremony are spied at their seams; the screen's job —
  * which sentence, which phase — is what is asserted. */
 import React from 'react';
+import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import { ApiRequestError, ApiTimeoutError } from '../src/api';
 import type { ProfileRow } from '../src/db';
-import { LINKING_COPY, OffererCeremony } from '../src/linking';
+import { AcceptorCeremony, LINKING_COPY, OffererCeremony } from '../src/linking';
 import * as media from '../src/media';
 import * as qr from '../src/qr';
+import { shortId } from '../src/person';
+import { ThemeProvider, themeTokens } from '../src/theme';
+import { OutlineButton, PrimaryButton, TextAction } from '../src/ui/primitives';
+import { card } from '../src/ui/recipes';
+import { LinkConfirmScreen } from '../src/screens/LinkConfirmScreen';
 import { LinkDeviceScreen } from '../src/screens/LinkDeviceScreen';
 
 jest.mock('react-native-image-picker', () => ({
@@ -63,11 +69,13 @@ function fakeCeremony(over: Record<string, unknown> = {}): OffererCeremony {
   } as unknown as OffererCeremony;
 }
 
-async function render(): Promise<ReactTestRenderer.ReactTestRenderer> {
+async function render(mode: 'light' | 'dark' = 'light'): Promise<ReactTestRenderer.ReactTestRenderer> {
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(async () => {
     tree = ReactTestRenderer.create(
-      <LinkDeviceScreen profile={PROFILE} onBack={() => {}} onDone={() => {}} />,
+      <ThemeProvider mode={mode}>
+        <LinkDeviceScreen profile={PROFILE} onBack={() => {}} onDone={() => {}} />
+      </ThemeProvider>,
     );
   });
   return tree;
@@ -242,9 +250,9 @@ describe('the scan side says what actually failed', () => {
     expect(errorAt(tree, 'link-failed')).toBe(LINKING_COPY.refused);
     // The way back names the real order (the proof pass, 2026-10-08): the
     // ceremony starts HERE, by scanning the new device's code.
-    expect(LINKING_COPY.refused).toContain('scan it from here');
+    expect(LINKING_COPY.refused).toContain('New chat › Show my QR code');
     expect(LINKING_COPY.refused).not.toContain('start again from the new device');
-    expect(LINKING_COPY.expired).toContain('scan it from here');
+    expect(LINKING_COPY.expired).toContain('New chat › Show my QR code');
   });
 
   it('the link-offer budget’s 429 is its own sentence, never "expired or taken" (the proof pass, 2026-10-08)', async () => {
@@ -261,6 +269,132 @@ describe('the scan side says what actually failed', () => {
     expect(LINKING_COPY.rateLimited).toMatch(/too many link attempts/i);
     expect(LINKING_COPY.rateLimited).not.toContain('expired');
   });
+});
+
+it('the offerer sees each numbered step on its own line and a code they can compare', async () => {
+  jest.spyOn(qr, 'readIdFromCamera').mockResolvedValue(OTHER);
+  jest.spyOn(OffererCeremony, 'begin').mockResolvedValue(fakeCeremony());
+  const tree = await render();
+  const t = themeTokens();
+  const checkSteps = (copy: string) => {
+    const steps = copy.split('\n');
+    const lines = tree.root.findAllByType(Text)
+      .filter(node => steps.includes(node.props.children));
+    expect(lines.map(node => node.props.children)).toEqual(steps);
+    for (const line of lines) expect(StyleSheet.flatten(line.props.style)).toMatchObject(t.type.body);
+  };
+  expect(StyleSheet.flatten(tree.root.findAllByType(View)[0].props.style))
+    .toMatchObject({ backgroundColor: t.color.paperGround });
+  expect(StyleSheet.flatten(tree.root.findByType(ScrollView).props.contentContainerStyle))
+    .toMatchObject({ paddingHorizontal: t.layout.gutter, gap: t.space.s6 });
+  checkSteps(LINKING_COPY.scanIntro);
+  expect(tree.root.findAllByType(PrimaryButton).map(node => node.props.testID)).toEqual(['link-scan-camera']);
+  expect(tree.root.findAllByType(OutlineButton).map(node => node.props.testID)).toEqual(['link-scan-photo']);
+  await press(tree, 'link-scan-camera');
+  checkSteps(LINKING_COPY.codeInstruction);
+  expect(tree.root.findAllByType(PrimaryButton).map(node => node.props.testID)).toEqual(['link-confirm-code']);
+  const code = tree.root.findByProps({ testID: 'link-code' });
+  expect(StyleSheet.flatten(code.props.style)).toMatchObject(card(t));
+  expect(code.findAllByType(Text).length).toBeGreaterThan(0);
+  for (const group of code.findAllByType(Text)) {
+    expect(StyleSheet.flatten(group.props.style)).toMatchObject(t.type.verificationCode);
+    expect(group.props).toMatchObject({ numberOfLines: 1, adjustsFontSizeToFit: true, minimumFontScale: 0.7 });
+  }
+  const label = tree.root.findAllByType(Text).find(node => node.props.children === 'Verification code')!;
+  expect(StyleSheet.flatten(label.props.style)).toMatchObject({ ...t.type.secondary, color: t.color.inkMuted });
+  expect(label.props.accessibilityRole).toBeUndefined();
+  await press(tree, 'link-confirm-code');
+  checkSteps(LINKING_COPY.waiting);
+  const timer = tree.root.findAllByType(Text).find(node => node.props.testID === 'link-expires')!;
+  expect(StyleSheet.flatten(timer.props.style)).toMatchObject(t.type.rowMeta);
+  await ReactTestRenderer.act(async () => tree.unmount());
+});
+
+it('the joining device shows the offerer, steps and comparison card in dark mode', async () => {
+  jest.spyOn(AcceptorCeremony, 'open').mockResolvedValue({
+    code: CODE, offer: { offererUserId: OTHER, acceptorClass: 'tablet' },
+  } as unknown as AcceptorCeremony);
+  const t = themeTokens('dark');
+  let tree!: ReactTestRenderer.ReactTestRenderer;
+  await ReactTestRenderer.act(async () => {
+    tree = ReactTestRenderer.create(
+      <ThemeProvider mode="dark">
+        <LinkConfirmScreen profile={PROFILE} onClose={jest.fn()} />
+      </ThemeProvider>,
+    );
+  });
+  expect(StyleSheet.flatten(tree.root.findAllByType(View)[0].props.style))
+    .toMatchObject({ backgroundColor: t.color.paperGround });
+  expect(StyleSheet.flatten(tree.root.findByType(ScrollView).props.contentContainerStyle))
+    .toMatchObject({ paddingHorizontal: t.layout.gutter, gap: t.space.s6 });
+  const label = tree.root.findAllByType(Text).find(node => node.props.children === 'Verification code')!;
+  expect(StyleSheet.flatten(label.props.style)).toMatchObject({ ...t.type.secondary, color: t.color.inkMuted });
+  expect(label.props.accessibilityRole).toBeUndefined();
+  const code = tree.root.findByProps({ testID: 'link-confirm-code-groups' });
+  expect(StyleSheet.flatten(code.props.style)).toMatchObject(card(t));
+  expect(code.findAllByType(Text).length).toBeGreaterThan(0);
+  for (const group of code.findAllByType(Text)) {
+    expect(StyleSheet.flatten(group.props.style)).toMatchObject({ ...t.type.verificationCode, color: t.color.inkStrong });
+    expect(group.props).toMatchObject({ numberOfLines: 1, adjustsFontSizeToFit: true, minimumFontScale: 0.7 });
+  }
+  const tail = tree.root.findAllByType(Text).find(node => node.props.testID === 'link-confirm-offerer-id')!;
+  expect(tail.props.children).toBe(shortId(OTHER));
+  expect(StyleSheet.flatten(tail.props.style)).toMatchObject(t.type.utilityData);
+  expect(StyleSheet.flatten(tail.parent!.props.style)).toMatchObject(t.type.body);
+  const [, ...steps] = LINKING_COPY.codeInstructionNew(shortId(OTHER)).split('\n');
+  const lines = tree.root.findAllByType(Text).filter(node => steps.includes(node.props.children));
+  expect(lines.map(node => node.props.children)).toEqual(steps);
+  for (const line of lines) expect(StyleSheet.flatten(line.props.style)).toMatchObject(t.type.body);
+  expect(tree.root.findAllByType(PrimaryButton).map(node => node.props.testID)).toEqual(['link-accept']);
+  expect(tree.root.findAllByType(TextAction).map(node => node.props.testID)).toEqual(['link-decline']);
+  await ReactTestRenderer.act(async () => tree.unmount());
+});
+
+it.each([true, false])('both devices display their comparison codes (match: %s)', async match => {
+  const otherCode = match ? CODE : CODE.replace('11111', '98765');
+  const accept = jest.fn(async () => undefined);
+  const decline = jest.fn(async () => undefined);
+  const onClose = jest.fn();
+  let sent = false;
+  const offerer = fakeCeremony({
+    confirm: jest.fn(async () => { sent = true; }),
+  });
+  jest.spyOn(qr, 'readIdFromCamera').mockResolvedValue(OTHER);
+  jest.spyOn(OffererCeremony, 'begin').mockResolvedValue(offerer);
+  jest.spyOn(AcceptorCeremony, 'open').mockImplementation(async () =>
+    sent ? ({
+      code: otherCode, offer: { offererUserId: SELF, acceptorClass: 'tablet' },
+      accept, decline,
+    } as unknown as AcceptorCeremony) : null,
+  );
+  const offering = await render();
+  await press(offering, 'link-scan-camera');
+  expect(offering.root.findByProps({ testID: 'link-confirm-code' }).props.label).toBe('Send link request');
+  expect(sent).toBe(false);
+  await press(offering, 'link-confirm-code');
+
+  let joining!: ReactTestRenderer.ReactTestRenderer;
+  await ReactTestRenderer.act(async () => {
+    joining = ReactTestRenderer.create(
+      <LinkConfirmScreen profile={{ ...PROFILE, userId: OTHER }} onClose={onClose} />,
+    );
+  });
+  const codeOn = (tree: ReactTestRenderer.ReactTestRenderer, testID: string) =>
+    tree.root.findByProps({ testID }).findAll(node =>
+      typeof node.type === 'string' && node.props.selectable,
+    ).map(node => node.props.children).join('');
+  expect(codeOn(offering, 'link-code')).toBe(CODE);
+  expect(codeOn(joining, 'link-confirm-code-groups')).toBe(otherCode);
+  expect(JSON.stringify(offering.toJSON())).toContain('Chats or Calls');
+  expect(accept).not.toHaveBeenCalled();
+
+  await press(joining, match ? 'link-accept' : 'link-decline');
+  expect(accept).toHaveBeenCalledTimes(match ? 1 : 0);
+  expect(decline).toHaveBeenCalledTimes(match ? 0 : 1);
+  expect(onClose).toHaveBeenCalledTimes(match ? 0 : 1);
+  expect(joining.root.findAllByProps({ testID: 'link-confirm-done' }).length > 0).toBe(match);
+  expect(offering.root.findAllByProps({ testID: 'link-done' })).toHaveLength(0);
+  await ReactTestRenderer.act(async () => { joining.unmount(); offering.unmount(); });
 });
 
 describe('the waiting phase', () => {
@@ -312,4 +446,21 @@ describe('the waiting phase', () => {
     });
     expect(errorAt(tree, 'link-failed')).toBe(LINKING_COPY.expired);
   });
+});
+
+test.each(['light', 'dark'] as const)('in %s, choosing a photo is outlined and the same width as Scan', async mode => {
+  const tree = await render(mode);
+  const t = themeTokens(mode);
+  const actions = tree.root.findAll(n => n.type === PrimaryButton || n.type === OutlineButton);
+  expect(actions.map(n => n.props.testID)).toEqual(['link-scan-camera', 'link-scan-photo']);
+  const [camera, photo] = actions;
+  expect(photo?.type).toBe(OutlineButton);
+  const rest = (action: ReactTestRenderer.ReactTestInstance) => StyleSheet.flatten(
+    action.findAll(n => typeof n.props.style === 'function')[0]!.props.style({ pressed: false }),
+  );
+  expect(rest(photo!)).toMatchObject({
+    minHeight: t.layout.buttonHeight, borderColor: t.color.pineLine, width: rest(camera!).width,
+  });
+  expect(StyleSheet.flatten(photo!.findByType(Text).props.style)).toMatchObject({ ...t.type.button, color: t.color.pine });
+  await ReactTestRenderer.act(() => tree.unmount());
 });

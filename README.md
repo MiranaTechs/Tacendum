@@ -1,7 +1,7 @@
 # Tacendum
 
 Tacendum is an end-to-end encrypted messenger for 1:1 conversations and small
-rooms. Message and attachment cryptography uses
+groups. Message and attachment cryptography uses
 [libsignal](https://github.com/signalapp/libsignal). The same Lambda-shaped
 handlers run behind a local Node adapter or API Gateway, so the full stack can
 run locally without an AWS account. Clients include a React Native app for iOS
@@ -12,7 +12,7 @@ and Android and a command-line test client.
 Versions before 1.2 could connect a computer to Tacendum as a "machine": a
 command-line install with an account of its own, hooks and MCP server entries
 in the configuration of Claude Code, Claude desktop, Codex, Cursor and Gemini,
-and login services. Version 1.2 of the app no longer works with them. Remove
+and login services. Version 1.2 and later of the app no longer work with them. Remove
 the install from that computer before you update your phone: `tacendum
 teardown` removes what those installs put on a machine and retires their
 accounts.
@@ -23,7 +23,7 @@ Your account and its local data can be deleted without another question.**
 
 While a machine is still connected, the service refuses that deletion; the app
 then stops the pending request for good and opens your account (if it cannot
-save that, it keeps your rooms closed until it can). If the app shows its
+save that, it keeps your chats closed until it can). If the app shows its
 deletion cover instead, **Keep my account** appears only for a request the
 service has not confirmed and that names your account, and it keeps the account
 only when the service answers, live, for that same account. It stops this
@@ -35,7 +35,7 @@ workspace, whose app declares Node.js 22.11 or newer; this release was built
 and checked with Node.js 22.21.1 and pnpm 11.10.0.
 
 ```sh
-git clone --branch v1.2-b36 https://github.com/MiranaTechs/Tacendum
+git clone --branch v1.3-b37 https://github.com/MiranaTechs/Tacendum
 cd Tacendum
 pnpm install
 pnpm --filter @tacendum/cli build      # -> packages/cli/dist/main.js
@@ -217,7 +217,7 @@ name, and back up each file first:
   yourself.
 
 Removing entries by hand does not delete the machine's account on the server.
-Disconnect it in the app under Settings › Old AI connections. A machine paired from another
+Disconnect it in the app under Settings › Privacy and security › Old AI connections. A machine paired from another
 of your devices can be disconnected only on that device. If a machine you
 paired is listed nowhere and you cannot run teardown, the app cannot delete
 your account until a change on Tacendum's side; you can write to
@@ -242,7 +242,7 @@ service code in this tree.
 | Path | Contents |
 |---|---|
 | `app/` | React Native 0.86 iOS and Android app, with Swift and Kotlin TurboModules |
-| `packages/shared/` | Wire DTOs, WebSocket frames, auth-signature payloads, table names, room folding, group envelopes, timestamp-free message IDs, and call state machines |
+| `packages/shared/` | Wire DTOs, WebSocket frames, auth-signature payloads, table names, group membership folding, group envelopes, timestamp-free message IDs, and call state machines |
 | `packages/server/` | Pure handlers, the local HTTP/WebSocket host, and eight Lambda entry points |
 | `packages/cli/` | A private libsignal command-line test client, included here as source and not published to a registry, with a `teardown` command that removes the integration earlier versions installed |
 
@@ -382,10 +382,10 @@ pnpm --dir app ios
 pnpm --dir app android
 ```
 
-Registration is one tap: the phone generates a keypair, signs a server nonce,
+Registration is one screen: the phone generates a keypair, signs a server nonce,
 and uses that key as the account. An email address or username can be linked
 later, optionally and revocably, for discovery. To see a safety number, tap
-the conversation's name and choose **Safety number**. On Android a reinstall
+the conversation's name; the profile shows it under **Safety number**. On Android a reinstall
 starts without the old identity key, so it creates a new account ID and
 appears as a new contact; on iOS the key can survive a reinstall, and the app
 then signs back in to the same account while that account exists. Identity
@@ -396,16 +396,16 @@ compare the new number out of band before sending anything sensitive.
 
 See [`app/README.md`](app/README.md) for platform-specific setup and checks.
 
-## Rooms
+## Groups
 
-A new room message is sent as one ordinary pairwise libsignal message to each
-eligible member; version 1.2 of the app leaves out members it treats as AI
-agents. Retractions, room-wide changes (membership, the disappearing-message
-timer, deleting the room for everyone, the history-shared notice), messages
+A new group message is sent as one ordinary pairwise libsignal message to each
+eligible member; since version 1.2, the app leaves out members it treats as AI
+agents. Retractions, group-wide changes (membership, the disappearing-message
+timer, deleting the group for everyone, the history-shared notice), messages
 queued by earlier versions and the set-up of a call another member started keep
 their own audiences. There is no group key and no server-side roster; server
-handlers receive ordinary pairwise sends and have no room model. Contents remain end-to-end encrypted, but the
-server and Apple can infer room membership from traffic shape. Each leg's
+handlers receive ordinary pairwise sends and have no group model. Contents remain end-to-end encrypted, but the
+server and Apple can infer group membership from traffic shape. Each leg's
 26-character wire ID is pure CSPRNG output with no timestamp
 (`packages/shared/src/msgid.ts`), so the legs do not provide an exact,
 30-day-durable join key.
@@ -415,13 +415,13 @@ server and Apple can infer room membership from traffic shape. Each leg's
   disagreement is shown rather than silently repaired
   (`packages/shared/src/group-fold.ts`).
 - Text, photos, documents, voice notes, locations, replies, edits, deletes,
-  and reactions use the same envelopes as 1:1 messages. Rooms send no read
+  and reactions use the same envelopes as 1:1 messages. Groups send no read
   receipts.
 - The owner may share history. A visible row records who shared how much and
   with whom, while the disappearing-message timer prevents expired content
   from returning.
-- Rooms are visually distinct from people. Full notification previews use the
-  room name; reduced previews reveal the sender but not content or the room
+- A group shows a people icon where a person shows initials. Full notification previews use the
+  group name; reduced previews reveal the sender but not content or the group
   name. Either level applies only while App Lock is off.
 - The CLI supports `tacendum room
   create|list|show|add|remove|leave|accept|decline|send|delete`.
@@ -437,7 +437,7 @@ illustration:
   Argon2 `PinHash` used by the registration-PIN verifier retained for encrypted
   backups.
 - **Platform APIs:** secure randomness and credential storage, plus CryptoKit
-  SHA-256 for room roster digests.
+  SHA-256 for group roster digests.
 - **libwebrtc with BoringSSL:** DTLS-SRTP call media. Every DTLS fingerprint is
   authenticated through libsignal before use.
 - **`node:crypto`, never for content:** the TURN relay-credential HMAC, a
@@ -513,7 +513,7 @@ changed identity key blocks sending until it is reviewed.
 
 - Duplicated frames are dropped by `msgId` deduplication and an idempotent
   drain, and failed sends use bounded retries. This does not guarantee that
-  every reordered or dropped room message is recovered.
+  every reordered or dropped group message is recovered.
 - Ciphertext tampering causes libsignal decryption to fail; the message is
   rejected and never rendered.
 - Identity substitution is exposed by trust-on-first-use pinning and safety
@@ -565,7 +565,7 @@ joined by verified device-linking certificates; identity private keys are not
 shared between devices.
 
 Calls use libwebrtc DTLS-SRTP and authenticate every DTLS fingerprint through
-libsignal. Rooms use pairwise ratchets and expose the traffic-shape limitation
+libsignal. Groups use pairwise ratchets and expose the traffic-shape limitation
 described above.
 
 ### Push notifications

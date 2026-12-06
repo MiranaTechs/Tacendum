@@ -77,6 +77,19 @@ verify signatures made with account identity keys; it does not encrypt or
 decrypt messages. Its installed metadata declares `AGPL-3.0-only`, matching
 this project's license.
 
+## Bundled artwork
+
+The app bundles Ionicons 7.1.0 path data under the MIT License. Its notice
+begins:
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2015-present Ionic (http://ionic.io/)
+```
+
+The full notice is included in `app/src/ui/ionicons.ts`.
+
 ## License texts
 
 After installation, each package's full license text is available under

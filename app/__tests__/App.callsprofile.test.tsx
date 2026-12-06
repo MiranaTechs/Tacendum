@@ -1,10 +1,9 @@
 /**
- * The Calls tab's profile door, against the real App. `CallsScreen` gained
- * `profile` / `onOpenProfile` and the shared `HomeHeader` renders its door
- * only when both are given — and the App's one `<CallsScreen>` passed
- * neither, so the door the screen's own unit test proves never rendered in
- * the shipped app: Profile and Settings stayed unreachable from the Calls
- * tab. This pins the wiring, not the screen.
+ * The home tabs and the profile, against the real App. Neither home header
+ * draws a profile avatar any more: the profile is reached from the card at
+ * the top of Settings. The chat list still gets a way into the profile for
+ * its one-time naming reminder, so this pins that neither header draws a
+ * door on either tab, not just in a unit test.
  *
  * Harness: back.groupmember.test.tsx (the ws mock, the finished-account
  * fixture, the dev route probe and the TabBar finder). */
@@ -169,25 +168,14 @@ afterAll(() => {
   globalThis.fetch = realFetch;
 });
 
-test('the Calls tab renders the profile door, and it opens the profile', async () => {
+test('neither home tab draws a profile door', async () => {
   const tree = await renderApp();
   expect(currentRoute()).toBe('chats');
-  // The control: the Chats tab's door, which always shipped.
-  expect(profileDoors(tree)).toHaveLength(1);
+  expect(profileDoors(tree)).toHaveLength(0);
 
   await ReactTestRenderer.act(async () => {
     renderedTabBar(tree).props.onSelect('calls');
   });
   expect(currentRoute()).toBe('calls');
-
-  // THE FINDING: the App's one <CallsScreen> passed no profile and no
-  // handler, so nothing rendered here.
-  const doors = profileDoors(tree);
-  expect(doors).toHaveLength(1);
-  expect(doors[0]!.props.accessibilityLabel).toBe('Open your profile');
-
-  await ReactTestRenderer.act(async () => {
-    doors[0]!.props.onPress();
-  });
-  expect(currentRoute()).toBe('profile');
+  expect(profileDoors(tree)).toHaveLength(0);
 });

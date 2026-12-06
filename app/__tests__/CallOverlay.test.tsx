@@ -315,7 +315,7 @@ describe('a video call is the peer’s video in the self-view’s box', () => {
       peerAvatarB64: PHOTO,
     });
     expect(photos(ringing.tree)).toHaveLength(0);
-    expect(ringing.texts()).toContain('DA');
+    expect(ringing.texts()).toContain('D');
     expect(ringing.texts()).toContain('Ringing…');
     // Once connected, the photo is the honest stand-in again.
     const connected = render({
@@ -357,7 +357,7 @@ describe('a video call is the peer’s video in the self-view’s box', () => {
       peerAvatarB64: PHOTO,
     });
     expect(photos(cancelled.tree)).toHaveLength(0);
-    expect(cancelled.texts()).toContain('DA');
+    expect(cancelled.texts()).toContain('D');
   });
 
   it('letters a photo-less peer from their name at the corner size, never the id', () => {
@@ -371,7 +371,7 @@ describe('a video call is the peer’s video in the self-view’s box', () => {
     const letters = named.tree.root.findAll(
       n =>
         String(n.type) === 'Text' &&
-        [n.props.children].flat().join('') === 'DA',
+        [n.props.children].flat().join('') === 'D',
     )[0]!;
     expect(StyleSheet.flatten(letters.props.style).fontSize).toBe(32);
     expect(tree).toBeTruthy();
@@ -595,15 +595,15 @@ describe('lifecycle', () => {
 });
 
 /**
- * THE ACTIONS LOOK THE SAME EVERYWHERE (the white palette, 2026-10-04). The
- * End disc is the one red every call surface uses, under a white glyph, in
- * both appearances, and the audio pill's outline is the solid forest: on the
- * white chat a white sheet has only its outline to stand off the page.
+ * THE ACTIONS LOOK THE SAME EVERYWHERE. The End disc is the one call red
+ * every call surface uses (`mediaDanger`), in both appearances, and the audio
+ * pill's outline is the accent itself (`pine`): on the chat's ground a sheet
+ * has only its outline to stand off the page.
  *
- * Asserted in DARK, where the two pairs differ: the dark theme lifts `danger`
- * for text (a white glyph on it would be 2.8:1) and draws `pineLine` as
- * forest at 65%. FALSIFYING CASE: the old `danger` discs and `pineLine` ring
- * fail every assertion below.
+ * Asserted in DARK, where the call red and the text red differ: the dark
+ * theme lifts `danger` for text, and the End disc keeps the call red under
+ * its glyph. FALSIFYING CASE: an End disc drawn on `danger` fails the End
+ * assertions below.
  */
 describe('the end disc and the pill outline', () => {
   function renderDark(over: Partial<React.ComponentProps<typeof CallOverlay>> = {}) {
@@ -680,7 +680,7 @@ describe('the end disc and the pill outline', () => {
     }
   });
 
-  it('draws the audio pill’s End on the shared red and its outline in solid forest', () => {
+  it('draws the audio pill’s End on the shared call red and its outline in the accent', () => {
     const d = themeTokens('dark');
     const tree = renderDark();
     expect(endDisc(tree)).toBe(d.color.mediaDanger);
@@ -690,7 +690,6 @@ describe('the end disc and the pill outline', () => {
         typeof n.props.onMoveShouldSetResponder === 'function',
     )[0]!;
     expect(StyleSheet.flatten(pill.props.style).borderColor).toBe(d.color.pine);
-    expect(d.color.pine).not.toBe(d.color.pineLine);
   });
 
   it('draws the video window’s End on the same red', () => {

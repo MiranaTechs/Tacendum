@@ -378,7 +378,7 @@ describe('createRoom — the anchor, the roster, and the fan-out', () => {
     // Fixture sanity: this IS one over the cap once ME is counted.
     expect(many.length + 1).toBe(GROUP_MAX_MEMBERS + 1);
 
-    await expect(createRoom(ME, 'Kitchen', many)).rejects.toThrow(/holds/);
+    await expect(createRoom(ME, 'Kitchen', many)).rejects.toThrow(`A group can have up to ${GROUP_MAX_MEMBERS} members, including you.`);
 
     expect(q(`SELECT groupId FROM groups`)).toEqual([]);
     expect(q(`SELECT groupId FROM group_members`)).toEqual([]);
@@ -561,20 +561,47 @@ describe('GroupCreateScreen — the composer', () => {
           : String(n.props.children ?? ''),
       )
       .join('\n');
-    expect(texts).toContain('Only you will ever be able to add or remove');
+    // The reader is the creator, and the role stays with them.
+    expect(texts).toContain(
+      'Only you will be able to add or remove members: a group stays with its creator.',
+    );
     expect(texts).toContain('Anyone can leave whenever they like');
-    // The sentence pair: hidden room, unhidden fan-out — with the
-    // closing clause at full strength.
-    expect(texts).toContain('hides its name, its member list');
-    expect(texts).toContain('does not hide the sending');
-    expect(texts).toContain('wants the member list gets it');
+    expect(texts).toContain('Tacendum encrypts the group name, member list and messages.');
+    expect(texts).toContain('Each member gets an encrypted copy.');
+    expect(texts).toContain('The server still sees where each copy goes, so someone who runs it can work out who’s in the group.');
 
     await ReactTestRenderer.act(() => {
       tree.unmount();
     });
   });
 
-  test('the header previews the room as a RoomMark whose monogram follows the name field', async () => {
+  test('the introduction says what a group is and limits messages to the time someone is a member', async () => {
+    await db.upsertChat(BEN, 'Ben');
+    const tree = await render(
+      <GroupCreateScreen
+        profile={PROFILE}
+        onBack={jest.fn()}
+        onOpenRoom={jest.fn()}
+      />,
+    );
+    const { Text } = require('react-native') as typeof import('react-native');
+    const texts = tree.root
+      .findAllByType(Text)
+      .map(n =>
+        Array.isArray(n.props.children)
+          ? n.props.children.join('')
+          : String(n.props.children ?? ''),
+      );
+    expect(texts).toContain(
+      'A group is a shared chat for the people you choose. Members can see messages sent while they’re in the group.',
+    );
+
+    await ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
+  });
+
+  test('the header previews the room as a RoomMark: the people icon and no letters, whatever the name field holds', async () => {
     await db.upsertChat(BEN, 'Ben');
     const { StyleSheet, Text } = require('react-native') as typeof import('react-native');
     const { themeTokens } = require('../src/theme') as typeof import('../src/theme');
@@ -587,9 +614,8 @@ describe('GroupCreateScreen — the composer', () => {
       />,
     );
 
-    // The room's own shape at hero size, from the first paint: a walled
-    // square, never a person's disc — the NamingScreen's live preview, for
-    // a room.
+    // The room's own mark at hero size, from the first paint: the circle
+    // with the people icon, never a person's letters.
     // The host View: RoomMark carries the testID on itself and on the View
     // it draws, and the styles land on the View.
     const mark = () =>
@@ -600,16 +626,21 @@ describe('GroupCreateScreen — the composer', () => {
     expect(StyleSheet.flatten(mark().props.style).width).toBe(
       theme.layout.avatar.hero,
     );
-    const monogram = () => mark().findByType(Text).props.children as string;
+    const { Icon } = require('../src/ui/Icon') as typeof import('../src/ui/Icon');
+    const drawn = () => ({
+      icon: mark().findByType(Icon).props.name,
+      letters: mark().findAllByType(Text).length,
+    });
 
+    expect(drawn()).toEqual({ icon: 'people', letters: 0 });
     await ReactTestRenderer.act(async () => {
       byId(tree, 'room-name-input')[0].props.onChangeText('Kitchen Table');
     });
-    expect(monogram()).toBe('KT');
+    expect(drawn()).toEqual({ icon: 'people', letters: 0 });
     await ReactTestRenderer.act(async () => {
       byId(tree, 'room-name-input')[0].props.onChangeText('Book club');
     });
-    expect(monogram()).toBe('BC');
+    expect(drawn()).toEqual({ icon: 'people', letters: 0 });
 
     await ReactTestRenderer.act(() => {
       tree.unmount();
@@ -773,7 +804,7 @@ describe('GroupCreateScreen — the picks, the disabled button, the review group
     ]);
     // Still closed, still explained.
     expect(byId(tree, `room-pick-${BEN}`)[0].props.accessibilityState.disabled).toBe(true);
-    expect(texts(tree)).toContain('Safety number changed');
+    expect(texts(tree)).toContain('Their safety number changed. Review it in your chat with them before adding them.');
 
     await ReactTestRenderer.act(() => {
       tree.unmount();
@@ -962,6 +993,134 @@ describe('who may join is checked when the room is made', () => {
     expect(byId(tree, `room-pick-${CARA}`)).toHaveLength(0);
     expect(texts(tree)).toContain('Tacendum couldn’t check who can join a group. Try again later.');
     expect(texts(tree)).not.toContain('A group is made from people you already talk to.');
+    await ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
+  });
+});
+
+describe('GroupCreateScreen — how it is drawn', () => {
+  const { StyleSheet, Text, TextInput } = require('react-native') as typeof import('react-native');
+  const { ThemeProvider, themeTokens } = require('../src/theme') as typeof import('../src/theme');
+  const recipes = require('../src/ui/recipes') as typeof import('../src/ui/recipes');
+  const { Avatar } = require('../src/ui/Avatar') as typeof import('../src/ui/Avatar');
+  const { Icon } = require('../src/ui/Icon') as typeof import('../src/ui/Icon');
+  const { PrimaryButton } = require('../src/ui/primitives') as typeof import('../src/ui/primitives');
+  const t = themeTokens('light');
+  const styleOf = (node: { props: { style?: unknown } }) =>
+    (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
+  const host = (tree: ReactTestRenderer.ReactTestRenderer, id: string) =>
+    tree.root.findAll(n => n.props.testID === id && typeof n.type === 'string');
+
+  async function screen() {
+    await db.upsertChat(BEN, 'Ben');
+    await db.upsertChat(CARA, 'Cara');
+    return render(
+      <GroupCreateScreen profile={PROFILE} onBack={jest.fn()} onOpenRoom={jest.fn()} />,
+    );
+  }
+
+  test('the circle and the labelled name field stand at the top, and what a group is follows as a muted line', async () => {
+    const tree = await screen();
+    const words = tree.root.findAllByType(Text).map(n => n.props.children);
+    const at = (w: string) => words.indexOf(w);
+    expect(at('Group name')).toBeGreaterThanOrEqual(0);
+    expect(at('Group name')).toBeLessThan(
+      at('A group is a shared chat for the people you choose. Members can see messages sent while they’re in the group.'),
+    );
+    // The mark comes before the field in the tree.
+    const order = tree.root
+      .findAll(
+        n =>
+          typeof n.type === 'string' &&
+          (n.props.testID === 'room-preview-mark' || n.props.testID === 'room-name-input'),
+      )
+      .map(n => n.props.testID);
+    expect(order).toEqual(['room-preview-mark', 'room-name-input']);
+    const label = tree.root.findAllByType(Text).find(n => n.props.children === 'Group name')!;
+    expect(styleOf(label)).toMatchObject({ ...t.type.secondary, color: t.color.inkMuted });
+    const intro = tree.root
+      .findAllByType(Text)
+      .find(n => String(n.props.children).startsWith('A group is a shared chat'))!;
+    expect(styleOf(intro)).toMatchObject({ ...t.type.secondary, color: t.color.inkMuted });
+    const field = () => tree.root.findByType(TextInput);
+    expect(styleOf(field())).toMatchObject(recipes.field(t));
+    expect(field().props.placeholderTextColor).toBe(recipes.placeholderColor(t));
+    await ReactTestRenderer.act(async () => {
+      field().props.onFocus();
+    });
+    expect(styleOf(field())).toMatchObject({ ...recipes.field(t), ...recipes.fieldFocused(t) });
+    await ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
+  });
+
+  test('Members is a group heading with the count of seats at its end', async () => {
+    const tree = await screen();
+    expect(styleOf(host(tree, 'room-members-heading')[0]!)).toMatchObject({
+      ...t.type.sectionTitle,
+      color: t.color.inkMuted,
+      marginHorizontal: 0,
+    });
+    expect(styleOf(host(tree, 'room-seat-count')[0]!)).toMatchObject(t.type.rowMeta);
+    await ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
+  });
+
+  test.each(['light', 'dark'] as const)('in %s, a person without a name takes the same body face and circle as named people', async mode => {
+    await db.upsertChat(BEN);
+    const tokens = themeTokens(mode);
+    const tree = await render(
+      <ThemeProvider mode={mode}>
+        <GroupCreateScreen profile={PROFILE} onBack={jest.fn()} onOpenRoom={jest.fn()} />
+      </ThemeProvider>,
+    );
+    const row = host(tree, `room-pick-${BEN}`)[0]!;
+    const label = row.findAllByType(Text).find(n => typeof n.props.children === 'string')!;
+    expect(label.props.children).toBe(row.props.accessibilityLabel);
+    expect(styleOf(label)).toMatchObject({ ...tokens.type.body, color: tokens.color.inkStrong });
+    expect(row.findByType(Avatar).props.size).toBe(tokens.layout.avatar.person);
+    await ReactTestRenderer.act(() => tree.unmount());
+  });
+
+  test('the people are person rows with a checkbox at the end: the field edge while open, pine with an onPine tick once picked', async () => {
+    const tree = await screen();
+    const row = () => host(tree, `room-pick-${BEN}`)[0]!;
+    expect(styleOf(row()).minHeight).toBe(t.layout.rowHeight);
+    expect(row().findAllByType(Avatar)[0]!.props.size).toBe(t.layout.avatar.person);
+    const name = row().findAllByType(Text).find(n => n.props.children === 'Ben')!;
+    expect(styleOf(name)).toMatchObject({ ...t.type.body, color: t.color.inkStrong });
+    // The open seat: the last host view of the row is the empty box.
+    const boxes = () =>
+      row().findAll(
+        n => typeof n.type === 'string' && styleOf(n).width === t.layout.checkbox,
+      );
+    expect(styleOf(boxes()[0]!)).toMatchObject({
+      height: t.layout.checkbox,
+      borderRadius: t.radius.checkbox,
+      borderColor: t.color.lineField,
+    });
+    expect(boxes()[0]!.findAllByType(Icon)).toHaveLength(0);
+    await ReactTestRenderer.act(async () => {
+      byId(tree, `room-pick-${BEN}`)[0].props.onPress();
+    });
+    const picked = host(tree, `room-picked-${BEN}`)[0]!;
+    expect(styleOf(picked)).toMatchObject({
+      width: t.layout.checkbox,
+      height: t.layout.checkbox,
+      borderRadius: t.radius.checkbox,
+      borderColor: t.color.pine,
+      backgroundColor: t.color.pine,
+    });
+    expect(picked.findByType(Icon).props).toMatchObject({ name: 'checkmark', color: t.color.onPine });
+    // A hairline from the name's left edge between two people.
+    expect(styleOf(host(tree, 'room-separator')[0]!)).toMatchObject({
+      marginLeft: t.layout.avatar.person + t.space.s5,
+      height: t.hairline,
+      backgroundColor: t.color.lineSoft,
+    });
+    expect(tree.root.findAllByType(PrimaryButton).map(n => n.props.testID)).toEqual(['room-create']);
     await ReactTestRenderer.act(() => {
       tree.unmount();
     });

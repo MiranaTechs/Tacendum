@@ -1,10 +1,12 @@
 /**
- * Delete account re-authenticates with the App Lock code when the lock is
- * on. Deletion is the one irreversible verb on this screen, and an unlocked
- * phone handed over for a moment must not be enough to fire it. Rule 16
- * holds: a REAL session accepts only the real verdict (the give-away code
- * opens nothing real); a DURESS session accepts either, and `deleteAccount`
- * itself runs the decoy-wipe branch there. */
+ * Delete account, the last row of Settings › Account (it was on the
+ * profile, and the flow came with it unchanged).
+ *
+ * It re-authenticates with the App Lock code when the lock is on. Deletion
+ * is the one irreversible verb here, and an unlocked phone handed over for a
+ * moment must not be enough to fire it. A REAL session accepts only the real
+ * verdict (the give-away code opens nothing real); a DURESS session accepts
+ * either, and `deleteAccount` itself runs the decoy-wipe branch there. */
 
 jest.mock('react-native-image-picker', () => ({
   launchImageLibrary: jest.fn(),
@@ -28,9 +30,8 @@ jest.mock('../src/legacyAgents', () => ({
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import { ApiRequestError } from '../src/api';
-import type { ProfileRow } from '../src/db';
 import * as lock from '../src/lock';
-import { ProfileScreen } from '../src/screens/ProfileScreen';
+import { SettingsScreen } from '../src/screens/SettingsScreen';
 import { session } from '../src/session';
 
 const reg = jest.requireMock('../src/registration') as {
@@ -41,31 +42,24 @@ const keychain = (
   jest.requireMock('tacendum-crypto') as { __keychain: Map<string, string> }
 ).__keychain;
 
-const PROFILE: ProfileRow = {
-  userId: '01KYDBSSDJSPC9J0E5N2AWMJ5Y',
-  registrationId: 7,
-  displayName: 'Ana',
-  about: '',
-  avatarB64: '',
-  profileVersion: 1,
-};
-
 let onSignedOut: jest.Mock;
 let onDeletionPending: jest.Mock;
+let onDeletionRunning: jest.Mock;
 
 async function render(): Promise<ReactTestRenderer.ReactTestRenderer> {
   onSignedOut = jest.fn();
   onDeletionPending = jest.fn();
+  onDeletionRunning = jest.fn();
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(async () => {
     tree = ReactTestRenderer.create(
-      <ProfileScreen
-        profile={PROFILE}
-        onBack={jest.fn()}
-        onProfileChanged={jest.fn()}
-        onOpenSettings={jest.fn()}
+      <SettingsScreen
+        initialSection="account"
+        onOpenLinkedDevices={jest.fn()}
+        onOpenAccountEmail={jest.fn()}
         onSignedOut={onSignedOut}
         onDeletionPending={onDeletionPending}
+        onDeletionRunning={onDeletionRunning}
       />,
     );
   });
@@ -92,7 +86,7 @@ async function typeDigits(tree: ReactTestRenderer.ReactTestRenderer, code: strin
 
 /** Two taps in the same tick — the `signingOut` STATE cannot have re-rendered
  * yet, so only a synchronous latch can stop the second (the LockScreen
- * precedent, and the same latch one screen over in Settings). */
+ * precedent, and the same latch the App Lock flow carries). */
 async function doubleTap(tree: ReactTestRenderer.ReactTestRenderer, id: string) {
   const node = control(tree, id);
   await ReactTestRenderer.act(async () => {
@@ -110,6 +104,51 @@ beforeEach(() => {
 
 afterEach(() => {
   jest.restoreAllMocks();
+});
+
+test('Delete account is the last row of Account, and the row is there only when the app can finish a deletion', async () => {
+  const tree = await render();
+  const rows = tree.root
+    .findAll(
+      n =>
+        typeof n.props.testID === 'string' &&
+        typeof n.props.onPress === 'function' &&
+        n.props.accessibilityRole === 'button' &&
+        /^(settings-account-(email|username|phone)$|profile-sign-out$)/.test(n.props.testID),
+    )
+    .map(n => n.props.testID as string)
+    .filter((id, i, all) => all.indexOf(id) === i);
+  expect(rows[rows.length - 1]).toBe('profile-sign-out');
+  expect(control(tree, 'profile-sign-out').props.accessibilityLabel).toBe('Delete account');
+  tree.unmount();
+
+  let bare!: ReactTestRenderer.ReactTestRenderer;
+  await ReactTestRenderer.act(async () => {
+    bare = ReactTestRenderer.create(
+      <SettingsScreen
+        initialSection="account"
+        onOpenLinkedDevices={jest.fn()}
+        onOpenAccountEmail={jest.fn()}
+      />,
+    );
+  });
+  expect(has(bare, 'profile-sign-out')).toBe(false);
+  bare.unmount();
+});
+
+test('start, then Keep my account: the explanation shows, nothing is deleted, and the question closes', async () => {
+  const tree = await render();
+  expect(has(tree, 'profile-sign-out-confirm')).toBe(false);
+  await press(tree, 'profile-sign-out');
+  expect(control(tree, 'profile-sign-out').props.accessibilityState).toEqual({ expanded: true });
+  expect(JSON.stringify(tree.toJSON())).toContain('Deleting your account erases');
+  expect(JSON.stringify(tree.toJSON())).toContain('There is no backup.');
+  expect(has(tree, 'profile-keep-signed-in')).toBe(true);
+  await press(tree, 'profile-keep-signed-in');
+  expect(has(tree, 'profile-sign-out-confirm')).toBe(false);
+  expect(reg.deleteAccount).not.toHaveBeenCalled();
+  expect(onSignedOut).not.toHaveBeenCalled();
+  tree.unmount();
 });
 
 describe('with App Lock on', () => {
@@ -478,6 +517,89 @@ describe('a delete that leaves its request stored is handed to the protected cov
     expect(has(tree, 'machine-deletion-panel')).toBe(false);
     expect(has(tree, 'machine-deletion-all')).toBe(false);
     expect(onDeletionPending).toHaveBeenCalledWith(refusal);
+    tree.unmount();
+  });
+});
+
+describe('the delete goes out only for the session that asked, and the app is told while it runs', () => {
+  const ACCOUNT = '01SYNTHET1CACC0VNT0000000A';
+  const OTHER = '01SYNTHET1CACC0VNT0000000B';
+
+  afterEach(() => {
+    session.setAccountId(null);
+  });
+
+  test.each([
+    ['a relock or another opening', () => session.advanceEpoch()],
+    ['another account on screen', () => session.setAccountId(OTHER)],
+    ['a change of workspace', () => session.setMode('duress')],
+  ])('%s while the code is checked: nothing is deleted and nothing is reported', async (_label, change) => {
+    await lock.setup('123456');
+    session.setAccountId(ACCOUNT);
+    let release!: (verdict: lock.LockVerdict) => void;
+    const verify = jest
+      .spyOn(lock, 'verify')
+      .mockImplementation(() => new Promise(resolve => (release = resolve)));
+    const tree = await render();
+    await press(tree, 'profile-sign-out');
+    await typeDigits(tree, '123456');
+    await press(tree, 'pin-submit');
+    expect(verify).toHaveBeenCalledTimes(1);
+    change();
+    await ReactTestRenderer.act(async () => {
+      release({ verdict: 'real' });
+    });
+    expect(reg.deleteAccount).not.toHaveBeenCalled();
+    expect(onDeletionRunning).not.toHaveBeenCalled();
+    expect(onSignedOut).not.toHaveBeenCalled();
+    tree.unmount();
+  });
+
+  test('the same session after the code check: the delete goes out', async () => {
+    await lock.setup('123456');
+    session.setAccountId(ACCOUNT);
+    let release!: (verdict: lock.LockVerdict) => void;
+    jest
+      .spyOn(lock, 'verify')
+      .mockImplementation(() => new Promise(resolve => (release = resolve)));
+    const tree = await render();
+    await press(tree, 'profile-sign-out');
+    await typeDigits(tree, '123456');
+    await press(tree, 'pin-submit');
+    await ReactTestRenderer.act(async () => {
+      release({ verdict: 'real' });
+    });
+    expect(reg.deleteAccount).toHaveBeenCalledTimes(1);
+    expect(onSignedOut).toHaveBeenCalledTimes(1);
+    tree.unmount();
+  });
+
+  test('the app hears that the delete is running before it goes out, and that it ended when it deleted nothing', async () => {
+    let fail!: (error: unknown) => void;
+    reg.deleteAccount.mockImplementationOnce(
+      () => new Promise<void>((_resolve, reject) => (fail = reject)),
+    );
+    const tree = await render();
+    await press(tree, 'profile-sign-out');
+    await press(tree, 'profile-sign-out-confirm');
+    expect(onDeletionRunning.mock.calls).toEqual([[true]]);
+    expect(onDeletionRunning.mock.invocationCallOrder[0]).toBeLessThan(
+      reg.deleteAccount.mock.invocationCallOrder[0]!,
+    );
+    await ReactTestRenderer.act(async () => {
+      fail(new Error('secure storage refused'));
+    });
+    expect(onDeletionRunning.mock.calls).toEqual([[true], [false]]);
+    expect(onSignedOut).not.toHaveBeenCalled();
+    tree.unmount();
+  });
+
+  test('a delete that succeeds is reported as done, not as ended without deleting', async () => {
+    const tree = await render();
+    await press(tree, 'profile-sign-out');
+    await press(tree, 'profile-sign-out-confirm');
+    expect(onDeletionRunning.mock.calls).toEqual([[true]]);
+    expect(onSignedOut).toHaveBeenCalledTimes(1);
     tree.unmount();
   });
 });

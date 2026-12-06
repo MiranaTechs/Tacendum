@@ -303,37 +303,20 @@ test('an errored vault notice still renders the quiet row — no JSON, no retry'
   });
 });
 
-test('nothing on a vault row can be long-pressed into a Copy', async () => {
-  // TWO DEFENCES, both asserted, because either alone would put a door code on
-  // the iOS pasteboard.
-  //
-  // Outer: the rail (with its Copy control and its a11y `copy` action) hangs
-  // off the message bubble, and the vault branch returns before the bubble
-  // exists — so there is no node for these rows carrying onLongPress at all.
-  // A `copy-` testID assertion alone would be VACUOUS, since the rail only
-  // renders for the row that is currently long-pressed.
-  //
-  // Inner: displayText — what the rail would hand the clipboard — yields '' for
-  // a vault envelope, asserted in envelope.test.ts.
+test('a vault line has no Copy action before or after long press', async () => {
   const tree = await renderThread();
   for (const id of ['01VAULTIN', '01VAULTOUT', '01VAULTDEL', '01VAULTERR']) {
-    expect(tree.root.findAll(n => n.props.testID === `msg-${id}`).length).toBe(0);
+    expect(tree.root.findAllByProps({ testID: `msg-${id}` })).toHaveLength(0);
+    const line = tree.root.findByProps({ testID: `vault-${id}-control` });
+    expect(line.props.accessibilityActions).toEqual([{ name: 'remove', label: 'Remove this notice' }]);
+    await ReactTestRenderer.act(() => line.props.onLongPress());
+    const menu = tree.root.findByProps({ testID: `message-action-strip-${id}` });
+    const actions = menu.findAll(n => n.props.accessibilityRole === 'button' && typeof n.props.onPress === 'function');
+    expect(actions.map(n => n.props.testID)).toEqual([`remove-${id}`]);
+    expect(tree.root.findAllByProps({ testID: `copy-${id}` })).toHaveLength(0);
+    await ReactTestRenderer.act(() => line.props.onLongPress());
   }
-  const pressable = tree.root.findAll(
-    n =>
-      typeof n.props.testID === 'string' &&
-      n.props.testID.startsWith('vault-') &&
-      typeof n.props.onLongPress === 'function',
-  );
-  expect(pressable).toEqual([]);
-  // And the ordinary text row in the same thread DOES have one, so the check
-  // above is looking for something this screen really does render.
-  expect(
-    tree.root.findAll(n => n.props.testID === 'msg-01TEXTIN').length,
-  ).toBeGreaterThan(0);
-  await ReactTestRenderer.act(() => {
-    tree.unmount();
-  });
+  await ReactTestRenderer.act(() => tree.unmount());
 });
 
 test('a vault row is transparent to grouping: the neighbour keeps its clock', async () => {
@@ -348,10 +331,13 @@ test('a vault row is transparent to grouping: the neighbour keeps its clock', as
   });
 });
 
-test('a vault notice can be removed like any other row', async () => {
+test('a long press can clear the vault notice without touching the item', async () => {
   // Local only: clearing the notice never touches the item, which lives in
   // vault_items and is reached from the vault, not the thread.
   const tree = await renderThread();
+  expect(tree.root.findAllByProps({ testID: 'remove-01VAULTIN' })).toHaveLength(0);
+  const line = tree.root.findByProps({ testID: 'vault-01VAULTIN-control' });
+  await ReactTestRenderer.act(() => line.props.onLongPress());
   const remove = tree.root.findAll(
     n => n.props.testID === 'remove-01VAULTIN' && !!n.props.onPress,
   )[0];

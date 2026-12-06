@@ -91,7 +91,7 @@ describe('previews say the right thing', () => {
     const consentBody = JSON.stringify({ tcm: 'grp.consent', g: G, a: M, s: 'hold', n: 1 });
     expect(previewFor(consentBody)).toBe('Sharing changed');
     expect(previewFor(consentBody)).not.toContain(M);
-    expect(previewFor(JSON.stringify({ tcm: 'grp.del', g: G, n: 1 }))).toBe('Room deleted');
+    expect(previewFor(JSON.stringify({ tcm: 'grp.del', g: G, n: 1 }))).toBe('Group deletion requested');
     expect(previewFor(JSON.stringify({ tcm: 'grp.set', g: G, s: 30, n: 1 }))).toBe(
       'Disappearing messages on',
     );

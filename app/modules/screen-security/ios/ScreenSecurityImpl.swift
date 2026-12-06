@@ -15,9 +15,10 @@ import UIKit
  *     App.tsx, which cannot run until the bundle is live.
  *
  * The cover mirrors the JS `privacy-overlay`: opaque paperGround sheet with
- * the brand mark (the app icon's proportions, bar height 20) at the quarter
+ * the brand mark (the app icon's speech bubbles, each 20 tall) at the quarter
  * line — the same composition the loading frame, the lock screen and the
- * launch storyboard hold, so every cover of the app is the same image.
+ * launch storyboard hold, so every cover of the app is the same image. It is
+ * light or dark as the window it covers is: the app's own appearance.
  */
 @objc(ScreenSecurityImpl)
 public final class ScreenSecurityImpl: NSObject {
@@ -180,13 +181,32 @@ public final class ScreenSecurityImpl: NSObject {
 
   private static let coverZPosition: CGFloat = 1_000_000
 
-  // theme.ts: paperGround #FFFFFF, pine #0E6B45.
-  private static let paperGround = UIColor(
+  // The default theme’s paperGround and pine, in light and dark.
+  private static let paperGroundLight = UIColor(
     red: 0xFF / 255.0, green: 0xFF / 255.0, blue: 0xFF / 255.0, alpha: 1
   )
-  private static let pine = UIColor(
-    red: 0x0E / 255.0, green: 0x6B / 255.0, blue: 0x45 / 255.0, alpha: 1
+  private static let pineLight = UIColor(
+    red: 0x24 / 255.0, green: 0x50 / 255.0, blue: 0xC8 / 255.0, alpha: 1
   )
+  private static let paperGroundDark = UIColor(
+    red: 0x0F / 255.0, green: 0x13 / 255.0, blue: 0x1B / 255.0, alpha: 1
+  )
+  private static let pineDark = UIColor(
+    red: 0x8A / 255.0, green: 0xA9 / 255.0, blue: 0xFF / 255.0, alpha: 1
+  )
+
+  /** Whether the cover over `window` is dark: the appearance the app shows
+   * there. The app sets its light or dark choice on its windows as an
+   * override (appearance.ts); with none set, the window follows the phone.
+   * A window opened after the override was set, an alert's, carries none of
+   * its own, so an override on another window of the same scene comes
+   * first. */
+  private static func drawsDark(_ window: UIWindow) -> Bool {
+    let chosen = window.windowScene?.windows
+      .map { $0.overrideUserInterfaceStyle }
+      .first { $0 != .unspecified }
+    return (chosen ?? window.traitCollection.userInterfaceStyle) == .dark
+  }
 
   /** Covers `target`. A cover already on that window stays (one covers it);
    * a cover on another window, or on none (its scene disconnected), no
@@ -204,48 +224,86 @@ public final class ScreenSecurityImpl: NSObject {
     // renders the card. Cost: transient resignations (Face ID, permission
     // alerts) also drop keyboard focus; the person re-taps the composer.
     window.endEditing(true)
+    let dark = drawsDark(window)
+    let pine = dark ? pineDark : pineLight
     let sheet = UIView(frame: window.bounds)
-    sheet.backgroundColor = paperGround
+    sheet.backgroundColor = dark ? paperGroundDark : paperGroundLight
     sheet.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     // Drawn above every other view of the window, including a presentation
     // UIKit adds after the cover went up.
     sheet.layer.zPosition = coverZPosition
 
-    // Two turns of a conversation in the app icon's proportions, bar height
-    // 20, the mark's top at the quarter line of the screen: the outlined
-    // incoming bar opens at upper left, then the solid reply answers at lower
-    // right, the order BrandMark.tsx and the app icon draw. The sheet is
-    // rebuilt on every resignation, so the frame math needs no rotation
-    // handling.
-    let size: CGFloat = 20
-    let markWidth = (1.545 + 2.955) * size
+    // Two speech bubbles, the app icon's paths in their own units (a bubble
+    // 200 tall, the mark's box 624 x 518 from (200, 300)) scaled to a bubble
+    // 20 tall, as BrandMark.tsx draws them at the lock screen's size, the
+    // mark's top at the quarter line of the screen: the outlined bubble opens
+    // at upper left, then the filled reply answers at lower right, each with
+    // its tail. The sheet is rebuilt on every resignation, so the frame math
+    // needs no rotation handling.
+    let unit: CGFloat = 20 / 200
     let mark = UIView(
       frame: CGRect(
-        x: (sheet.bounds.width - markWidth) / 2,
+        x: (sheet.bounds.width - 624 * unit) / 2,
         y: sheet.bounds.height * 0.25,
-        width: markWidth,
-        height: (2 + 0.227) * size
+        width: 624 * unit,
+        height: 518 * unit
       ))
     mark.autoresizingMask = [
       .flexibleLeftMargin, .flexibleRightMargin, .flexibleBottomMargin,
     ]
 
-    let outlined = UIView(
-      frame: CGRect(x: 0, y: 0, width: 2.795 * size, height: size))
-    outlined.backgroundColor = .clear
-    outlined.layer.borderColor = pine.cgColor
-    outlined.layer.borderWidth = 0.33 * size
-    outlined.layer.cornerRadius = size / 2
-    mark.addSubview(outlined)
+    // A bubble's body: a box with a half circle at each end.
+    func bubble(_ box: CGRect) -> UIBezierPath {
+      let r = box.height / 2
+      let path = UIBezierPath()
+      path.move(to: CGPoint(x: box.minX + r, y: box.minY))
+      path.addArc(
+        withCenter: CGPoint(x: box.maxX - r, y: box.midY), radius: r,
+        startAngle: -CGFloat.pi / 2, endAngle: CGFloat.pi / 2, clockwise: true)
+      path.addArc(
+        withCenter: CGPoint(x: box.minX + r, y: box.midY), radius: r,
+        startAngle: CGFloat.pi / 2, endAngle: CGFloat.pi * 3 / 2, clockwise: true)
+      path.close()
+      return path
+    }
+    // A tail: two straight sides and a rounded tip.
+    func tail(_ p: [CGPoint]) -> UIBezierPath {
+      let path = UIBezierPath()
+      path.move(to: p[0])
+      path.addLine(to: p[1])
+      path.addLine(to: p[2])
+      path.addQuadCurve(to: p[4], controlPoint: p[3])
+      path.close()
+      return path
+    }
 
-    let solid = UIView(
-      frame: CGRect(
-        x: 1.545 * size, y: (1 + 0.227) * size, width: 2.955 * size,
-        height: size
-      ))
-    solid.backgroundColor = pine
-    solid.layer.cornerRadius = size / 2
-    mark.addSubview(solid)
+    // The outlined bubble is a ring: its inner outline, filled even-odd,
+    // leaves the inside clear.
+    let ring = bubble(CGRect(x: 200, y: 300, width: 500, height: 200))
+    ring.append(bubble(CGRect(x: 244, y: 344, width: 412, height: 112)))
+    let openingTail = tail([
+      CGPoint(x: 292, y: 488), CGPoint(x: 404, y: 498), CGPoint(x: 262, y: 574),
+      CGPoint(x: 242, y: 584), CGPoint(x: 246, y: 562),
+    ])
+    let answer = bubble(CGRect(x: 324, y: 532, width: 500, height: 200))
+    answer.append(tail([
+      CGPoint(x: 632, y: 732), CGPoint(x: 724, y: 732), CGPoint(x: 766, y: 808),
+      CGPoint(x: 772, y: 822), CGPoint(x: 758, y: 816),
+    ]))
+
+    let toMark = CGAffineTransform(scaleX: unit, y: unit).translatedBy(x: -200, y: -300)
+    let shapes: [(UIBezierPath, CAShapeLayerFillRule)] = [
+      (ring, .evenOdd), (openingTail, .nonZero), (answer, .nonZero),
+    ]
+    for (path, rule) in shapes {
+      path.apply(toMark)
+      let shape = CAShapeLayer()
+      shape.frame = mark.bounds
+      shape.path = path.cgPath
+      shape.fillRule = rule
+      shape.fillColor = pine.cgColor
+      mark.layer.addSublayer(shape)
+    }
 
     if withMark { sheet.addSubview(mark) }
     window.addSubview(sheet)

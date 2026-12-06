@@ -128,12 +128,13 @@ async function press(
   });
 }
 
-function selected(
+/** Whether the row's switch reads On. */
+function isOn(
   tree: ReactTestRenderer.ReactTestRenderer,
   testID: string,
 ): boolean {
   return tree.root.findByProps({ testID }).props.accessibilityState
-    .selected as boolean;
+    .checked as boolean;
 }
 
 import {
@@ -143,17 +144,20 @@ import {
 } from '../src/typingIndicators';
 
 describe('typing indicators toggle', () => {
-  it('renders with On selected by default', async () => {
+  it('renders with the switch On by default, its one line saying what it does', async () => {
     resetTypingIndicatorsForDuress();
     const tree = await render();
-    expect(selected(tree, 'settings-typing-on')).toBe(true);
-    expect(selected(tree, 'settings-typing-off')).toBe(false);
+    expect(isOn(tree, 'settings-typing-switch')).toBe(true);
+    expect(
+      tree.root.findByProps({ testID: 'settings-typing-note' }).props.children,
+    ).toBe('Shows people when you are typing to them.');
   });
 
   it('persists Off past a relaunch', async () => {
     resetTypingIndicatorsForDuress();
     const tree = await render();
-    await press(tree, 'settings-typing-off');
+    await press(tree, 'settings-typing-switch');
+    expect(isOn(tree, 'settings-typing-switch')).toBe(false);
 
     // The process ends; the module's in-memory value goes with it.
     resetTypingIndicatorsForDuress();
@@ -167,8 +171,9 @@ describe('typing indicators toggle', () => {
   it('turning it back On persists "1"', async () => {
     resetTypingIndicatorsForDuress();
     const tree = await render();
-    await press(tree, 'settings-typing-off');
-    await press(tree, 'settings-typing-on');
+    await press(tree, 'settings-typing-switch');
+    await press(tree, 'settings-typing-switch');
+    expect(isOn(tree, 'settings-typing-switch')).toBe(true);
     expect(keychain.get('tacendum.typingIndicators')).toBe('1');
     expect(typingIndicatorsEnabled()).toBe(true);
   });

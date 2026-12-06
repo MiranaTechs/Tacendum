@@ -9,7 +9,8 @@
  *    same decoy tables.
  *  - the consent copy on the explain step promised a sign-out that
  *    does not exist. A forgotten code means delete-and-reinstall, which also
- *    loses this identity — and the sentence must say so. */
+ *    loses this account and its private key — and the sentence must say
+ *    so. */
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import * as decoy from '../src/decoy';
@@ -160,7 +161,18 @@ test('the explain step names the reinstall cost and never promises a sign-out', 
   const rendered = JSON.stringify(tree.toJSON());
   expect(rendered).toContain('There is no way to recover a forgotten code.');
   expect(rendered).toContain('delete and reinstall Tacendum');
-  expect(rendered).toContain('nobody can restore it');
+  // The chats and the key on this device are lost to the person, which is
+  // what holds whatever a reinstall leaves behind…
+  expect(rendered).toContain('and set it up again.');
+  expect(rendered).toContain('The chats on it and its private key would be lost');
+  expect(rendered).not.toContain('erases the chats');
+  expect(rendered).toContain('nobody can restore them');
+  // …while a linked device or account recovery keeps the account.
+  expect(rendered).toContain(
+    'Your account can continue on another linked device, or through ' +
+      'account recovery if you linked an email.',
+  );
+  expect(rendered).not.toContain('loses this account');
   expect(rendered).not.toMatch(/sign out/i);
 });
 

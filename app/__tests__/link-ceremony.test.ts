@@ -551,7 +551,7 @@ describe('a scanned ULID alone NEVER produces a link', () => {
     expect(LINKING_COPY.historyStance).toBe('This device shows messages from today forward.');
   });
 
-  it('the join-existing-account copy (2026-10-08 follow-up) names the live doors and breaks no census', () => {
+  it('the instructions for joining an account name the screens and the requirements', () => {
     // The unlinked second device's guidance (the Email and handle screens'
     // needs-verification states): every sentence passes the censuses the
     // deck already lives under, and the doors it names are the live labels.
@@ -567,14 +567,13 @@ describe('a scanned ULID alone NEVER produces a link', () => {
     for (const s of all) {
       expect(typeof s).toBe('string');
       expect(s.length).toBeGreaterThan(0);
-      // The Android drift net: no bare device noun outside the token —
-      // "device" and "phone number" are the words allowed.
-      expect(s).not.toMatch(/iphone|ipad|tablet/i);
-      expect(s.replace(/phone (number|call)s?/gi, '')).not.toMatch(/\bphone\b/i);
+      // A local device name must not be hardcoded. The account limit
+      // names both supported kinds, regardless of the current device.
+      const withoutLimit = s.replace('one phone and one tablet', '');
+      expect(withoutLimit).not.toMatch(/iphone|ipad|tablet|\bphone\b/i);
       // The handle class's word census (this deck is not allowlisted).
       expect(s).not.toMatch(/username/i);
-      // The Rooms vocabulary: rooms, never chats.
-      expect(s).not.toMatch(/\bchats?\b/i);
+      expect(s).not.toMatch(/\brooms?\b/i);
       // No slot word spelled outside deviceNoun.ts (P3): "one device of
       // each kind", as classMismatch and newDeviceSlot already say.
       expect(s).not.toMatch(/\bslot\b/i);
@@ -585,20 +584,14 @@ describe('a scanned ULID alone NEVER produces a link', () => {
     // The live labels, by literal — a renamed door must fail here.
     const info = LINKING_COPY.joinExistingAccountInfo.join(' ');
     for (const door of [
-      'Settings',
-      'Account',
-      LINKING_COPY.settingsRow,
-      'Link a device',
-      'Your profile',
-      'Show QR code',
+      'Settings › Linked devices › Link a device',
+      'New chat › Show my QR code',
     ]) {
       expect(info).toContain(door);
     }
-    // The ceremony's order (codeInstruction: the existing device confirms
-    // first) and its two preconditions, said where they matter.
-    expect(info).toContain('confirm it on the other device first, then here');
-    expect(info).toContain('one device of each kind');
-    expect(info).toContain('fresh install');
+    expect(info).toMatch(/1\. .* 2\. .* 3\. .*Send link request.* 4\. .*Chats or Calls.* 5\. .*Compare.* 6\. .*confirm on the new device/i);
+    expect(info).toContain('one phone and one tablet');
+    expect(info).toContain('freshly set up');
     // The proof pass (2026-10-08): the three sentences added beside them
     // — the offerer's own "Linked.", the link-offer budget's 429 and the
     // roster-change refusal — ride the same census (no idiom noun, no
@@ -615,10 +608,9 @@ describe('a scanned ULID alone NEVER produces a link', () => {
     expect(LINKING_COPY.rosterRefused).not.toContain('new device');
     expect(LINKING_COPY.joinExistingAccount).toContain('started from the other device');
     expect(LINKING_COPY.joinExistingAccount).not.toMatch(/\bwill join\b/);
-    expect(LINKING_COPY.joinExistingAccountLivedIn).toContain('only a fresh install can be linked');
+    expect(LINKING_COPY.joinExistingAccountLivedIn).toContain('Only a freshly set up device can join');
     expect(LINKING_COPY.joinExistingAccountLivedIn).toContain('cannot be verified here as well');
-    expect(LINKING_COPY.joinExistingAccountStartOver).toContain('Delete account');
-    expect(LINKING_COPY.joinExistingAccountStartOver).toContain('Your profile');
+    expect(LINKING_COPY.joinExistingAccountStartOver).toContain('Settings › Account › Delete account');
     // The pinned sentences this follow-up reuses by reference are unchanged.
     expect(LINKING_COPY.historyStance).toBe('This device shows messages from today forward.');
     expect(LINKING_COPY.settingsRow).toBe('Linked devices');

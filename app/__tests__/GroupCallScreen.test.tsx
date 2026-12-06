@@ -481,9 +481,8 @@ describe('a tile is a person, not a monogram', () => {
 
   it('leaves the standard placeholder alone for someone with no picture', () => {
     // Ben has no photo. The tile must NOT fall through to `Avatar`'s own
-    // no-name fallback, which is two characters of the ULID — legitimate in a
-    // chat list and forbidden on the one surface a stranger holding the phone
-    // sees.
+    // no-name fallback, the person icon: the placeholder on the one surface
+    // a stranger holding the phone sees is the tile's "?", and never an id.
     const { tree } = render({
       view: view({ legs: [leg(BEN, 'ringing')] }),
       avatarFor: (id: string) => PHOTOS[id] ?? null,
@@ -497,9 +496,9 @@ describe('a tile is a person, not a monogram', () => {
 
   it('never reaches for an id when a picture fails to decode', () => {
     // `Avatar` falls back to `monogram(peerId, displayName)` when the blob is
-    // truncated or not actually JPEG — and `monogram`'s no-name branch is two
-    // characters of the ULID. Handing it a photo but no name is the one path
-    // that could put an id on a tile, so the name goes down with the picture.
+    // truncated or not actually JPEG. Handing it a photo but no name is the
+    // one path that could reach a no-name fallback on a tile, so the name
+    // goes down with the picture, and no id is ever drawn.
     const { tree } = render({
       view: view({ legs: [leg(ANA, 'connected')] }),
       avatarFor: (id: string) => PHOTOS[id] ?? null,
@@ -526,7 +525,7 @@ describe('a tile is a person, not a monogram', () => {
     // precisely how the prop once shipped unadopted with a green suite.
     const { tree } = render({ view: view({ legs: [leg(ANA, 'connected')] }) });
     expect(tree.root.findAllByType(Avatar)).toHaveLength(0);
-    expect(renderedText(tree)).toContain('AN');
+    expect(renderedText(tree).split('\n')).toContain('A');
   });
 });
 
@@ -736,7 +735,7 @@ describe('mute, and the leg it could not silence', () => {
       );
     });
     const notice = tree.root.findByProps({ testID: 'group-call-fan-failure' });
-    expect(renderedText(tree)).toContain('Ben was dropped');
+    expect(renderedText(tree)).toContain('Ben was disconnected');
     expect(notice.props.accessibilityLiveRegion).toBe('assertive');
   });
 
@@ -790,7 +789,7 @@ describe('mute, and the leg it could not silence', () => {
     expect(
       tree.root.findAll(n => n.props.testID === 'group-call-fan-failure'),
     ).toHaveLength(0);
-    expect(renderedText(tree)).not.toContain('was dropped');
+    expect(renderedText(tree)).not.toContain('was disconnected');
     // Ben's own tile still tells his story, which is where it belongs.
     expect(labels(tree)).toContain('Ben, left');
   });
@@ -815,7 +814,7 @@ describe('mute, and the leg it could not silence', () => {
         view({ legs: [leg(ANA, 'connected'), leg(BEN, 'failed')], muted: true }),
       );
     });
-    expect(renderedText(tree)).toContain('Ben was dropped');
+    expect(renderedText(tree)).toContain('Ben was disconnected');
 
     ReactTestRenderer.act(() => {
       byLabel('Unmute').props.onPress();
@@ -826,7 +825,7 @@ describe('mute, and the leg it could not silence', () => {
     await ReactTestRenderer.act(async () => {
       settle([{ peerId: ANA, cid: ANA_CID, applied: true, closed: false }]);
     });
-    expect(renderedText(tree)).not.toContain('was dropped');
+    expect(renderedText(tree)).not.toContain('was disconnected');
   });
 
   it('forgets them when the SESSION is swapped underneath the screen', async () => {
@@ -856,7 +855,7 @@ describe('mute, and the leg it could not silence', () => {
         view({ legs: [leg(ANA, 'connected'), leg(BEN, 'failed')], muted: true }),
       );
     });
-    expect(renderedText(tree)).toContain('Ben was dropped');
+    expect(renderedText(tree)).toContain('Ben was disconnected');
 
     // The glare: session B, same screen, nobody's fan has run in it yet. A new
     // session is a new `sessionKey` — the coordinator bumps its incarnation on
@@ -875,7 +874,7 @@ describe('mute, and the leg it could not silence', () => {
     expect(
       tree.root.findAll(n => n.props.testID === 'group-call-fan-failure'),
     ).toHaveLength(0);
-    expect(renderedText(tree)).not.toContain('was dropped');
+    expect(renderedText(tree)).not.toContain('was disconnected');
   });
 
   it('repeats the banner reset when the first session render is abandoned', async () => {
@@ -939,7 +938,7 @@ describe('mute, and the leg it could not silence', () => {
     await ReactTestRenderer.act(async () => {
       settle([{ peerId: BEN, cid: BEN_CID, applied: false, closed: true }]);
     });
-    expect(renderedText(tree)).toContain('Ben was dropped');
+    expect(renderedText(tree)).toContain('Ben was disconnected');
 
     ReactTestRenderer.act(() => {
       React.startTransition(() => {
@@ -969,7 +968,7 @@ describe('mute, and the leg it could not silence', () => {
     expect(
       tree.root.findAll(n => n.props.testID === 'group-call-fan-failure'),
     ).toHaveLength(0);
-    expect(renderedText(tree)).not.toContain('was dropped');
+    expect(renderedText(tree)).not.toContain('was disconnected');
   });
 
   it('lets no fan report into the session that replaced the one it asked', async () => {
@@ -1008,7 +1007,7 @@ describe('mute, and the leg it could not silence', () => {
     expect(
       tree.root.findAll(n => n.props.testID === 'group-call-fan-failure'),
     ).toHaveLength(0);
-    expect(renderedText(tree)).not.toContain('was dropped');
+    expect(renderedText(tree)).not.toContain('was disconnected');
   });
 
   it('forgets them when the swap wears the SAME sid', async () => {
@@ -1018,7 +1017,7 @@ describe('mute, and the leg it could not silence', () => {
     // a dead one's name (a re-ring, or a replay). The screen is not remounted
     // across a swap — App.tsx renders it unkeyed for as long as there is any
     // session — so under an equal sid nothing reset at all and session A's
-    // "Ben was dropped" was published over session B's roster, which does not
+    // "Ben was disconnected" was published over session B's roster, which does not
     // contain Ben.
     //
     // FALSIFYING CASE, run at authoring time: compare `view.sid` again. The
@@ -1040,7 +1039,7 @@ describe('mute, and the leg it could not silence', () => {
         view({ legs: [leg(ANA, 'connected'), leg(BEN, 'failed')], muted: true }),
       );
     });
-    expect(renderedText(tree)).toContain('Ben was dropped');
+    expect(renderedText(tree)).toContain('Ben was disconnected');
 
     // The swap: a DIFFERENT session under an IDENTICAL sid. Only the
     // coordinator's session key says so, which is the whole point of
@@ -1059,7 +1058,7 @@ describe('mute, and the leg it could not silence', () => {
     expect(
       tree.root.findAll(n => n.props.testID === 'group-call-fan-failure'),
     ).toHaveLength(0);
-    expect(renderedText(tree)).not.toContain('was dropped');
+    expect(renderedText(tree)).not.toContain('was disconnected');
   });
 
   it('lets a slow fan overwrite nothing a NEWER fan already painted', async () => {
@@ -1103,14 +1102,14 @@ describe('mute, and the leg it could not silence', () => {
     await ReactTestRenderer.act(async () => {
       settleCamera([{ peerId: CARA, cid: CARA_CID, applied: false, closed: true }]);
     });
-    expect(renderedText(tree)).toContain('Cara was dropped');
+    expect(renderedText(tree)).toContain('Cara was disconnected');
 
     // …and the older mute fan, finishing afterwards, may not speak over it.
     await ReactTestRenderer.act(async () => {
       settleMute([{ peerId: BEN, cid: BEN_CID, applied: false, closed: true }]);
     });
-    expect(renderedText(tree)).toContain('Cara was dropped');
-    expect(renderedText(tree)).not.toContain('Ben was dropped');
+    expect(renderedText(tree)).toContain('Cara was disconnected');
+    expect(renderedText(tree)).not.toContain('Ben was disconnected');
   });
 
   it('names nobody when a failed apply closed nothing', async () => {
@@ -1146,7 +1145,7 @@ describe('mute, and the leg it could not silence', () => {
     expect(
       tree.root.findAll(n => n.props.testID === 'group-call-fan-failure'),
     ).toHaveLength(0);
-    expect(renderedText(tree)).not.toContain('was dropped');
+    expect(renderedText(tree)).not.toContain('was disconnected');
     // Ben is on screen and still in the call, which is the whole point.
     expect(labels(tree)).toContain('Ben, connecting');
   });
@@ -1243,7 +1242,7 @@ describe('the loudspeaker', () => {
     });
   });
 
-  it('does not clear the "was dropped" banner a mute earned', async () => {
+  it('does not clear the "was disconnected" banner a mute earned', async () => {
     // THE REASON IT IS NOT ROUTED THROUGH `fan()`. The speaker fans nothing —
     // one device, one output route — so it drops nobody and has no outcomes to
     // report. Passing it through the fan helper would reset `dropped` on a
@@ -1269,7 +1268,7 @@ describe('the loudspeaker', () => {
         view({ legs: [leg(ANA, 'connected'), leg(BEN, 'failed')], muted: true }),
       );
     });
-    expect(renderedText(tree)).toContain('Ben was dropped');
+    expect(renderedText(tree)).toContain('Ben was disconnected');
 
     ReactTestRenderer.act(() => {
       byLabel('Speaker on').props.onPress();
@@ -1277,7 +1276,7 @@ describe('the loudspeaker', () => {
     expect(
       tree.root.findAll(n => n.props.testID === 'group-call-fan-failure').length,
     ).toBeGreaterThan(0);
-    expect(renderedText(tree)).toContain('Ben was dropped');
+    expect(renderedText(tree)).toContain('Ben was disconnected');
   });
 
   it('is absent while the session is still ringing here', () => {
@@ -1294,7 +1293,7 @@ describe('the loudspeaker', () => {
 describe('the cap', () => {
   it('states the picker copy verbatim, and the number matches the ceiling', () => {
     // String equality on purpose: a copy edit here must be a conscious act.
-    expect(CALL_CAP_COPY).toBe('Calls hold six people. For more, use the room.');
+    expect(CALL_CAP_COPY).toBe('A call can have up to six people.');
     // And the number is not free-floating. It used to say five — a
     // deliberate under-promise from when video capped a call at five — which
     // stopped being safe the moment group video was cut and six became the

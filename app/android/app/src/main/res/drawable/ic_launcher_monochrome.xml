@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- The adaptive icon's monochrome layer (themed icons): the foreground's
      group and paths in black; the launcher reads only the alpha and tints
-     it. The upper-left path KEEPS its outline (stroke, transparent fill): a
-     black fill there would turn the opening bar into a second solid bar and
-     lose the mark's outlined-versus-solid meaning. -->
+     it. The upper-left bubble KEEPS its ring (evenOdd, its inside clear): a
+     plain fill there would turn it into a second filled bubble and lose the
+     mark's outlined-versus-filled meaning. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
@@ -11,16 +11,18 @@
     android:viewportHeight="108">
     <group
         android:translateX="18"
-        android:translateY="18"
+        android:translateY="14.765625"
         android:scaleX="0.0703125"
         android:scaleY="0.0703125">
         <path
-            android:strokeColor="#000000"
-            android:strokeWidth="42"
-            android:fillColor="#00000000"
-            android:pathData="M300.5,400 h228 a42.5,42.5 0 0 1 0,85 h-228 a42.5,42.5 0 0 1 0,-85 z"/>
+            android:fillColor="#000000"
+            android:fillType="evenOdd"
+            android:pathData="M300 300 H600 A100 100 0 0 1 600 500 H300 A100 100 0 0 1 300 300 Z M300 344 H600 A56 56 0 0 1 600 456 H300 A56 56 0 0 1 300 344 Z"/>
         <path
             android:fillColor="#000000"
-            android:pathData="M496.5,535 h248 a63.5,63.5 0 0 1 0,127 h-248 a63.5,63.5 0 0 1 0,-127 z"/>
+            android:pathData="M292 488 L404 498 L262 574 Q242 584 246 562 Z"/>
+        <path
+            android:fillColor="#000000"
+            android:pathData="M424 532 H724 A100 100 0 0 1 724 732 L766 808 Q772 822 758 816 L632 732 H424 A100 100 0 0 1 424 532 Z"/>
     </group>
 </vector>

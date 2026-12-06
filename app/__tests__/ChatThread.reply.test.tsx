@@ -7,8 +7,7 @@
  *    author label is, never from anything the reply's envelope carries;
  *  - tapping the quote scrolls the list to the quoted row's own index and
  *    flashes that row for a moment, then the flash clears: their row in the
- *    neutral highlight, my own row in the pressed slab (the highlight under
- *    my white words would all but erase them);
+ *    highlight, my own row in the pressed bubble fill;
  *  - a quote whose original is gone is inert: nothing to scroll to.
  *
  * Harness copied from ChatThread.revise.test.tsx, with a named peer. */
@@ -198,7 +197,7 @@ test('the quote names its author: the peer by my name for them, me as "You"', as
 test('tapping the quote scrolls to the quoted row and flashes it, then the flash clears', async () => {
   const tree = await renderThread();
   const t = themeTokens();
-  // Their row is white: it flashes the neutral highlight.
+  // Their row flashes the highlight over its resting fill.
   const highlight = t.color.pineWash;
   expect(flashLayer(tree, '01THEIRS')).toBeNull();
 
@@ -210,25 +209,22 @@ test('tapping the quote scrolls to the quoted row and flashes it, then the flash
     expect.objectContaining({ index: 0, viewPosition: 0.5 }),
   );
   // RE-CUT for build 33: the highlight is a layer OVER the bubble's
-  // own white, which stays; it used to replace the fill.
+  // own fill, which stays; it used to replace the fill.
   expect(flashLayer(tree, '01THEIRS')).toMatchObject({
     position: 'absolute',
     backgroundColor: highlight,
   });
-  expect(bubbleBackground(tree, '01THEIRS')).toBe(t.color.paperSheet);
+  expect(bubbleBackground(tree, '01THEIRS')).toBe(t.color.bubbleIn);
 
   await ReactTestRenderer.act(async () => {
     jest.advanceTimersByTime(1000);
   });
   expect(flashLayer(tree, '01THEIRS')).toBeNull();
-  expect(bubbleBackground(tree, '01THEIRS')).toBe(t.color.paperSheet);
+  expect(bubbleBackground(tree, '01THEIRS')).toBe(t.color.bubbleIn);
   await ReactTestRenderer.act(() => tree.unmount());
 });
 
-// Added for build 33: in dark the flash replaced the incoming sheet
-// (#232323) with the translucent highlight over the thread's ground, which
-// came out #212121, DARKER than the bubble at rest (1.02:1), the one moment
-// it was meant to stand out.
+// The flash needs to stand out from the resting bubble in dark mode.
 test('in dark, their flashed row steps UP from its sheet: the highlight is drawn over it, never in its place', async () => {
   const d = themeTokens('dark');
   let tree!: ReactTestRenderer.ReactTestRenderer;
@@ -250,24 +246,24 @@ test('in dark, their flashed row steps UP from its sheet: the highlight is drawn
   await ReactTestRenderer.act(async () => {
     byId(tree, 'quote-01REPLYOUT')[0]!.props.onPress();
   });
-  expect(bubbleBackground(tree, '01THEIRS')).toBe(d.color.paperSheet);
+  expect(bubbleBackground(tree, '01THEIRS')).toBe(d.color.bubbleIn);
   expect(flashLayer(tree, '01THEIRS')?.backgroundColor).toBe(d.color.pineWash);
-  const flashed = composite(d.color.pineWash, d.color.paperSheet);
+  const flashed = composite(d.color.pineWash, d.color.bubbleIn);
   // Lighter than the resting sheet (away from the dark page), and at least
   // the 1.05:1 the highlight is held to everywhere else.
-  expect(contrast(flashed, d.color.paperSheet)).toBeGreaterThanOrEqual(1.05);
+  expect(contrast(flashed, d.color.bubbleIn)).toBeGreaterThanOrEqual(1.05);
   expect(contrast(flashed, d.color.paperGround)).toBeGreaterThan(
-    contrast(d.color.paperSheet, d.color.paperGround),
+    contrast(d.color.bubbleIn, d.color.paperGround),
   );
   // The falsifier: the old in-place fill, the highlight over the ground.
-  expect(contrast(composite(d.color.pineWash, d.color.paperGround), d.color.paperSheet)).toBeLessThan(1.05);
+  expect(contrast(composite(d.color.pineWash, d.color.paperGround), d.color.bubbleIn)).toBeLessThan(1.05);
   await ReactTestRenderer.act(() => tree.unmount());
 });
 
 test('their reply to my message scrolls to MY row, by the composite key', async () => {
   const tree = await renderThread();
   const t = themeTokens();
-  // My own words rest on the forest slab.
+  // My own words rest on the sent bubble fill.
   expect(bubbleBackground(tree, '01MINE')).toBe(t.color.bubbleOut);
 
   await ReactTestRenderer.act(async () => {
@@ -276,9 +272,7 @@ test('their reply to my message scrolls to MY row, by the composite key', async 
   expect(scrollToIndex).toHaveBeenCalledWith(
     expect.objectContaining({ index: 1, viewPosition: 0.5 }),
   );
-  // MY row flashes the pressed slab, never the neutral highlight: the
-  // highlight under white words would all but erase them for the very
-  // moment the flash exists to find them.
+  // My row flashes the pressed fill, which is paired with the bubble's ink.
   expect(bubbleBackground(tree, '01MINE')).toBe(t.color.bubbleOutPressed);
   expect(bubbleBackground(tree, '01MINE')).not.toBe(t.color.pineWash);
   // …and no highlight layer over the slab.

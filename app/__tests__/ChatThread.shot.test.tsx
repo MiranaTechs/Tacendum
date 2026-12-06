@@ -1,12 +1,14 @@
 /**
  * A screenshot notice renders as an event in the room — a full-width quiet
- * ruled line — never as a speech bubble, and never as raw envelope JSON.
+ * centered line — never as a speech bubble, and never as raw envelope JSON.
  */
 
 import React from 'react';
+import { StyleSheet, Text } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
 import { ChatThreadScreen } from '../src/screens/ChatThreadScreen';
+import { ThemeProvider, themeTokens, type Look, type Theme } from '../src/theme';
 import { clockLabel } from '../src/time';
 
 interface FakeDb {
@@ -80,16 +82,18 @@ afterEach(async () => {
   await db.close();
 });
 
-async function renderThread(): Promise<ReactTestRenderer.ReactTestRenderer> {
+async function renderThread(mode: Theme['scheme'] = 'light', look: Look = 'blue'): Promise<ReactTestRenderer.ReactTestRenderer> {
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(() => {
     tree = ReactTestRenderer.create(
-      <ChatThreadScreen
-        peerId="peer-1"
-        onBack={jest.fn()}
-        onOpenPeerProfile={jest.fn()}
-        onOpenPhoto={jest.fn()}
-      />,
+      <ThemeProvider mode={mode} look={look}>
+        <ChatThreadScreen
+          peerId="peer-1"
+          onBack={jest.fn()}
+          onOpenPeerProfile={jest.fn()}
+          onOpenPhoto={jest.fn()}
+        />
+      </ThemeProvider>,
     );
   });
   await ReactTestRenderer.act(async () => {});
@@ -164,21 +168,49 @@ test('a shot row is transparent to grouping: the neighbor keeps its clock', asyn
   });
 });
 
-test('a notice can be removed like any other row', async () => {
+test('a screenshot opens just its local Remove action on long press', async () => {
   const tree = await renderThread();
-  const remove = tree.root.findAll(
-    n => n.props.testID === 'remove-01SHOTIN' && !!n.props.onPress,
-  )[0];
-  expect(remove).toBeTruthy();
-  await ReactTestRenderer.act(async () => {
-    remove.props.onPress();
-  });
+  const byId = (testID: string) => tree.root.findByProps({ testID });
+  expect(tree.root.findAllByProps({ testID: 'remove-01SHOTIN' })).toHaveLength(0);
+
+  const line = byId('shot-01SHOTIN-control');
+  expect(line.props.delayLongPress).toBe(themeTokens().motion.longPress);
+  await ReactTestRenderer.act(() => line.props.onLongPress());
+  const menu = byId('message-action-strip-01SHOTIN');
+  const actions = menu.findAll(n => n.props.accessibilityRole === 'button' && !!n.props.onPress);
+  expect(actions.map(n => n.props.testID)).toEqual(['remove-01SHOTIN']);
+
+  // A second long press closes it. Opening and closing do not remove the row.
   const instance = sqlite.instances.get('tacendum.sqlite')!;
-  const deletes = instance.execute.mock.calls.filter(c =>
-    String(c[0]).includes('DELETE FROM messages'),
+  const deleted = () => instance.execute.mock.calls.some(([sql, params]) =>
+    String(sql).includes('DELETE FROM messages WHERE msgId') &&
+    params?.[0] === SHOT_IN.msgId && params?.[1] === SHOT_IN.direction,
   );
-  expect(deletes.length).toBeGreaterThan(0);
-  await ReactTestRenderer.act(() => {
-    tree.unmount();
+  await ReactTestRenderer.act(() => line.props.onLongPress());
+  expect(tree.root.findAllByProps({ testID: 'remove-01SHOTIN' })).toHaveLength(0);
+  expect(deleted()).toBe(false);
+  await ReactTestRenderer.act(() => line.props.onLongPress());
+  await ReactTestRenderer.act(() => byId('remove-01SHOTIN').props.onPress());
+  expect(deleted()).toBe(true);
+  await ReactTestRenderer.act(() => tree.unmount());
+});
+
+const palettes = [['light', 'blue'], ['dark', 'blue'], ['light', 'green'], ['dark', 'green']] as const;
+
+test.each(palettes)('in %s %s, a screenshot is a centered muted sentence with no rules or visible action', async (mode, look) => {
+  const t = themeTokens(mode, look);
+  const tree = await renderThread(mode, look);
+  const event = tree.root.findByProps({ testID: 'shot-01SHOTIN' });
+  const style = StyleSheet.flatten(event.props.style);
+  expect(style.alignItems).toBe('center');
+  expect(style).not.toHaveProperty('borderTopWidth');
+  expect(style).not.toHaveProperty('borderBottomWidth');
+  const control = event.findByProps({ testID: 'shot-01SHOTIN-control' });
+  expect(control.props).toMatchObject({ accessible: true, accessibilityRole: 'text' });
+  expect(StyleSheet.flatten(control.props.style).minHeight).toBe(t.layout.touchTarget);
+  expect(StyleSheet.flatten(control.findByType(Text).props.style)).toMatchObject({
+    ...t.type.compactBody, color: t.color.inkMuted, textAlign: 'center',
   });
+  expect(event.findAllByProps({ testID: 'remove-01SHOTIN' })).toHaveLength(0);
+  await ReactTestRenderer.act(() => tree.unmount());
 });

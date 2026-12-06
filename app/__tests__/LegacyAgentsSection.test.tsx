@@ -443,10 +443,10 @@ describe('what the section says about sharing and other devices', () => {
     expect(has(tree, 'legacy-machine-m-elsewhere-disconnect')).toBe(false);
   });
 
-  test('behind the ⓘ: Stop sharing tries to tell the shared rooms, older versions there may show it, and only no other record reopens the conversation', async () => {
+  test('behind the ⓘ: Stop sharing tries to tell the shared chats, older versions there may show it, and only no other record reopens the conversation', async () => {
     const { tree } = await render();
     expect(COPY.info[1]).toBe(
-      'Stop sharing takes back your permission for an agent to receive your messages. Tacendum tries to tell the rooms you share with it; people there on earlier versions may see a notice. You can write to it again only if no other record here marks it as an AI agent.',
+      'Stop sharing takes back your permission for an agent to receive your messages. Tacendum tries to notify the chats you share with it. People using earlier versions may see a notice. You can write to it again only if no other record here marks it as an AI agent.',
     );
     await press(tree, 'legacy-agents-info');
     expect(texts(tree)).toContain(COPY.info[1]);

@@ -91,14 +91,6 @@ describe('idProblem', () => {
   });
 });
 
-/**
- * The share text is the one place the id leaves the app as words, and the
- * field report was that it arrived unusable: "My Tacendum ID is <26
- * characters>. Add me…" made the recipient hand-edit the id out of a
- * sentence on a phone. The id now travels on a line of its own, so a
- * long-press selects exactly the id and nothing else — and the whole message
- * round-trips through the paste path below to exactly one id.
- */
 describe('shareIdMessage', () => {
   const OTHER = '01BX5ZZKBKACTAV9WEVGEMMVRZ';
 
@@ -106,8 +98,8 @@ describe('shareIdMessage', () => {
     const lines = shareIdMessage(ID).split('\n');
     expect(lines).toHaveLength(3);
     expect(lines[1]).toBe(ID);
-    expect(lines[0]).toBe('My Tacendum ID:');
-    expect(lines[2]).toBe('Add me in Tacendum → Open a room.');
+    expect(lines[0]).toBe('My Tacendum ID');
+    expect(lines[2]).toBe('In Tacendum, tap New chat and paste this ID to message me.');
   });
 
   it('is the same text on every surface — the id is the only variable', () => {
@@ -143,7 +135,7 @@ describe('idsInPastedText', () => {
   const OTHER = '01BX5ZZKBKACTAV9WEVGEMMVRZ';
 
   it('finds the one id in a message', () => {
-    expect(idsInPastedText(`My Tacendum ID:\n${ID}\nAdd me in Tacendum → Open a room.`)).toEqual({
+    expect(idsInPastedText(`My Tacendum ID\n${ID}\nIn Tacendum, tap New chat and paste this ID to message me.`)).toEqual({
       ids: [ID],
       inUriOnly: false,
     });

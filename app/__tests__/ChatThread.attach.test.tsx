@@ -8,9 +8,14 @@
  */
 
 import React from 'react';
+import { StyleSheet, Text, TextInput } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
 import { ChatThreadScreen } from '../src/screens/ChatThreadScreen';
+import { groupedCell, groupedList } from '../src/ui/recipes';
+import { Icon } from '../src/ui/Icon';
+import { ThemeProvider, themeTokens, type Look } from '../src/theme';
+import { clockLabel } from '../src/time';
 
 interface FakeDb {
   name: string;
@@ -86,16 +91,18 @@ afterEach(async () => {
   await db.close();
 });
 
-async function renderThread(): Promise<ReactTestRenderer.ReactTestRenderer> {
+async function renderThread(mode: 'light' | 'dark' = 'light', look: Look = 'blue'): Promise<ReactTestRenderer.ReactTestRenderer> {
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(() => {
     tree = ReactTestRenderer.create(
-      <ChatThreadScreen
-        peerId="peer-1"
-        onBack={jest.fn()}
-        onOpenPeerProfile={jest.fn()}
-        onOpenPhoto={jest.fn()}
-      />,
+      <ThemeProvider mode={mode} look={look}>
+        <ChatThreadScreen
+          peerId="peer-1"
+          onBack={jest.fn()}
+          onOpenPeerProfile={jest.fn()}
+          onOpenPhoto={jest.fn()}
+        />
+      </ThemeProvider>,
     );
   });
   await ReactTestRenderer.act(async () => {});
@@ -141,7 +148,8 @@ test.each(['present_failed', 'busy'])('a refused document preview (%s) offers an
   try {
     const card = () => tree.root.findAll(
       node => typeof node.props.accessibilityLabel === 'string' &&
-        node.props.accessibilityLabel.startsWith('Document, lease-agreement.pdf,') && node.props.onPress,
+        node.props.accessibilityLabel.startsWith('them, Document, lease-agreement.pdf,') &&
+        node.props.accessibilityLabel.endsWith(clockLabel(FILE_IN.ts)) && node.props.onPress,
     )[0]!;
     await ReactTestRenderer.act(async () => card().props.onPress());
     expect(previewFile).toHaveBeenCalledWith('eA==', 'lease-agreement.pdf');
@@ -178,7 +186,7 @@ test('the location card opens Apple Maps and fetches nothing itself', async () =
   const tree = await renderThread();
 
   const card = tree.root
-    .findAllByProps({ accessibilityLabel: 'Shared location, opens in Maps' })
+    .findAllByProps({ accessibilityLabel: `You, Shared location, opens in Maps, ${clockLabel(LOC_OUT.ts)}, Sent` })
     .find(n => n.props.onPress);
   expect(card).toBeDefined();
   await ReactTestRenderer.act(async () => {
@@ -266,4 +274,84 @@ test('MY OWN structured row offers no Edit and no Copy — there are no words to
   ).toBeGreaterThan(0);
   expect(tree.root.findAllByProps({ testID: 'edit-01LOCOUT' })).toHaveLength(0);
   expect(tree.root.findAllByProps({ testID: 'copy-01LOCOUT' })).toHaveLength(0);
+});
+
+describe.each(['light', 'dark'] as const)('the %s composer', mode => {
+  test.each(['blue', 'green'] as const)('keeps the pill outline and fill through focus in %s', async look => {
+    const tree = await renderThread(mode, look);
+    const t = themeTokens(mode, look);
+    const input = tree.root.findByType(TextInput);
+    const field = {
+      ...t.type.input, borderRadius: t.radius.composer, minHeight: t.layout.composerHeight,
+      maxHeight: t.layout.composerMaxHeight,
+      backgroundColor: t.color.paperLayer, borderColor: t.color.lineInput, borderWidth: t.hairline,
+    };
+    const tray = StyleSheet.flatten(tree.root.findByProps({ testID: 'composer-tray' }).props.style);
+    expect(tray.backgroundColor).toBe(t.color.chatBackground);
+    expect(tray.borderTopWidth ?? t.space.s0).toBe(t.space.s0);
+    expect(StyleSheet.flatten(input.props.style)).toMatchObject(field);
+    await ReactTestRenderer.act(() => input.props.onFocus());
+    expect(StyleSheet.flatten(input.props.style)).toMatchObject(field);
+    await ReactTestRenderer.act(() => input.props.onBlur?.());
+    expect(StyleSheet.flatten(input.props.style)).toMatchObject(field);
+    expect(input.props.multiline).toBe(true);
+    expect(StyleSheet.flatten(input.props.style).height).toBeUndefined();
+    expect(input.props.cursorColor).toBe(t.color.pine);
+    await ReactTestRenderer.act(() => tree.unmount());
+  });
+
+  test.each(['blue', 'green'] as const)('draws the attachment, mic and send discs in %s', async look => {
+    const tree = await renderThread(mode, look);
+    const t = themeTokens(mode, look);
+    const control = (id: string) => tree.root.findAllByProps({ testID: id }).find(n => n.props.onPress)!;
+    const glyph = (id: string, name: string) => control(id).findAllByType(Icon).find(n => n.props.name === name)!;
+    const style = (id: string) => {
+      const raw = control(id).props.style;
+      return StyleSheet.flatten(typeof raw === 'function' ? raw({ pressed: false }) : raw);
+    };
+    expect(style('composer-attach')).toMatchObject({
+      width: t.layout.composerDisc, height: t.layout.composerDisc,
+      borderRadius: t.radius.circle, backgroundColor: t.color.accentTint,
+    });
+    expect(glyph('composer-attach', 'add').props).toMatchObject({ size: t.layout.icon.action, color: t.color.onAccentTint });
+    expect(style('composer-emoji')).toMatchObject({ width: t.layout.touchTarget, height: t.layout.touchTarget });
+    expect(glyph('composer-emoji', 'happy-outline').props).toMatchObject({ size: t.layout.icon.action, color: t.color.pine });
+    const disc = { width: t.layout.sendDisc, height: t.layout.sendDisc, borderRadius: t.radius.circle };
+    expect(style('composer-mic')).toMatchObject({ ...disc, backgroundColor: t.color.pine });
+    expect(glyph('composer-mic', 'mic-outline').props).toMatchObject({ size: t.layout.icon.action, color: t.color.onPine });
+    expect(tree.root.findAllByProps({ testID: 'attach-camera' })).toHaveLength(0);
+    await ReactTestRenderer.act(() => tree.root.findByType(TextInput).props.onChangeText('Hello'));
+    expect(tree.root.findAllByProps({ testID: 'composer-mic' })).toHaveLength(0);
+    expect(style('composer-send')).toMatchObject({ ...disc, backgroundColor: t.color.pine });
+    expect(glyph('composer-send', 'arrow-up').props).toMatchObject({ size: t.layout.icon.action, color: t.color.onPine });
+    expect(control('composer-send').props.accessibilityState.disabled).toBe(false);
+    await ReactTestRenderer.act(() => tree.unmount());
+  });
+});
+
+test('attach choices keep their names in an action grid on a grouped cell', async () => {
+  const tree = await renderThread();
+  const t = themeTokens();
+  const plus = tree.root.findAllByProps({ testID: 'composer-attach' }).find(n => n.props.onPress)!;
+  await ReactTestRenderer.act(() => plus.props.onPress());
+  const drawer = tree.root.findByProps({ testID: 'composer-attach-drawer' });
+  expect(StyleSheet.flatten(drawer.props.style)).toMatchObject(groupedList(t));
+  const cell = drawer.findByProps({ testID: 'composer-attach-actions' });
+  expect(StyleSheet.flatten(cell.props.style)).toMatchObject({
+    backgroundColor: groupedCell(t).backgroundColor, borderRadius: groupedCell(t).borderRadius,
+  });
+  for (const id of ['attach-library', 'attach-camera', 'attach-document', 'attach-location']) {
+    const action = cell.findAllByProps({ testID: id }).find(n => n.props.style && typeof n.props.style !== 'function')!;
+    expect(StyleSheet.flatten(action.props.style).minHeight).toBe(t.layout.rowHeight);
+    expect(StyleSheet.flatten(action.findByType(Text).props.style)).toMatchObject({ ...t.type.bodyStrong, color: t.color.pine });
+    const icon = action.findByType(Icon);
+    expect(icon.props).toMatchObject({ size: t.layout.icon.action, color: t.color.onAccentTint });
+    let disc = icon.parent;
+    while (disc && !StyleSheet.flatten(disc.props.style)?.backgroundColor) disc = disc.parent;
+    expect(StyleSheet.flatten(disc?.props.style)).toMatchObject({
+      width: t.layout.actionDisc, height: t.layout.actionDisc, borderRadius: t.radius.circle,
+      backgroundColor: t.color.accentTint,
+    });
+  }
+  await ReactTestRenderer.act(() => tree.unmount());
 });

@@ -71,6 +71,18 @@ export interface AccountsUsernameDeps {
   now(): number;
 }
 
+/**
+ * True while the session and the workspace a verb started in are still the
+ * open ones. A verb waits on the server; a relock or an unlock in that wait
+ * ends it before it reads or writes the workspace open by then, the way the
+ * bulk removal in accounts.ts checks its own steps.
+ */
+function captureWorkspace(): () => boolean {
+  const ownsSession = session.captureIdentity();
+  const workspace = dbModule.activeWorkspace();
+  return () => ownsSession() && dbModule.activeWorkspace() === workspace;
+}
+
 function defaultDeps(): AccountsUsernameDeps {
   return {
     api: {
@@ -628,9 +640,11 @@ export async function claimUsername(
   const check = checkUsernameLocally(rawUsername);
   if (check !== 'ok') return check;
   const normalized = normalizedUsernameOrNull(rawUsername)!;
+  const current = captureWorkspace();
   const held = await deps.db.loadUsernameIdentifier();
+  if (!current()) return 'failed';
   if (held !== null && held.username === normalized) return 'same';
-  return writeUsername(normalized, discoverable, held !== null ? 'rename' : 'claim', deps);
+  return writeUsername(normalized, discoverable, held !== null ? 'rename' : 'claim', deps, current);
 }
 
 /**
@@ -650,7 +664,7 @@ export async function renameUsername(
   const check = checkUsernameLocally(rawUsername);
   if (check !== 'ok') return check;
   const normalized = normalizedUsernameOrNull(rawUsername)!;
-  return writeUsername(normalized, discoverable, 'rename', deps);
+  return writeUsername(normalized, discoverable, 'rename', deps, captureWorkspace());
 }
 
 async function writeUsername(
@@ -658,9 +672,10 @@ async function writeUsername(
   discoverable: boolean,
   route: 'claim' | 'rename',
   deps: AccountsUsernameDeps,
+  current: () => boolean,
 ): Promise<UsernameClaimOutcome> {
   const token = await deps.token();
-  if (!token) return 'failed';
+  if (!token || !current()) return 'failed';
   noteIdentifierRouteCall(deps.now());
   try {
     if (route === 'rename') await deps.api.usernameRename(token, normalized, discoverable);
@@ -674,6 +689,7 @@ async function writeUsername(
     return isRefusal(error) ? 'refused' : 'failed';
   }
   invalidateIdentifierState();
+  if (!current()) return 'failed';
   const now = deps.now();
   // A fresh row carries NO server stamp yet: the screen's next settled
   // read adopts the live row's stamp as this row's (`adoptableRowStamp`),
@@ -683,9 +699,11 @@ async function writeUsername(
     claimedAt: now,
     discoverable,
   });
+  if (!current()) return 'failed';
   // A landed claim ends the unlink memory: whatever cool-down the server
   // still holds, the name this device is now told about is the held one.
   await deps.db.clearUsernameUnlink();
+  if (!current()) return 'failed';
   if (route === 'rename') {
     // The server stamped `usernameRenamedAt`: the next change waits 30 days
     // (U2). Remembered here so the holder sees the date, not "try again".
@@ -697,6 +715,7 @@ async function writeUsername(
   // server's window runs on — so the memory is KEPT; a claim landing with no
   // window running clears a memory that has passed.
   const memory = await deps.db.loadUsernameCooldown();
+  if (!current()) return 'failed';
   if (memory !== null && memory.until <= now) await deps.db.clearUsernameCooldown();
   return 'claimed';
 }
@@ -720,8 +739,9 @@ export async function setUsernameDiscoverable(
   on: boolean,
   deps: AccountsUsernameDeps = defaultDeps(),
 ): Promise<SimpleOutcome> {
+  const current = captureWorkspace();
   const token = await deps.token();
-  if (!token) return 'failed';
+  if (!token || !current()) return 'failed';
   noteIdentifierRouteCall(deps.now());
   try {
     await deps.api.setUsernameDiscoverable(token, on);
@@ -730,7 +750,9 @@ export async function setUsernameDiscoverable(
     return isRefusal(error) ? 'refused' : 'failed';
   }
   invalidateIdentifierState();
+  if (!current()) return 'failed';
   const existing = await deps.db.loadUsernameIdentifier();
+  if (!current()) return 'failed';
   if (existing) {
     await deps.db.saveUsernameIdentifier({ ...existing, discoverable: on });
   }
@@ -743,9 +765,11 @@ export async function setUsernameDiscoverable(
 export async function unlinkUsername(
   deps: AccountsUsernameDeps = defaultDeps(),
 ): Promise<SimpleOutcome> {
+  const current = captureWorkspace();
   const token = await deps.token();
-  if (!token) return 'failed';
+  if (!token || !current()) return 'failed';
   const held = await deps.db.loadUsernameIdentifier();
+  if (!current()) return 'failed';
   noteIdentifierRouteCall(deps.now());
   try {
     await deps.api.usernameUnlink(token);
@@ -754,7 +778,9 @@ export async function unlinkUsername(
     return isRefusal(error) ? 'refused' : 'failed';
   }
   invalidateIdentifierState();
+  if (!current()) return 'failed';
   await deps.db.clearUsernameIdentifier();
+  if (!current()) return 'failed';
   // The device's memory of what it just did (build 24): the server stamped
   // its 30-day cool-down on the unlink, and only the exact name is
   // reclaimable inside it — the claim form reads this row to say so before
@@ -766,6 +792,7 @@ export async function unlinkUsername(
   // form warns without naming the reclaimable name.
   const now = deps.now();
   await deps.db.saveUsernameUnlink({ username: held?.username ?? '', unlinkedAt: now });
+  if (!current()) return 'failed';
   // And the window's end itself (U2), the same memory a rename writes.
   await deps.db.saveUsernameCooldown({ until: now + USERNAME_COOLDOWN_MS });
   return 'ok';

@@ -60,7 +60,7 @@ jest.mock('../src/ws', () => {
 });
 
 import React from 'react';
-import { BackHandler } from 'react-native';
+import { BackHandler, Dimensions } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import type { CallContext, CallState, CallStateName } from '@tacendum/shared';
 import App, { callSurfaceOwnsGlass } from '../App';
@@ -165,7 +165,9 @@ function renderedTabBar(
 ): ReactTestRenderer.ReactTestInstance {
   return tree.root.find(
     node =>
-      (node.props.active === 'chats' || node.props.active === 'calls') &&
+      (node.props.active === 'chats' ||
+        node.props.active === 'calls' ||
+        node.props.active === 'settings') &&
       typeof node.props.onSelect === 'function',
   );
 }
@@ -307,10 +309,10 @@ test('hardware back pops the router when it can and yields at a root', async () 
   expect(removedHandler).not.toHaveBeenCalled();
   expect(currentRoute()).toBe('chats');
 
-  // Push one surface (the new-chat FAB), then the branch that must consume
+  // Push one surface (the empty list's New chat), then the branch that must consume
   // the press: back NAVIGATES (newChat pops to chats) and answers true.
   await ReactTestRenderer.act(async () => {
-    tree.root.findByProps({ testID: 'new-chat-fab' }).props.onPress();
+    tree.root.findByProps({ testID: 'empty-new-chat' }).props.onPress();
   });
   expect(currentRoute()).toBe('newChat');
 
@@ -773,7 +775,7 @@ test('hardware back under a small-group session is CONSUMED — the route behind
     // surface deep, the press silently took the person off the screen the
     // call was covering, and they only found out when the call ended.
     await ReactTestRenderer.act(async () => {
-      tree.root.findByProps({ testID: 'new-chat-fab' }).props.onPress();
+      tree.root.findByProps({ testID: 'empty-new-chat' }).props.onPress();
     });
     expect(currentRoute()).toBe('newChat');
 
@@ -836,7 +838,7 @@ test('hardware back on a call that is still ringing out is CONSUMED — there is
     const handler = (): boolean => [...handlers].reverse().some(h => h());
 
     await ReactTestRenderer.act(async () => {
-      tree.root.findByProps({ testID: 'new-chat-fab' }).props.onPress();
+      tree.root.findByProps({ testID: 'empty-new-chat' }).props.onPress();
     });
     expect(currentRoute()).toBe('newChat');
 
@@ -879,12 +881,12 @@ test('hardware back on a call that is still ringing out is CONSUMED — there is
  * a field nothing set. These cases open each surface through the prop
  * `App.tsx` hands the real screen, then press the real hardware back.
  *
- * Three of the six doors fail here if their origin is deleted: the Calls
- * profile disc, the chat list's App Lock nudge, and either link-offer hop.
- * The other three (the chat list's own profile disc, Profile's Settings row)
- * push an origin that AGREES with the table's unmarked default, so removing
- * them cannot go red today; they are asserted anyway, because the day a
- * default changes they are the only thing that notices.
+ * Two of these doors fail here if their origin is deleted: the Calls
+ * profile disc and either link-offer hop. The chat list's own profile disc
+ * pushes an origin that AGREES with the table's unmarked default, so
+ * removing it cannot go red today; it is asserted anyway, because the day a
+ * default changes it is the only thing that notices. The Settings tab has
+ * no origin to keep at its root: it is a tab, and Back there yields.
  */
 
 /** The chat list, found by the props only `App.tsx` gives it. */
@@ -895,18 +897,7 @@ function renderedChatList(
     node =>
       typeof node.props.onOpenAppLock === 'function' &&
       typeof node.props.onOpenProfile === 'function' &&
-      typeof node.props.onStartRoom === 'function',
-  );
-}
-
-/** The owner's own profile surface (never a peer's: that has no onOpenSettings). */
-function renderedProfile(
-  tree: ReactTestRenderer.ReactTestRenderer,
-): ReactTestRenderer.ReactTestInstance {
-  return tree.root.find(
-    node =>
-      typeof node.props.onOpenSettings === 'function' &&
-      typeof node.props.onProfileChanged === 'function',
+      typeof node.props.onStartChat === 'function',
   );
 }
 
@@ -943,11 +934,12 @@ async function renderWithHardwareBack(): Promise<{
   };
 }
 
-test('the two profile doors carry their own tab: the Calls disc comes back to CALLS', async () => {
+test('the chat list’s profile door comes back to CHATS, and the Calls tab has no profile door', async () => {
   const { tree, back, done } = await renderWithHardwareBack();
   try {
-    // The chat list's disc. Its origin agrees with the unmarked default, so
-    // this leg states the intent rather than catching the defect.
+    // The chat list's door (the naming reminder's "Add a name"). Its origin
+    // agrees with the unmarked default, so this leg states the intent rather
+    // than catching the defect.
     expect(currentRoute()).toBe('chats');
     await ReactTestRenderer.act(async () => {
       renderedChatList(tree).props.onOpenProfile();
@@ -956,54 +948,114 @@ test('the two profile doors carry their own tab: the Calls disc comes back to CA
     expect(await back()).toBe(true);
     expect(currentRoute()).toBe('chats');
 
-    // The Calls tab's own disc — the same picture in the same
-    // corner, and the door that landed people on Chats until `from` existed.
+    // The Calls tab is given no way into the profile: the profile opens
+    // from the card at the top of Settings.
     await ReactTestRenderer.act(async () => {
       renderedTabBar(tree).props.onSelect('calls');
     });
     expect(currentRoute()).toBe('calls');
+    expect(renderedCalls(tree).props.onOpenProfile).toBeUndefined();
+    expect(renderedCalls(tree).props.profile).toBeUndefined();
+    expect(
+      tree.root.findAll(n => n.props.testID === 'home-profile-door'),
+    ).toHaveLength(0);
+  } finally {
+    done();
+  }
+});
+
+test('the Settings tab: its root yields like Calls, and a section returns to that root', async () => {
+  const { tree, back, done } = await renderWithHardwareBack();
+  try {
+    expect(currentRoute()).toBe('chats');
     await ReactTestRenderer.act(async () => {
-      renderedCalls(tree).props.onOpenProfile();
+      renderedTabBar(tree).props.onSelect('settings');
     });
-    expect(currentRoute()).toBe('profile');
+    expect(currentRoute()).toBe('settings');
+    expect(renderedTabBar(tree).props.active).toBe('settings');
+
+    // The root is a home tab: the press goes to the system, exactly as it
+    // does on the Calls tab, and nothing moves.
+    expect(await back()).toBe(false);
+    expect(currentRoute()).toBe('settings');
+
+    // A section is a page inside Settings: Back closes it to the root,
+    // where the rail comes back.
+    await ReactTestRenderer.act(async () => {
+      tree.root
+        .findAll(
+          node =>
+            node.props.testID === 'settings-category-privacy' &&
+            typeof node.props.onPress === 'function',
+        )[0]!
+        .props.onPress();
+    });
+    expect(tree.root.findAll(n => n.props.accessibilityRole === 'tablist')).toHaveLength(0);
     expect(await back()).toBe(true);
+    expect(currentRoute()).toBe('settings');
+    expect(renderedTabBar(tree).props.active).toBe('settings');
+    expect(await back()).toBe(false);
+
+    // And the same press on Calls, for comparison.
+    await ReactTestRenderer.act(async () => {
+      renderedTabBar(tree).props.onSelect('calls');
+    });
+    expect(await back()).toBe(false);
     expect(currentRoute()).toBe('calls');
   } finally {
     done();
   }
 });
 
-test('the App Lock nudge comes back to the chat list, and Settings reached through Profile comes back to Profile', async () => {
+test('the profile card on the Settings tab opens the profile, and Back returns to the Settings root', async () => {
   const { tree, back, done } = await renderWithHardwareBack();
   try {
-    // A first-run nudge on the chat list opens Settings. Before
-    // `from`, Back from there dropped the person on a Profile screen they
-    // had never asked for, and the transition ran backwards into it.
+    await ReactTestRenderer.act(async () => {
+      renderedTabBar(tree).props.onSelect('settings');
+    });
+    expect(currentRoute()).toBe('settings');
+    const cards = tree.root.findAll(
+      node =>
+        node.props.testID === 'settings-profile-card' &&
+        typeof node.props.onPress === 'function',
+    );
+    expect(cards.length).toBeGreaterThan(0);
+    await ReactTestRenderer.act(async () => {
+      cards[0]!.props.onPress();
+    });
+    expect(currentRoute()).toBe('profile');
+    // The profile no longer carries a way into Settings: it is reached
+    // from Settings, and Back is the way there.
+    expect(
+      tree.root.findAll(node => node.props.testID === 'profile-open-settings'),
+    ).toHaveLength(0);
+
+    expect(await back()).toBe(true);
+    expect(currentRoute()).toBe('settings');
+    expect(renderedTabBar(tree).props.active).toBe('settings');
+    expect(await back()).toBe(false);
+  } finally {
+    done();
+  }
+});
+
+test('the App Lock nudge opens Privacy on the Settings tab, and Back returns to the Settings root', async () => {
+  const { tree, back, done } = await renderWithHardwareBack();
+  try {
+    // A first-run nudge on the chat list opens the Privacy section. Back
+    // closes the section to the Settings root — the tab, with the rail
+    // under it — and the root yields like every home tab.
     expect(currentRoute()).toBe('chats');
     await ReactTestRenderer.act(async () => {
       renderedChatList(tree).props.onOpenAppLock();
     });
     expect(currentRoute()).toBe('settings');
+    expect(tree.root.findAll(n => n.props.accessibilityRole === 'tablist')).toHaveLength(0);
     expect(await back()).toBe(true);
     expect(currentRoute()).toBe('settings');
-    expect(await back()).toBe(true);
-    expect(currentRoute()).toBe('chats');
-
-    // And the ordinary door still behaves: chats → profile → settings pops
-    // back through Profile, then to the chat list. Two hops, both read from
-    // the same table.
-    await ReactTestRenderer.act(async () => {
-      renderedChatList(tree).props.onOpenProfile();
-    });
-    expect(currentRoute()).toBe('profile');
-    await ReactTestRenderer.act(async () => {
-      renderedProfile(tree).props.onOpenSettings();
-    });
+    expect(renderedTabBar(tree).props.active).toBe('settings');
+    expect(await back()).toBe(false);
     expect(currentRoute()).toBe('settings');
-    expect(await back()).toBe(true);
-    expect(currentRoute()).toBe('profile');
-    expect(await back()).toBe(true);
-    expect(currentRoute()).toBe('chats');
   } finally {
     done();
   }
@@ -1048,16 +1100,13 @@ test('a link offer surfaced over the Calls tab comes back to CALLS — both hops
     expect(currentRoute()).toBe('calls');
 
     // HOP 2 — an offer that lands OFF a home surface is read when one next
-    // comes on glass. Open Profile from the Calls disc, let the notice land
+    // comes on glass. Open a chat from the Calls list, let the notice land
     // there (the one-shot latch re-arms), then come back to the Calls tab:
     // the probe fires on arrival and the confirm surface must remember which
     // tab it opened over.
-    await ReactTestRenderer.act(async () => {
-      renderedCalls(tree).props.onOpenProfile();
-    });
-    expect(currentRoute()).toBe('profile');
+    await openCallsThread(tree);
     await offerLands();
-    expect(currentRoute()).toBe('profile');
+    expect(currentRoute()).toBe('thread');
 
     expect(await back()).toBe(true);
     await ReactTestRenderer.act(async () => {
@@ -1070,5 +1119,495 @@ test('a link offer surfaced over the Calls tab comes back to CALLS — both hops
     done();
     onOffer.mockRestore();
     waiting.mockRestore();
+  }
+});
+
+/** The route transition on glass, found by its private component name: its
+ * `onGoBack` is what the edge swipe calls on release, and its `depth` is
+ * which way the next surface slides in. */
+function routeTransition(
+  tree: ReactTestRenderer.ReactTestRenderer,
+): ReactTestRenderer.ReactTestInstance {
+  return tree.root.find(
+    node =>
+      typeof node.type === 'function' &&
+      (node.type as { name?: string }).name === 'RouteTransition',
+  );
+}
+
+test('New group, opened from New chat, goes back to New chat by its own Back, Android’s Back and the edge swipe', async () => {
+  const { tree, back, done } = await renderWithHardwareBack();
+  try {
+    const devNav = (globalThis as Record<string, unknown>).TacendumDevNav as (
+      r: unknown,
+    ) => void;
+    /** New chat, then its New group door, as the person goes. */
+    const openNewGroup = async (): Promise<void> => {
+      await ReactTestRenderer.act(async () => {
+        devNav({ name: 'newChat' });
+      });
+      expect(currentRoute()).toBe('newChat');
+      const newChat = tree.root.find(
+        node =>
+          typeof node.props.onStartRoom === 'function' &&
+          typeof node.props.onOpenChat === 'function',
+      );
+      await ReactTestRenderer.act(async () => {
+        newChat.props.onStartRoom();
+      });
+      expect(currentRoute()).toBe('newRoom');
+    };
+
+    // Its own Back control.
+    await openNewGroup();
+    // New group sits under New chat, so going back slides the way back does.
+    expect(routeTransition(tree).props.depth).toBeGreaterThan(2);
+    await ReactTestRenderer.act(async () => {
+      tree.root
+        .findAll(
+          node => node.props.testID === 'room-back' && typeof node.props.onPress === 'function',
+        )[0]!
+        .props.onPress();
+    });
+    expect(currentRoute()).toBe('newChat');
+    expect(routeTransition(tree).props.depth).toBe(2);
+
+    // Android's Back.
+    await openNewGroup();
+    expect(await back()).toBe(true);
+    expect(currentRoute()).toBe('newChat');
+
+    // The edge swipe.
+    await openNewGroup();
+    let swiped!: boolean;
+    await ReactTestRenderer.act(async () => {
+      swiped = routeTransition(tree).props.onGoBack();
+    });
+    expect(swiped).toBe(true);
+    expect(currentRoute()).toBe('newChat');
+  } finally {
+    done();
+  }
+});
+
+test('the link confirmation closes to the tab it opened over by its own control, as Android’s Back does', async () => {
+  const listeners: Array<() => void> = [];
+  const onOffer = jest
+    .spyOn(linking, 'onPendingOffer')
+    .mockImplementation(listener => {
+      listeners.push(listener);
+      return () => {
+        listeners.splice(listeners.indexOf(listener), 1);
+      };
+    });
+  const waiting = jest
+    .spyOn(linking, 'pendingOfferWaiting')
+    .mockResolvedValue(false);
+  const offerLands = async (): Promise<void> => {
+    await ReactTestRenderer.act(async () => {
+      for (const listener of [...listeners]) listener();
+      await settle();
+    });
+  };
+  const closeControl = async (): Promise<void> => {
+    await ReactTestRenderer.act(async () => {
+      tree.root
+        .findAll(
+          node =>
+            node.props.testID === 'link-confirm-back' &&
+            typeof node.props.onPress === 'function',
+        )[0]!
+        .props.onPress();
+    });
+  };
+
+  const { tree, back, done } = await renderWithHardwareBack();
+  try {
+    // Over Calls: the control and Android's Back both return to Calls.
+    await ReactTestRenderer.act(async () => {
+      renderedTabBar(tree).props.onSelect('calls');
+    });
+    await offerLands();
+    expect(currentRoute()).toBe('linkConfirm');
+    await closeControl();
+    expect(currentRoute()).toBe('calls');
+
+    await offerLands();
+    expect(currentRoute()).toBe('linkConfirm');
+    expect(await back()).toBe(true);
+    expect(currentRoute()).toBe('calls');
+
+    // Over Chats: both return to Chats.
+    await ReactTestRenderer.act(async () => {
+      renderedTabBar(tree).props.onSelect('chats');
+    });
+    await offerLands();
+    expect(currentRoute()).toBe('linkConfirm');
+    await closeControl();
+    expect(currentRoute()).toBe('chats');
+  } finally {
+    done();
+    onOffer.mockRestore();
+    waiting.mockRestore();
+  }
+});
+
+/**
+ * LINKED DEVICES, WITH A DEVICE'S DETAIL OPEN.
+ *
+ * The screen's own chevron closes a device's detail to the roster, so
+ * Android's Back and the edge swipe do the same, and while an unlink or a
+ * key disabling is running none of the three moves anything. From the roster
+ * every Back leaves for Settings, as it did. On a wide window Linked devices
+ * stands in the detail pane beside the Settings root and the same holds
+ * there; the edge swipe is off on a wide window.
+ */
+
+const OTHER_DEVICE_ID = '01KYDBSSDJSPC9J0E5N2AWMJ60';
+
+/** The roster this device holds, and an unlink whose answer the test holds. */
+function rosterWithHeldUnlink(): { release: () => void; restore: () => void } {
+  let release!: () => void;
+  const held = new Promise<void>(resolve => (release = resolve));
+  const spies = [
+    jest.spyOn(linking, 'currentRoster').mockResolvedValue([
+      { userId: USER_ID, class: 'phone', state: 'linked', updatedAt: 1, certsJson: '' },
+      { userId: OTHER_DEVICE_ID, class: 'tablet', state: 'linked', updatedAt: 1, certsJson: '' },
+    ]),
+    jest.spyOn(linking, 'reconcilePendingLink').mockResolvedValue(undefined as never),
+    jest.spyOn(linking, 'redrivePendingMutations').mockResolvedValue(undefined as never),
+    jest.spyOn(linking, 'mutateRoster').mockImplementation(() => held),
+  ];
+  return {
+    release: () => release(),
+    restore: () => spies.forEach(spy => spy.mockRestore()),
+  };
+}
+
+/** Presses the first control carrying `testID`, as a finger does. */
+async function pressControl(
+  tree: ReactTestRenderer.ReactTestRenderer,
+  testID: string,
+): Promise<void> {
+  const node = tree.root.findAll(
+    n => n.props.testID === testID && typeof n.props.onPress === 'function',
+  )[0];
+  if (!node) throw new Error(`nothing to press: ${testID}`);
+  await ReactTestRenderer.act(async () => {
+    node.props.onPress();
+    await settle();
+  });
+}
+
+/** Linked devices on a phone or a wide window: the doors to it, a device's
+ * detail, and what is on glass. */
+function linkedDevicesHarness(
+  tree: ReactTestRenderer.ReactTestRenderer,
+  roster: { release: () => void },
+) {
+  const shows = (testID: string): boolean =>
+    tree.root.findAll(n => n.props.testID === testID).length > 0;
+  return {
+    /** The Settings tab, then its Linked devices row. */
+    openRoster: async (): Promise<void> => {
+      await ReactTestRenderer.act(async () => {
+        renderedTabBar(tree).props.onSelect('settings');
+        await settle();
+      });
+      await pressControl(tree, 'settings-linked-devices');
+      expect(currentRoute()).toBe('linkedDevices');
+    },
+    openDetail: async (): Promise<void> => {
+      await pressControl(tree, `linked-device-${OTHER_DEVICE_ID}`);
+      expect(shows('device-detail-id')).toBe(true);
+    },
+    /** Linked devices with its roster on glass and no detail open. */
+    onRoster: (): boolean =>
+      currentRoute() === 'linkedDevices' &&
+      !shows('device-detail-id') &&
+      shows(`linked-device-${OTHER_DEVICE_ID}`),
+    /** The detail's unlink, confirmed; its answer is held. */
+    startUnlink: async (): Promise<void> => {
+      await pressControl(tree, 'device-unlink');
+      await pressControl(tree, 'confirm-unlink');
+      expect(linking.mutateRoster).toHaveBeenCalledTimes(1);
+    },
+    /** The detail still on glass, on Linked devices. */
+    detailStays: (): boolean =>
+      currentRoute() === 'linkedDevices' && shows('device-detail-id'),
+    chevronOffered: (): boolean =>
+      tree.root.findAll(
+        n => n.props.testID === 'linked-devices-back' && typeof n.props.onPress === 'function',
+      ).length > 0,
+    finishUnlink: async (): Promise<void> => {
+      await ReactTestRenderer.act(async () => {
+        roster.release();
+        await settle();
+      });
+    },
+  };
+}
+
+test('in Linked devices every Back closes a device’s detail to the roster, none moves anything while an unlink runs, and from the roster they leave for Settings', async () => {
+  const roster = rosterWithHeldUnlink();
+  const { tree, back, done } = await renderWithHardwareBack();
+  try {
+    const screen = linkedDevicesHarness(tree, roster);
+    const swipe = async (): Promise<boolean> => {
+      let navigated!: boolean;
+      await ReactTestRenderer.act(async () => {
+        navigated = routeTransition(tree).props.onGoBack();
+        await settle();
+      });
+      return navigated;
+    };
+    await screen.openRoster();
+
+    // The chevron, Android's Back and the edge swipe each close the detail to
+    // the roster. The swipe settles back: the route is not popped.
+    await screen.openDetail();
+    await pressControl(tree, 'linked-devices-back');
+    expect(screen.onRoster()).toBe(true);
+    await screen.openDetail();
+    expect(await back()).toBe(true);
+    expect(screen.onRoster()).toBe(true);
+    await screen.openDetail();
+    expect(await swipe()).toBe(false);
+    expect(screen.onRoster()).toBe(true);
+
+    // While the unlink runs: no chevron, Android's Back is consumed and the
+    // swipe settles back, and the detail stays where it is.
+    await screen.openDetail();
+    await screen.startUnlink();
+    expect(screen.detailStays()).toBe(true);
+    expect(screen.chevronOffered()).toBe(false);
+    expect(await back()).toBe(true);
+    expect(screen.detailStays()).toBe(true);
+    expect(await swipe()).toBe(false);
+    expect(screen.detailStays()).toBe(true);
+    await screen.finishUnlink();
+    expect(screen.onRoster()).toBe(true);
+
+    // From the roster each of them leaves for Settings, as before.
+    expect(await back()).toBe(true);
+    expect(currentRoute()).toBe('settings');
+    await screen.openRoster();
+    expect(await swipe()).toBe(true);
+    expect(currentRoute()).toBe('settings');
+    await screen.openRoster();
+    await pressControl(tree, 'linked-devices-back');
+    expect(currentRoute()).toBe('settings');
+  } finally {
+    done();
+    roster.restore();
+  }
+});
+
+test('on a wide window, where Linked devices stands beside the Settings root, its chevron and Android’s Back close a device’s detail and do nothing while an unlink runs', async () => {
+  const initial = {
+    window: { ...Dimensions.get('window') },
+    screen: { ...Dimensions.get('screen') },
+  };
+  Dimensions.set({ window: { width: 1024, height: 768, scale: 2, fontScale: 2 } });
+  const roster = rosterWithHeldUnlink();
+  const { tree, back, done } = await renderWithHardwareBack();
+  try {
+    const screen = linkedDevicesHarness(tree, roster);
+    await screen.openRoster();
+    expect(tree.root.findAll(n => n.props.testID === 'list-pane').length).toBeGreaterThan(0);
+
+    await screen.openDetail();
+    await pressControl(tree, 'linked-devices-back');
+    expect(screen.onRoster()).toBe(true);
+    await screen.openDetail();
+    expect(await back()).toBe(true);
+    expect(screen.onRoster()).toBe(true);
+
+    await screen.openDetail();
+    await screen.startUnlink();
+    expect(screen.chevronOffered()).toBe(false);
+    expect(await back()).toBe(true);
+    expect(screen.detailStays()).toBe(true);
+    await screen.finishUnlink();
+    expect(screen.onRoster()).toBe(true);
+
+    expect(await back()).toBe(true);
+    expect(currentRoute()).toBe('settings');
+    await screen.openRoster();
+    await pressControl(tree, 'linked-devices-back');
+    expect(currentRoute()).toBe('settings');
+  } finally {
+    done();
+    roster.restore();
+    await ReactTestRenderer.act(async () => {
+      Dimensions.set(initial);
+    });
+  }
+});
+
+/**
+ * THE LINK CONFIRMATION WHILE ITS ANSWER RUNS.
+ *
+ * "The codes match — link" and "They don’t match" each wait for an answer.
+ * While one runs the confirmation offers no Back of its own, and Android's
+ * Back and the edge swipe move nothing. When a decline answers, the
+ * confirmation closes to the tab it opened over, as it always did; when an
+ * accept answers, its result shows, as it always did; and after an accept
+ * that failed, Back works again.
+ */
+
+/** A link request that lands over the tab on glass, whose accept and decline
+ * answers the test holds. */
+function linkRequestWithHeldAnswers() {
+  const listeners: Array<() => void> = [];
+  const spies: Array<{ mockRestore: () => void }> = [
+    jest.spyOn(linking, 'onPendingOffer').mockImplementation(listener => {
+      listeners.push(listener);
+      return () => {
+        listeners.splice(listeners.indexOf(listener), 1);
+      };
+    }),
+    jest.spyOn(linking, 'pendingOfferWaiting').mockResolvedValue(false),
+  ];
+  let settleAccept!: (ok: boolean) => void;
+  const accept = jest.fn(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        settleAccept = ok => (ok ? resolve() : reject(new Error('refused')));
+      }),
+  );
+  let settleDecline!: () => void;
+  const decline = jest.fn(() => new Promise<void>(resolve => (settleDecline = resolve)));
+  const ceremony = {
+    offer: { offererUserId: OTHER_DEVICE_ID, acceptorClass: 'phone' },
+    code: '123451234512345123451234512345',
+    accept,
+    decline,
+  } as unknown as linking.AcceptorCeremony;
+  spies.push(jest.spyOn(linking.AcceptorCeremony, 'open').mockResolvedValue(ceremony));
+  return {
+    accept,
+    decline,
+    lands: async (): Promise<void> => {
+      await ReactTestRenderer.act(async () => {
+        for (const listener of [...listeners]) listener();
+        await settle();
+      });
+      expect(currentRoute()).toBe('linkConfirm');
+    },
+    answerAccept: async (ok: boolean): Promise<void> => {
+      await ReactTestRenderer.act(async () => {
+        settleAccept(ok);
+        await settle();
+      });
+    },
+    answerDecline: async (): Promise<void> => {
+      await ReactTestRenderer.act(async () => {
+        settleDecline();
+        await settle();
+      });
+    },
+    restore: () => spies.forEach(spy => spy.mockRestore()),
+  };
+}
+
+/** What a running answer must leave alone: no chevron, Android's Back taken
+ * and the swipe settled back, the confirmation still on glass. */
+async function expectNoBackMoves(
+  tree: ReactTestRenderer.ReactTestRenderer,
+  back: () => Promise<boolean>,
+): Promise<void> {
+  expect(
+    tree.root.findAll(
+      n => n.props.testID === 'link-confirm-back' && typeof n.props.onPress === 'function',
+    ),
+  ).toHaveLength(0);
+  expect(await back()).toBe(true);
+  expect(currentRoute()).toBe('linkConfirm');
+  let swiped!: boolean;
+  await ReactTestRenderer.act(async () => {
+    swiped = routeTransition(tree).props.onGoBack();
+    await settle();
+  });
+  expect(swiped).toBe(false);
+  expect(currentRoute()).toBe('linkConfirm');
+}
+
+test('while “They don’t match” runs no Back moves the link confirmation, and when it answers the confirmation closes to the tab it opened over', async () => {
+  const request = linkRequestWithHeldAnswers();
+  const { tree, back, done } = await renderWithHardwareBack();
+  try {
+    await ReactTestRenderer.act(async () => {
+      renderedTabBar(tree).props.onSelect('calls');
+    });
+    await request.lands();
+    await pressControl(tree, 'link-decline');
+    expect(request.decline).toHaveBeenCalledTimes(1);
+    // The action itself is off while its answer runs.
+    const declineAction = tree.root.findAll(
+      n => n.props.testID === 'link-decline' && typeof n.type === 'string',
+    )[0]!;
+    expect(declineAction.props.accessibilityState).toEqual({ disabled: true });
+    await pressControl(tree, 'link-decline');
+    expect(request.decline).toHaveBeenCalledTimes(1);
+
+    await expectNoBackMoves(tree, back);
+
+    await request.answerDecline();
+    expect(currentRoute()).toBe('calls');
+  } finally {
+    done();
+    request.restore();
+  }
+});
+
+test('while “The codes match — link” runs no Back moves the link confirmation, and when it answers the result shows as before', async () => {
+  const request = linkRequestWithHeldAnswers();
+  const { tree, back, done } = await renderWithHardwareBack();
+  try {
+    await request.lands();
+    await pressControl(tree, 'link-accept');
+    expect(request.accept).toHaveBeenCalledTimes(1);
+
+    await expectNoBackMoves(tree, back);
+
+    await request.answerAccept(true);
+    expect(tree.root.findAll(n => n.props.testID === 'link-confirm-done').length).toBeGreaterThan(0);
+    expect(await back()).toBe(true);
+    expect(currentRoute()).toBe('chats');
+  } finally {
+    done();
+    request.restore();
+  }
+});
+
+test('after an accept that failed, the link confirmation’s Back works again', async () => {
+  const request = linkRequestWithHeldAnswers();
+  const { tree, back, done } = await renderWithHardwareBack();
+  try {
+    await request.lands();
+    await pressControl(tree, 'link-accept');
+    await request.answerAccept(false);
+    expect(
+      tree.root.findAll(
+        n => n.props.testID === 'link-confirm-back' && typeof n.props.onPress === 'function',
+      ).length,
+    ).toBeGreaterThan(0);
+    let swiped!: boolean;
+    await ReactTestRenderer.act(async () => {
+      swiped = routeTransition(tree).props.onGoBack();
+      await settle();
+    });
+    expect(swiped).toBe(true);
+    expect(currentRoute()).toBe('chats');
+
+    await request.lands();
+    await pressControl(tree, 'link-accept');
+    await request.answerAccept(false);
+    expect(await back()).toBe(true);
+    expect(currentRoute()).toBe('chats');
+  } finally {
+    done();
+    request.restore();
   }
 });

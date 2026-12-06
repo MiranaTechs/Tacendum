@@ -11,6 +11,11 @@ export const ID_LENGTH = 26;
 /** The canonical alphabet — Crockford base32 omits I, L, O and U. */
 const CANON = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 
+/** The exact spelling of an issued ID, without transcription or grouping. */
+export function isCanonicalId(raw: string): boolean {
+  return /^[0-7]/.test(raw) && CANON.test(raw);
+}
+
 /** Everything outside the canonical alphabet, once folded. */
 const NOT_IN_ALPHABET = /[^0-9A-HJKMNP-TV-Z]/g;
 
@@ -19,11 +24,8 @@ const SEPARATORS = /[\s\-_.,:;/|()[\]]/g;
 
 /**
  * Anything shaped like a URI: a scheme, then a colon. `WIFI:`, `https:`,
- * `mailto:`, `otpauth:`. ONE definition, shared by the QR import path
- * (`qr.ts`, where it runs before `extractId` ever sees the payload) and the
- * paste path below — an id that only appears inside a URI is a link slug or
- * a Wi-Fi password, not an address, and a second regex written for the
- * second path is how the two would drift apart.
+ * `mailto:`, `otpauth:`. An ID inside a URI is a link slug or a Wi-Fi
+ * password, not a Tacendum address.
  *
  * Always tested on the RAW token, never a folded one: `fold` maps O→0, and
  * `otpauth:` folded starts with a digit and stops looking like a scheme.
@@ -32,9 +34,8 @@ export const URI_SHAPED = /^[a-z][a-z0-9+.-]*:/i;
 
 /**
  * Normalise the confusable characters. Crockford base32 omits I, L, O and U
- * precisely because people mistake them for 1, 1, 0 and V, so mapping them is
- * the standard decode rule and a strict widening: a correctly transcribed id
- * contains none of them, so nothing valid changes meaning.
+ * from its alphabet. Fold I and L to 1 and O to 0 without changing an
+ * already valid ID. U stays as typed so it can be reported.
  */
 export const fold = (s: string) =>
   s.toUpperCase().replace(/O/g, '0').replace(/[IL]/g, '1');
@@ -47,10 +48,8 @@ function compact(raw: string): string {
 }
 
 /**
- * The id inside whatever was typed or pasted, or null when there isn't one.
- * Accepts an id sitting in the middle of a sentence (people paste "My
- * Tacendum ID is …") and an id broken into readable groups by spaces, dashes
- * or newlines.
+ * Find an ID-shaped run for QR encoding or link detection. Text entry uses
+ * readTextIds to validate the complete candidate before offering an action.
  */
 export function extractId(raw: string): string | null {
   const folded = fold(raw);
@@ -64,7 +63,7 @@ export function extractId(raw: string): string | null {
 export type IdProblem = 'short' | 'long' | 'u' | 'chars';
 
 /**
- * What is wrong with an id that `extractId` refused, or null when nothing is.
+ * What is wrong with an issued ID attempt, or null when nothing is.
  *
  * `U` is reported rather than folded to V: it is the one confusable character
  * where guessing would silently produce a DIFFERENT valid id, and addressing
@@ -75,7 +74,7 @@ export function idProblem(raw: string): IdProblem | null {
   if (candidate.includes('U')) return 'u';
   if (candidate.length < ID_LENGTH) return 'short';
   if (candidate.length > ID_LENGTH) return 'long';
-  if (!CANON.test(candidate)) return 'chars';
+  if (!isCanonicalId(candidate)) return 'chars';
   return null;
 }
 
@@ -108,18 +107,11 @@ export function idAttempt(raw: string): string {
 /**
  * The text a share sheet sends, on every surface that shares an id.
  *
- * Three lines, the id ALONE on the second: no sentence around it, no
- * punctuation touching it. The field report was that "My Tacendum ID is
- * <26 characters>. Add me…" arrived as something the recipient had to
- * hand-edit on a phone; a line of its own is what a long-press selects whole,
- * and what `idsInPastedText` reads back as exactly one id.
- *
- * No scheme, no link, no URL-ified id — the pinned guardrail. A URL would put
- * the id where browsers open, log and sync it, and would make every Tacendum
- * message look like a link worth tapping.
+ * The bare ID has its own line so the recipient can copy it on its own or
+ * paste the whole message. It is not a link.
  */
 export function shareIdMessage(id: string): string {
-  return `My Tacendum ID:\n${id}\nAdd me in Tacendum → Open a room.`;
+  return `My Tacendum ID\n${id}\nIn Tacendum, tap New chat and paste this ID to message me.`;
 }
 
 export interface PastedIds {
@@ -132,43 +124,101 @@ export interface PastedIds {
   inUriOnly: boolean;
 }
 
-/**
- * The ids inside whatever a person pasted. The rules are the QR import
- * path's (`qr.ts` `idFromPayloads`), applied per whitespace token:
- *
- *  - a URI-shaped token is dropped before `extractId` sees it, because
- *    `extractId` finds a 26-character run ANYWHERE and a link or a Wi-Fi
- *    password can contain one by accident — and a false id addresses a
- *    real stranger;
- *  - every other token is asked for an id; a sentence's worth of words
- *    yields nothing, an id with a comma stuck to it yields the id;
- *  - if no token held one, the tokens together are tried once, so an id
- *    spaced into fours still reads;
- *  - the result is the DISTINCT set: the caller fills the field with one,
- *    and refuses to guess between two.
- *
- * Nothing here reads the clipboard. The caller detects a paste from the
- * shape of the change and hands over the field's new text.
- */
-export function idsInPastedText(raw: string): PastedIds {
-  const tokens = raw.split(/\s+/).filter(token => token !== '');
-  const plain: string[] = [];
-  let inUri = false;
-  for (const token of tokens) {
-    if (URI_SHAPED.test(token)) {
-      if (extractId(token) !== null) inUri = true;
-    } else {
-      plain.push(token);
+type KnownIds = Pick<ReadonlySet<string>, 'has'>;
+
+function unwrap(raw: string): string {
+  return raw.replace(/^[<(["']+|[>)\]"'!?]+$/g, '');
+}
+
+function readTextId(raw: string, knownIds?: KnownIds): string | null {
+  const text = unwrap(raw);
+  const whole = (value: string) => {
+    const id = compact(value);
+    if (!CANON.test(id)) return null;
+    // A leading O, I or L can be transcribed as a digit, but an unknown
+    // string of letters alone is a name, not an address.
+    return knownIds?.has(id) || (isCanonicalId(id) && /[0-9]/.test(value)) ? id : null;
+  };
+  return whole(text) ?? (/^id[-_]/i.test(text) ? whole(text.slice(3)) : null);
+}
+
+function readTextSegment(parts: readonly string[], knownIds: KnownIds | undefined, ids: Set<string>) {
+  const whole = readTextId(parts.join(' '), knownIds);
+  if (whole !== null) {
+    ids.add(whole);
+    return;
+  }
+  const pieces = parts.filter(part => compact(part) !== '');
+  const tokens = pieces.map(part => readTextId(part, knownIds));
+  if (!tokens.some(id => id !== null)) return;
+
+  for (let i = 0; i < pieces.length; i += 1) {
+    const token = tokens[i];
+    if (token) {
+      ids.add(token);
+      continue;
+    }
+    // Look for a grouped candidate beside the whole tokens so we do not
+    // silently pick one when the text gives more than one address.
+    let grouped = '';
+    for (let j = i; j < pieces.length && !tokens[j]; j += 1) {
+      grouped += (j === i ? '' : ' ') + pieces[j];
+      const count = compact(unwrap(grouped)).length;
+      if (count > ID_LENGTH) break;
+      if (count === ID_LENGTH) {
+        const id = readTextId(grouped, knownIds);
+        if (id !== null) ids.add(id);
+        break;
+      }
     }
   }
-  const ids: string[] = [];
-  for (const token of plain) {
-    const id = extractId(token);
-    if (id !== null && !ids.includes(id)) ids.push(id);
+}
+
+/** Read complete tokens or a grouped ID. Null parts mark boundaries such as
+ * links and email addresses that must not be joined to make an ID. */
+export function readTextIds(parts: readonly (string | null)[], knownIds?: KnownIds): string[] {
+  const ids = new Set<string>();
+  let segment: string[] = [];
+  for (const part of parts) {
+    if (part !== null) {
+      segment.push(part);
+    } else if (segment.length > 0) {
+      readTextSegment(segment, knownIds, ids);
+      segment = [];
+    }
   }
-  if (ids.length === 0) {
-    const spaced = extractId(plain.join(' '));
-    if (spaced !== null) ids.push(spaced);
-  }
+  if (segment.length > 0) readTextSegment(segment, knownIds, ids);
+  return [...ids];
+}
+
+/** Whether a token carries a URI, including between brackets or quotes. */
+export function hasScheme(token: string, mailto: boolean): boolean {
+  if (/[a-z][a-z0-9+.-]*:\/\//i.test(token)) return true;
+  return token
+    .split(/[<>()[\]{}"'\x60]+/)
+    .some(piece => URI_SHAPED.test(piece) && (mailto || !/^mailto:/i.test(piece)));
+}
+
+/** A path needs no scheme, and a hostname can contain an ID as a label. */
+export function hasSchemelessAddress(token: string): boolean {
+  return /[\\/]/.test(token) ||
+    (!token.includes('@') && /[a-z0-9]\.[a-z0-9]/i.test(token) && extractId(token) !== null);
+}
+
+/** Read the distinct, complete IDs outside links and other address types. */
+export function idsInPastedText(raw: string, knownIds?: KnownIds): PastedIds {
+  let inUri = false;
+  const parts = raw.split(/\s+/).filter(Boolean).map(token => {
+    if (hasSchemelessAddress(token)) {
+      inUri = true;
+      return null;
+    }
+    if (hasScheme(token, true)) {
+      if (extractId(token) !== null) inUri = true;
+      return null;
+    }
+    return token.includes('@') ? null : token;
+  });
+  const ids = readTextIds(parts, knownIds);
   return { ids, inUriOnly: ids.length === 0 && inUri };
 }

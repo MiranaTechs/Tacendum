@@ -112,7 +112,7 @@ async function hardwareBack(): Promise<boolean> {
   return consumed;
 }
 
-test('the Settings home is six accessible category rows, without mounted detail controls', async () => {
+test('the Settings home holds the six category rows, without mounted detail controls', async () => {
   const tree = await render();
 
   expect(
@@ -120,8 +120,8 @@ test('the Settings home is six accessible category rows, without mounted detail 
   ).toEqual(Array(6).fill('button'));
   expect(has(tree, 'settings-category-writing')).toBe(false);
   expect(copy(tree)).not.toContain('Writing assistant');
-  expect(copy(tree)).toContain('Privacy & security');
-  expect(copy(tree)).toContain('Rooms & calls');
+  expect(copy(tree)).toContain('Privacy and security');
+  expect(copy(tree)).toContain('Chats and calls');
   expect(
     button(tree, 'settings-category-account').props.accessibilityHint,
   ).toMatch(/email|username/i);
@@ -130,10 +130,25 @@ test('the Settings home is six accessible category rows, without mounted detail 
   expect(has(tree, 'settings-preview-full')).toBe(false);
 });
 
-test('"Old AI connections" is a category only while something is left, placed above About', async () => {
+/** The pressable rows and controls on screen, in reading order, one id each. */
+function controls(tree: ReactTestRenderer.ReactTestRenderer): string[] {
+  return tree.root
+    .findAll(
+      n =>
+        typeof n.props.testID === 'string' &&
+        typeof n.props.onPress === 'function' &&
+        n.props.accessibilityRole === 'button',
+    )
+    .map(n => n.props.testID as string)
+    // A testID reaches the composite and its host nodes; one per row.
+    .filter((id, i, all) => all.indexOf(id) === i);
+}
+
+test('"Old AI connections" is the last row of Privacy and security while something is left, with its line, and Back returns there', async () => {
   const left = jest.spyOn(legacyAgents, 'hasLeftovers').mockResolvedValue(false);
   const without = await render();
   await ReactTestRenderer.act(async () => {});
+  await press(without, 'settings-category-privacy');
   expect(has(without, 'settings-category-agents')).toBe(false);
   expect(copy(without)).not.toContain('Old AI connections');
   await ReactTestRenderer.act(async () => without.unmount());
@@ -146,24 +161,60 @@ test('"Old AI connections" is a category only while something is left, placed ab
   });
   const tree = await render();
   await ReactTestRenderer.act(async () => {});
-  const order = tree.root
-    .findAll(
-      n =>
-        typeof n.props.testID === 'string' &&
-        n.props.testID.startsWith('settings-category-') &&
-        n.props.accessibilityRole === 'button',
-    )
-    .map(n => n.props.testID as string)
-    // A testID reaches the composite and its host nodes; one per row.
-    .filter((id, i, all) => all.indexOf(id) === i);
-  expect(order).toEqual([...CATEGORY_IDS.slice(0, -1), 'settings-category-agents', 'settings-category-about']);
+  // Not on the root…
+  expect(controls(tree).filter(id => id.startsWith('settings-category-'))).toEqual([
+    ...CATEGORY_IDS,
+  ]);
+
+  // …but last in Privacy and security, with its own line under it.
+  await press(tree, 'settings-category-privacy');
+  expect(controls(tree).at(-1)).toBe('settings-category-agents');
   expect(button(tree, 'settings-category-agents').props.accessibilityHint).toBe(
+    'Machines, sharing and saved prompts from earlier versions',
+  );
+  expect(copy(tree)).toContain(
     'Machines, sharing and saved prompts from earlier versions',
   );
 
   await press(tree, 'settings-category-agents');
   expect(has(tree, 'legacy-agents')).toBe(true);
   expect(copy(tree)).toContain('Tacendum no longer works with AI agents. Disconnect what earlier versions set up.');
+  expect(button(tree, 'settings-back').props.accessibilityLabel).toBe(
+    'Back to Privacy and security',
+  );
+
+  // The header's Back and the system's both return to Privacy and security,
+  // and from there to the root.
+  await press(tree, 'settings-back');
+  expect(has(tree, 'legacy-agents')).toBe(false);
+  expect(has(tree, 'settings-category-agents')).toBe(true);
+  expect(has(tree, 'settings-lock-enable')).toBe(true);
+  await press(tree, 'settings-category-agents');
+  expect(await hardwareBack()).toBe(true);
+  expect(has(tree, 'settings-lock-enable')).toBe(true);
+  expect(await hardwareBack()).toBe(true);
+  expect(has(tree, 'settings-category-privacy')).toBe(true);
+});
+
+test('"Old AI connections" reads the same in a duress session, in the same place', async () => {
+  jest.spyOn(legacyAgents, 'hasLeftovers').mockResolvedValue(true);
+  const real = await render();
+  await ReactTestRenderer.act(async () => {});
+  await press(real, 'settings-category-privacy');
+  const realRow = button(real, 'settings-category-agents').props;
+  const realOrder = controls(real);
+  await ReactTestRenderer.act(async () => real.unmount());
+
+  session.setMode('duress');
+  const coerced = await render();
+  await ReactTestRenderer.act(async () => {});
+  await press(coerced, 'settings-category-privacy');
+  const decoyRow = button(coerced, 'settings-category-agents').props;
+  expect(controls(coerced)).toEqual(realOrder);
+  expect([decoyRow.accessibilityLabel, decoyRow.accessibilityHint]).toEqual([
+    realRow.accessibilityLabel,
+    realRow.accessibilityHint,
+  ]);
 });
 
 test('a category mounts only its controls and header back returns through home', async () => {
@@ -173,7 +224,7 @@ test('a category mounts only its controls and header back returns through home',
 
   await press(tree, 'settings-category-privacy');
   expect(has(tree, 'settings-lock-enable')).toBe(true);
-  expect(has(tree, 'settings-screensec-on')).toBe(true);
+  expect(has(tree, 'settings-screensec-switch')).toBe(true);
   expect(has(tree, 'settings-account-email')).toBe(false);
   expect(onSectionChange).toHaveBeenLastCalledWith('privacy');
 
@@ -185,6 +236,32 @@ test('a category mounts only its controls and header back returns through home',
 
   await press(tree, 'settings-back');
   expect(onBack).toHaveBeenCalledTimes(1);
+});
+
+test('as the home tab (no onBack) the root shows the tab title and no Back; a section still returns to it', async () => {
+  const onSectionChange = jest.fn();
+  const tree = await render({ onBack: undefined, onSectionChange });
+
+  expect(has(tree, 'settings-back')).toBe(false);
+  expect(has(tree, 'settings-home-header')).toBe(true);
+  // Android's Back at the root is not Settings' to answer: it yields, and
+  // the router hands it to the system as it does on every home tab.
+  expect(await hardwareBack()).toBe(false);
+
+  await press(tree, 'settings-category-privacy');
+  expect(has(tree, 'settings-home-header')).toBe(false);
+  expect(button(tree, 'settings-back').props.accessibilityLabel).toBe(
+    'Back to Settings',
+  );
+  await press(tree, 'settings-back');
+  expect(has(tree, 'settings-category-privacy')).toBe(true);
+  expect(has(tree, 'settings-back')).toBe(false);
+  expect(onSectionChange).toHaveBeenLastCalledWith(null);
+
+  await press(tree, 'settings-category-about');
+  expect(await hardwareBack()).toBe(true);
+  expect(has(tree, 'settings-category-about')).toBe(true);
+  expect(has(tree, 'settings-back')).toBe(false);
 });
 
 test('App Lock returns to Privacy, and Privacy returns home', async () => {
@@ -248,9 +325,9 @@ test('a failed App Lock status read keeps independent privacy controls available
   await press(tree, 'settings-category-privacy');
   expect(has(tree, 'settings-lock-status-error')).toBe(true);
   expect(has(tree, 'settings-lock-status-retry')).toBe(true);
-  expect(has(tree, 'settings-fieldmode-on')).toBe(false);
+  expect(has(tree, 'settings-fieldmode-switch')).toBe(false);
   expect(has(tree, 'settings-lock-enable')).toBe(false);
-  expect(has(tree, 'settings-screensec-on')).toBe(true);
+  expect(has(tree, 'settings-screensec-switch')).toBe(true);
   expect(has(tree, 'settings-shot-info')).toBe(true);
   expect(has(tree, 'settings-links-info')).toBe(true);
   expect(has(tree, 'settings-loss')).toBe(true);
@@ -259,7 +336,7 @@ test('a failed App Lock status read keeps independent privacy controls available
   expect(status).toHaveBeenCalledTimes(2);
   expect(has(tree, 'settings-lock-status-error')).toBe(false);
   expect(has(tree, 'settings-lock-enable')).toBe(true);
-  expect(has(tree, 'settings-fieldmode-off')).toBe(true);
+  expect(has(tree, 'settings-fieldmode-switch')).toBe(true);
 });
 
 test('an initial Account section explains verification and deletion outcomes', async () => {
@@ -270,7 +347,7 @@ test('an initial Account section explains verification and deletion outcomes', a
   // needs a verified email and what needs none, and never reads as a setup
   // step still owed — not even on a sibling device that holds no row.
   expect(words).toMatch(
-    /Usernames and username search need a verified email.*Rooms and calls by Tacendum ID or QR code need none/,
+    /Usernames and username search need a verified email.*Chats and calls by Tacendum ID or QR code need none/,
   );
   expect(words).not.toContain('Verify an email address to');
   expect(words).toContain('Tacendum ID or QR code');

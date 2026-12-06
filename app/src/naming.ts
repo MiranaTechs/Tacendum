@@ -1,10 +1,12 @@
 import * as db from './db';
+import { syncDecoyProfile } from './decoy';
 import { messaging } from './messaging';
 import { sanitizeDisplayName } from './person';
 
 /**
- * The naming moment — the module half, shared by the
- * post-registration step (NamingScreen) and the chat list's one-time nudge.
+ * The display name — the module half, shared by the set-up screen's name
+ * field (saved right after the account is created) and the chat list's
+ * one-time nudge.
  *
  * Closes a gap (registration mints `displayName ''`, `profileVersion 0`, and
  * nothing ever prompted) WITHOUT a new layer: the name rides the existing
@@ -59,7 +61,8 @@ export function isNamingSettled(): Promise<boolean> {
   return db.getNamingSettled();
 }
 
-/** "Not now": nothing minted, nothing shared — only the answer is kept. */
+/** "Not now", or a name left empty at set-up: nothing minted, nothing
+ * shared — only the answer is kept. */
 export async function skipNaming(): Promise<void> {
   await db.setNamingSettled();
 }
@@ -84,5 +87,49 @@ export async function submitName(
     avatarB64: profile.avatarB64,
   });
   await db.setNamingSettled();
+  return saved;
+}
+
+/**
+ * The name and photo chosen on the set-up screen, saved as the profile of the
+ * account set-up just created.
+ *
+ * With nothing chosen, only the answer is kept, exactly as "Not now" keeps
+ * it, so the list's naming reminder is settled. With a name, a photo or both,
+ * the card's fields, its new version and the settled reminder are written in
+ * one transaction (`db.saveSetUpProfileCard`): stored together or not at
+ * all, so a failure leaves the profile and the reminder exactly as they were
+ * and the caller can say so and try again. A name left empty keeps the name
+ * the row already has. `owned` is asked inside that transaction before
+ * anything is written. Local only: the card reaches the people this account
+ * chats with lazily, through the existing profile-card machinery, and the
+ * decoy's copy of the profile follows as it does for any saved card.
+ *
+ * Rejects when nothing was saved, including when the saved profile cannot be
+ * read back: a failure is never handed on as a saved profile.
+ */
+export async function saveSetUpProfile(
+  profile: db.ProfileRow,
+  rawName: string,
+  photoB64: string,
+  owned: () => boolean = () => true,
+): Promise<db.ProfileRow> {
+  const displayName = normalizeName(rawName);
+  if (displayName === '' && photoB64 === '') {
+    await skipNaming();
+    return profile;
+  }
+  const saved = await db.saveSetUpProfileCard(
+    {
+      displayName: displayName !== '' ? displayName : profile.displayName,
+      about: profile.about,
+      avatarB64: photoB64 !== '' ? photoB64 : profile.avatarB64,
+      // Strictly increasing, as every card version must be: newest wins.
+      version: Math.max(Date.now(), profile.profileVersion + 1),
+    },
+    owned,
+  );
+  if (!saved) throw new Error('profile_not_saved');
+  void syncDecoyProfile().catch(() => undefined);
   return saved;
 }

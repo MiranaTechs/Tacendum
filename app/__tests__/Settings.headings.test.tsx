@@ -1,22 +1,21 @@
 /**
  * The Settings detail sections remain rotor stops.
  *
- * `RuledLabel` renders a plain row, so every section label on the longest
- * scroll in the app was invisible to the VoiceOver rotor's Headings
- * navigator: reaching APPEARANCE meant swiping past every row above it.
- * The component has an opt-in `heading` prop; this screen is the
- * first owner to pass it. The category home is a set of buttons. Details
- * with multiple sections expose only the section headings that belong to
- * them; a single-section detail already has its ScreenHeader title.
+ * Each section's name is a small label at the left above its group, and it
+ * is offered to the VoiceOver rotor's Headings navigator, so reaching a
+ * later section does not mean swiping past every row above it. The
+ * category home is a set of buttons. Details with multiple sections expose
+ * only the section headings that belong to them; a single-section detail
+ * already has its ScreenHeader title.
  *
- * OPT-IN IS THE POINT. The same component draws the thread's date dividers
- * and Register's consent labels, where a heading per day would flood the
- * rotor the prop exists to make useful — so this suite asserts the exact
- * SET of headings, not merely that some exist. An unrelated row claiming
- * this role would be a regression, and so would a missing section.
+ * This suite asserts the exact SET of headings, not merely that some
+ * exist. An unrelated row claiming this role would be a regression, and so
+ * would a missing section.
  */
 import React from 'react';
+import { StyleSheet } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
+import { FIELD_MODE_COPY } from '../src/fieldModeCopy';
 import * as lock from '../src/lock';
 import { SettingsScreen } from '../src/screens/SettingsScreen';
 import { session } from '../src/session';
@@ -64,9 +63,9 @@ function textOf(node: unknown): string[] {
   return (n.children ?? []).flatMap(textOf);
 }
 
-/** Every node the rotor would offer as a heading, by the label it reads. */
-function headings(): string[] {
-  const out: string[] = [];
+/** Every node the rotor would offer as a heading. */
+function headingNodes(): Rendered[] {
+  const out: Rendered[] = [];
   const walk = (node: unknown): void => {
     if (node === null || typeof node !== 'object') return;
     const n = node as Rendered;
@@ -74,7 +73,7 @@ function headings(): string[] {
       n.props?.accessibilityRole === 'header' &&
       n.props?.accessible === true
     ) {
-      out.push(textOf(n).join(' '));
+      out.push(n);
     }
     for (const child of n.children ?? []) walk(child);
   };
@@ -82,10 +81,17 @@ function headings(): string[] {
   return out;
 }
 
+/** Every node the rotor would offer as a heading, by the label it reads. */
+function headings(): string[] {
+  return headingNodes().map(n => textOf(n).join(' '));
+}
+
 const CATEGORY_SECTIONS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['settings-category-account', []],
-  ['settings-category-privacy', ['FIELD MODE', 'APP LOCK', 'SCREEN']],
-  ['settings-category-chats', ['ROOMS', 'CALLS']],
+  // Sentence case: no all-capitals labels. The Field Mode heading comes
+  // from its own copy deck.
+  ['settings-category-privacy', [FIELD_MODE_COPY.sectionLabel, 'App Lock', 'Screen']],
+  ['settings-category-chats', ['Chats', 'Calls']],
   ['settings-category-notifications', []],
   ['settings-category-appearance', []],
   ['settings-category-about', []],
@@ -103,12 +109,33 @@ afterEach(async () => {
 });
 
 test('each category detail exposes its exact rotor headings in reading order', async () => {
+  expect(FIELD_MODE_COPY.sectionLabel).toBe('Field Mode');
   await lock.setup('123456');
   await render();
 
   for (const [category, sections] of CATEGORY_SECTIONS) {
     await press(category);
     expect(headings()).toEqual(sections);
+    await press('settings-back');
+  }
+});
+
+test('a section heading is a small label at the left above its group, with no rule beside it', async () => {
+  await lock.setup('123456');
+  await render();
+
+  for (const [category, sections] of CATEGORY_SECTIONS) {
+    await press(category);
+    const nodes = headingNodes();
+    // The heading is the label itself: a Text, not a row that centres the
+    // label between two rules.
+    expect(nodes.map(n => n.type)).toEqual(sections.map(() => 'Text'));
+    for (const node of nodes) {
+      const style = StyleSheet.flatten(node.props!.style as never) as {
+        textAlign?: string;
+      };
+      expect(style.textAlign ?? 'auto').not.toBe('center');
+    }
     await press('settings-back');
   }
 });

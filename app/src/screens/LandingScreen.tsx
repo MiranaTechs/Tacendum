@@ -1,7 +1,8 @@
 import React from 'react';
 import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useTheme } from '../theme';
-import { BrandLockup } from '../ui/BrandMark';
+import { BrandMark } from '../ui/BrandMark';
+import { Icon } from '../ui/Icon';
 import { PrimaryButton, TextAction } from '../ui/primitives';
 import { UPDATE_COPY } from '../updateGateCopy';
 import { usePaneWidth } from '../windowClass';
@@ -27,20 +28,21 @@ interface Props {
 }
 
 /**
- * The promise that separates Tacendum from every messenger already on the
- * phone, said once. It belongs here rather than at the phone field: by the
- * time someone is asked for their number, the assumption that it will be used
- * to build a contact graph has already been made.
- *
- * This was three boxed claims. Three stacked panels read as a form to fill in
- * rather than a welcome, and two of them repeated the line above.
+ * What Tacendum is, then the one difference a person notices first. The
+ * rest of what it does not do belongs to the set-up screen and the store
+ * page, where there is room to say it properly.
  */
-const PROMISE = 'No feed. No directory. No contacts uploaded.';
+const TAGLINE = 'Private messages and calls. No phone number needed.';
 
 /**
- * Pre-auth welcome. The wordmark and the Quiet Room carry the whole identity
- * here — the site's ambient glyph field is deliberately absent, so the first
- * screen is already as quiet as the product it promises.
+ * Pre-auth welcome: the mark, the name, one line, and the two doors. Nothing
+ * on this screen asks the system for anything; on a device with no account
+ * the notification question waits for the create press on the set-up
+ * screen.
+ *
+ * The welcome stands in the upper middle of the screen; the button, the
+ * recovery action and the encryption note stand together at the bottom,
+ * within the gutters, where a thumb reaches them.
  */
 export function LandingScreen({
   onGetStarted,
@@ -69,22 +71,24 @@ export function LandingScreen({
         bounces={false}
       >
         <View style={styles.hero}>
-          {/* Sized by the wordmark; the lockup is a fixed-width object, so it
-              steps down where the gutters leave it no room. */}
-          <BrandLockup size={width <= t.layout.narrowWidth ? 30 : 36} animate />
-          <Text style={[t.type.body, styles.blurb, { color: t.color.inkBody }]}>
-            {/* A no-break space ties the last word to the one before it,
-                so it never sits alone on a line at any width or text size. */}
-            {'Message the people who matter — one room at a\u00A0time.'}
-          </Text>
+          <BrandMark size={width <= t.layout.narrowWidth ? 26 : 30} animate />
+          {/* The name, said as the screen's header: the mark above it is
+              hidden from the screen reader and only shapes it. */}
           <Text
-            style={[
-              t.type.compactBody,
-              styles.promise,
-              { color: t.color.inkMuted },
-            ]}
+            accessibilityRole="header"
+            accessibilityLabel="Tacendum"
+            // One word, so one line at every text size: it grows to a limit,
+            // then shrinks to fit rather than breaking inside the word.
+            maxFontSizeMultiplier={1.3}
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.7}
+            style={[t.type.brandHero, styles.name, { color: t.color.inkStrong }]}
           >
-            {PROMISE}
+            Tacendum
+          </Text>
+          <Text style={[t.type.body, styles.blurb, { color: t.color.inkMuted }]}>
+            {TAGLINE}
           </Text>
         </View>
 
@@ -109,15 +113,20 @@ export function LandingScreen({
           />
         </View>
 
-        <Text
-          style={[
-            t.type.compactBody,
-            styles.footer,
-            { color: t.color.inkMuted },
-          ]}
-        >
-          End-to-end encrypted.
-        </Text>
+        <View style={styles.footer}>
+          {/* Sized to the note's own type, so the lock stands as tall as
+              the words beside it and grows with them. */}
+          <Icon
+            name="lock-closed"
+            size={t.type.compactBody.fontSize}
+            color={t.color.inkMuted}
+            allowFontScaling
+            testID="landing-e2ee-icon"
+          />
+          <Text style={[t.type.compactBody, styles.footerText, { color: t.color.inkMuted }]}>
+            End-to-end encrypted
+          </Text>
+        </View>
       </ScrollView>
     </View>
   );
@@ -130,7 +139,7 @@ const styles = StyleSheet.create({
     flexGrow: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingBottom: 18,
+    paddingBottom: 16,
   },
   // Keep the welcome together on a tablet and preserve its intrinsic height
   // when larger accessibility text needs the ScrollView to grow.
@@ -142,11 +151,17 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingVertical: 64,
   },
-  blurb: { marginTop: 32, maxWidth: 330, textAlign: 'center' },
-  promise: { marginTop: 18, maxWidth: 330, textAlign: 'center' },
+  name: { marginTop: 24, alignSelf: 'stretch', textAlign: 'center' },
+  blurb: { marginTop: 8, maxWidth: 330, textAlign: 'center' },
   // A capped, stretched child starts at the left gutter on wide panes.
   // Explicit width plus center alignment keeps the action under the lockup.
   cta: { width: '100%', alignSelf: 'center', maxWidth: 342, marginTop: 24 },
   recover: { marginTop: 8, alignItems: 'center' },
-  footer: { marginTop: 24, textAlign: 'center' },
+  footer: {
+    marginTop: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  footerText: { marginLeft: 6 },
 });

@@ -7,34 +7,24 @@ import {
   Text,
   View,
 } from 'react-native';
+import { monogram } from '../../person';
 import { useTheme } from '../../theme';
 import { Avatar } from '../../ui/Avatar';
 import { InfoDisclosure } from '../../ui/InfoDisclosure';
 import { InlineError, PrimaryButton } from '../../ui/primitives';
+import * as recipes from '../../ui/recipes';
 
 /**
- * The person a Find answered, in place under Open a room's field.
- *
- * The card is labelled with what the person TYPED — never the account ID the
- * lookup resolved, which flows into the ordinary room-open path and never
- * reaches the glass. Its face is the shared Avatar, so it looks like every
- * other person in the app; the Avatar is lettered from that typed label
- * through `monogramOverride` and is handed no account ID, which this card
- * must never hold.
- *
- * When it appears it is announced (iOS: once per found person, so a failed
- * start re-rendering it says nothing twice; Android: the name line is a
- * polite live region), and screen-reader focus moves to the name line — not
- * the button — so "Is this really them?" is reached before Open room. The
- * Find button that held focus has just unmounted under the finger.
- *
- * A failure to open the room on this device stays here, under the button,
- * and the button then retries only that local start: a local failure is not
- * "could not reach Tacendum", and a retry must never spend another lookup.
+ * A matching account is labelled with the submitted address, never the
+ * resolved account ID. Read the result before the Message action, keeping
+ * local opening errors on this card without repeating the lookup.
  */
-
 export interface FoundCardProps {
   label: string;
+  /** The found person's account ID. Never drawn or spoken: it only picks the
+   * circle's colour pair, the pair their chat will wear. Left out, the circle
+   * takes the pair an empty ID picks. */
+  peerId?: string;
   devicesLine: string;
   existingLine: string | null;
   buttonLabel: string;
@@ -52,6 +42,7 @@ export interface FoundCardProps {
 
 export function FoundCard({
   label,
+  peerId = '',
   devicesLine,
   existingLine,
   buttonLabel,
@@ -74,22 +65,13 @@ export function FoundCard({
     if (tag != null) AccessibilityInfo.setAccessibilityFocus(tag);
   }, [announce, focusKey]);
 
-  const initial = label.trim().charAt(0).toUpperCase() || '?';
+  // Taken as every circle takes its initial, so an emoji or a letter outside
+  // the basic plane is drawn whole, never cut in half.
+  const initial = monogram(peerId, label) || '?';
   const whoLabel = [label, devicesLine, existingLine].filter(Boolean).join(', ');
 
   return (
-    <View
-      testID="discovery-result-card"
-      style={[
-        styles.card,
-        {
-          borderWidth: t.hairline,
-          borderColor: t.color.lineSoft,
-          borderRadius: t.radius.drawer,
-          backgroundColor: t.color.paperSheet,
-        },
-      ]}
-    >
+    <View testID="discovery-result-card" style={[recipes.card(t), styles.card]}>
       <View style={styles.row}>
         {/* The shared face, so the found person looks like every other
             person: its letter is geometry, frozen at every text size, and
@@ -103,10 +85,10 @@ export function FoundCard({
           importantForAccessibility="no-hide-descendants"
         >
           <Avatar
-            peerId=""
+            peerId={peerId}
             displayName={label}
             monogramOverride={initial}
-            size={40}
+            size={t.layout.avatar.person}
             monogramSize={t.type.sectionTitle.fontSize}
           />
         </View>
@@ -119,11 +101,11 @@ export function FoundCard({
           style={styles.who}
         >
           <Text style={[t.type.rowTitle, { color: t.color.inkStrong }]}>{label}</Text>
-          <Text style={[t.type.compactBody, styles.line, { color: t.color.inkMuted }]}>
+          <Text style={[t.type.secondary, styles.line, { color: t.color.inkMuted }]}>
             {devicesLine}
           </Text>
           {existingLine ? (
-            <Text style={[t.type.compactBody, styles.line, { color: t.color.inkBody }]}>
+            <Text style={[t.type.secondary, styles.line, { color: t.color.inkMuted }]}>
               {existingLine}
             </Text>
           ) : null}
@@ -152,10 +134,10 @@ export function FoundCard({
 }
 
 const styles = StyleSheet.create({
-  card: { marginTop: 12, padding: 16 },
+  card: { marginTop: 12 },
   row: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   who: { flex: 1 },
-  line: { marginTop: 1 },
+  line: { marginTop: 2 },
   info: { marginTop: 8 },
   start: { marginTop: 4 },
 });

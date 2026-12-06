@@ -209,21 +209,21 @@ test('a timer row is transparent to grouping: the neighbour keeps its clock', as
   });
 });
 
-test('a timer notice can be removed like any other row', async () => {
+test('the timer sentence has a screen reader action that removes just its notice', async () => {
   const tree = await renderThread();
-  const remove = tree.root.findAll(
-    n => n.props.testID === 'remove-01TIMERIN' && !!n.props.onPress,
-  )[0];
-  expect(remove).toBeTruthy();
-  await ReactTestRenderer.act(async () => {
-    remove.props.onPress();
-  });
+  const notice = tree.root.findByProps({ testID: 'timer-01TIMERIN-control' });
+  expect(notice.props.accessibilityRole).toBe('text');
+  expect(notice.props.accessibilityActions).toEqual([{ name: 'remove', label: 'Remove this notice' }]);
+  expect(tree.root.findAllByProps({ testID: 'remove-01TIMERIN' })).toHaveLength(0);
+
   const instance = sqlite.instances.get('tacendum.sqlite')!;
-  const deletes = instance.execute.mock.calls.filter(c =>
-    String(c[0]).includes('DELETE FROM messages'),
+  const deleted = () => instance.execute.mock.calls.some(([sql, params]) =>
+    String(sql).includes('DELETE FROM messages WHERE msgId') &&
+    params?.[0] === '01TIMERIN' && params?.[1] === 'in',
   );
-  expect(deletes.length).toBeGreaterThan(0);
-  await ReactTestRenderer.act(() => {
-    tree.unmount();
-  });
+  await ReactTestRenderer.act(() => notice.props.onAccessibilityAction({ nativeEvent: { actionName: 'unknown' } }));
+  expect(deleted()).toBe(false);
+  await ReactTestRenderer.act(() => notice.props.onAccessibilityAction({ nativeEvent: { actionName: 'remove' } }));
+  expect(deleted()).toBe(true);
+  await ReactTestRenderer.act(() => tree.unmount());
 });

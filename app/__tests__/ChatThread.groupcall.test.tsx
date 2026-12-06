@@ -413,3 +413,18 @@ describe('the 1:1 thread is untouched', () => {
     ).toBe('Call Kitchen');
   });
 });
+
+test.each([
+  [false, true, 'Messages and calls in this chat are end-to-end encrypted.'],
+  [false, false, 'Messages in this chat are end-to-end encrypted.'],
+  [true, true, 'Messages and calls in this group are end-to-end encrypted.'],
+  [true, false, 'Messages in this group are end-to-end encrypted.'],
+] as const)('the history notice describes the offered calls (group %s, calls %s)', async (room, calls, sentence) => {
+  installDb({ room, slots: roster(1).slots });
+  const tree = await renderThread(calls ? { onStartCall: jest.fn(), onStartRoomCall: jest.fn() } : {});
+  expect(has(tree, 'start-call-audio')).toBe(calls);
+  expect(tree.root.findAllByProps({ testID: 'thread-encryption-notice' })).not.toHaveLength(0);
+  expect(renderedText(tree)).toContain(sentence);
+  expect(renderedText(tree)).not.toContain('End-to-end encrypted');
+  await ReactTestRenderer.act(() => tree.unmount());
+});

@@ -505,7 +505,7 @@ describe('the find flow renders the TYPED number and never a ULID', () => {
     const rendered = JSON.stringify(tree.toJSON());
     // TYPED means typed (the landed rule, extended): the finder's own
     // formatting survives — normalization is the WIRE's concern.
-    expect(rendered).toContain('Open a room with +1 (555) 555-0100?');
+    expect(rendered).toContain('Message +1 (555) 555-0100?');
     expect(rendered).toContain('This account answers on 2 devices.');
     // THE PHASE'S CENTRAL ASSERTION: no 26-char ULID anywhere in the tree.
     expect(ULID_RE.test(rendered)).toBe(false);
@@ -676,13 +676,13 @@ describe('the finding-11 halves, on the real engine', () => {
     let rendered = JSON.stringify(tree.toJSON());
     // The per-class fact in plain words, on the toggle's own teaching copy…
     expect(rendered).toContain(
-      'does not make your email findable, and the other way round',
+      'You can change the setting for being found by email separately in Settings › Account.',
     );
     // …and the honest weakness at full sharpness beside it: the
     // RULED phrase, never the softened one, with the mechanism named.
     expect(rendered).toContain('never server-blindness');
     expect(rendered).toContain(
-      'only through that secret plus the strict limits on who may search and how often',
+      'The secret and the limits on who can search and how often make guessing harder.',
     );
     // The unlink confirm's keep verb comes FROM THE DECK on the glass (fix
     // pass): a hardcoded screen literal escaped the drift net.
@@ -855,7 +855,7 @@ describe('with PHONE_UI_ENABLED off, the phone surfaces render NOTHING', () => {
     const rendered = JSON.stringify(tree.toJSON());
     // The LANDED sentence, email-only clause included — the phone-aware
     // variant must not leak into a dark binary's scope copy.
-    expect(rendered).toContain('which devices are yours, and your findability by email.');
+    expect(rendered).toContain('which devices belong to your account and whether people can find you by your exact email.');
     expect(rendered.includes('email or phone number')).toBe(false);
     tree.unmount();
   });
@@ -878,7 +878,7 @@ describe('with PHONE_UI_ENABLED off, the phone surfaces render NOTHING', () => {
     // The scope commitments, unchanged in the widened sentence.
     expect(rendered).toContain('Recovery restores two things only');
     expect(rendered).toContain(
-      'which devices are yours, and your findability by the email or phone number linked to your account',
+      'which devices belong to your account and whether people can find you by your exact email or phone number',
     );
     expect(rendered).toContain('Your messages are not here');
     expect(rendered).toContain('a new safety number');
@@ -889,11 +889,13 @@ describe('with PHONE_UI_ENABLED off, the phone surfaces render NOTHING', () => {
 /* ── rule 3: registration stays identifier-free, structurally ──────── */
 
 describe('registration contains zero identifier fields (rule 3), pin ON or OFF', () => {
-  it('the register screen renders NO text input of any kind — with the phone pin ON', async () => {
+  it('the register screen renders NO identifier field — with the phone pin ON', async () => {
     const tree = await render(
       <RegisterScreen onBack={jest.fn()} onRegistered={jest.fn()} />,
     );
-    expect(tree.root.findAllByType(TextInput)).toHaveLength(0);
+    // The one input is the optional display name, never an identifier.
+    const inputs = tree.root.findAllByType(TextInput);
+    expect(inputs.map(input => input.props.testID)).toEqual(['register-name']);
     const rendered = JSON.stringify(tree.toJSON());
     expect(rendered.includes('email-address')).toBe(false);
     expect(rendered.includes('phone-pad')).toBe(false);
@@ -1000,10 +1002,10 @@ describe('phone recovery renders phone instructions and verbs', () => {
     const rendered = JSON.stringify(tree.toJSON());
     // The widened pause line — the cross-class cool-down said truly.
     expect(rendered).toContain(
-      'being findable by the email or phone number linked to your account pauses for 7 days',
+      'people can’t find you by the email or phone number linked to your account for 7 days',
     );
     // The email-only pause sentence must not render beside it.
-    expect(rendered.includes('being findable by email pauses')).toBe(false);
+    expect(rendered.includes('people can’t find you by email for 7 days')).toBe(false);
     // The three landed commitments survive by reference (one source).
     expect(rendered).toContain('Tacendum holds no copy of your messages');
     expect(rendered).toContain('A cancel always wins.');

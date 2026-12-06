@@ -11,22 +11,17 @@ import org.junit.Test
  * resolve the same stored value independently. If they disagree, the bar
  * frames the screen in the other palette. These cases are App.tsx's
  * resolution and appearance.ts's default, restated: "dark" is dark,
- * "system" follows the phone, and "light", "" (never stored) and anything
- * unrecognised are light.
+ * "light" is light, and "system", "" (never stored) and anything
+ * unrecognised follow the phone. The bar's ground then follows the stored
+ * colour theme: "green" takes the green grounds, and "blue", "" and
+ * anything unrecognised take the blue ones, appearance.ts's default.
  */
 class AppearanceNavigationBarTest {
 
   @Test
-  fun `light, never stored and unrecognised are light whatever the phone says`() {
-    for (choice in listOf("light", "", "blue", "Dark")) {
-      for (systemNight in listOf(false, true)) {
-        assertEquals(
-            "choice '$choice' with the phone at night=$systemNight",
-            false,
-            AppearancePrefsModule.drawsDark(choice, systemNight),
-        )
-      }
-    }
+  fun `light is light whatever the phone says`() {
+    assertEquals(false, AppearancePrefsModule.drawsDark("light", false))
+    assertEquals(false, AppearancePrefsModule.drawsDark("light", true))
   }
 
   @Test
@@ -36,8 +31,43 @@ class AppearanceNavigationBarTest {
   }
 
   @Test
-  fun `system follows the phone`() {
-    assertEquals(false, AppearancePrefsModule.drawsDark("system", false))
-    assertEquals(true, AppearancePrefsModule.drawsDark("system", true))
+  fun `system, never stored and unrecognised follow the phone`() {
+    for (choice in listOf("system", "", "blue", "Dark")) {
+      for (systemNight in listOf(false, true)) {
+        assertEquals(
+            "choice '$choice' with the phone at night=$systemNight",
+            systemNight,
+            AppearancePrefsModule.drawsDark(choice, systemNight),
+        )
+      }
+    }
+  }
+
+  @Test
+  fun `green takes the green grounds, light and dark`() {
+    assertEquals(
+        AppearancePrefsModule.NAVIGATION_BAR_GREEN_LIGHT,
+        AppearancePrefsModule.navigationBarColor("green", false),
+    )
+    assertEquals(
+        AppearancePrefsModule.NAVIGATION_BAR_GREEN_DARK,
+        AppearancePrefsModule.navigationBarColor("green", true),
+    )
+  }
+
+  @Test
+  fun `blue, never stored and unrecognised take the blue grounds`() {
+    for (look in listOf("blue", "", "Green", "dark")) {
+      assertEquals(
+          "look '$look' in light",
+          AppearancePrefsModule.NAVIGATION_BAR_LIGHT,
+          AppearancePrefsModule.navigationBarColor(look, false),
+      )
+      assertEquals(
+          "look '$look' in dark",
+          AppearancePrefsModule.NAVIGATION_BAR_DARK,
+          AppearancePrefsModule.navigationBarColor(look, true),
+      )
+    }
   }
 }

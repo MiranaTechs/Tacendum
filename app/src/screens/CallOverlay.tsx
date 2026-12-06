@@ -66,9 +66,7 @@ import { useVideoReadiness } from '../ui/videoReadiness';
  * here would trap VoiceOver on a 110pt window.
  */
 
-/** The band at the top a minimized call keeps clear of: the thread header
- * (`layout.headerHeight` = 56) plus 8pt of air, so the window never sits on
- * the Back chevron or the call button. */
+/** The space below the top safe-area inset reserved for the conversation header. */
 export const OVERLAY_TOP_CLEARANCE = 64;
 /** And at the bottom: the composer band. The same 96 the self-view keeps
  * above the control row — the composer drawer is 64 plus its padding, and
@@ -226,6 +224,11 @@ export function CallOverlay(props: CallOverlayProps): React.JSX.Element | null {
 
   if (state.name === 'idle' || !call) return null;
   const shown = tileName(call.peerId, peerName);
+  // The pill keeps its height for the drag, so its two lines stop growing
+  // with the system text size where together they still fit inside it.
+  const pillTextLimit =
+    OVERLAY_AUDIO_BOX.height /
+    (theme.type.compactStrong.lineHeight + theme.type.compactBody.lineHeight);
 
   const a11y = {
     accessibilityRole: 'button' as const,
@@ -289,6 +292,8 @@ export function CallOverlay(props: CallOverlayProps): React.JSX.Element | null {
           <Text
             style={styles.videoLine}
             numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.7}
             allowFontScaling={false}
           >
             {line}
@@ -334,13 +339,25 @@ export function CallOverlay(props: CallOverlayProps): React.JSX.Element | null {
           peerId={call.peerId}
           displayName={shown}
           photoB64={peerAvatarB64}
-          size={32}
+          size={theme.layout.avatar.room}
         />
         <View style={styles.pillText}>
-          <Text style={styles.pillName} numberOfLines={1}>
+          <Text
+            style={styles.pillName}
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.7}
+            maxFontSizeMultiplier={pillTextLimit}
+          >
             {shown}
           </Text>
-          <Text style={styles.pillLine} numberOfLines={1}>
+          <Text
+            style={styles.pillLine}
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.7}
+            maxFontSizeMultiplier={pillTextLimit}
+          >
             {line}
           </Text>
         </View>
@@ -360,7 +377,9 @@ export function CallOverlay(props: CallOverlayProps): React.JSX.Element | null {
         >
           {({ pressed }) => (
             <>
-              {pressed ? <PressShade radius={22} theme={theme} /> : null}
+              {pressed ? (
+                <PressShade radius={theme.layout.touchTarget / 2} theme={theme} />
+              ) : null}
               <EndCallGlyph size={18} color={theme.color.mediaInk} />
             </>
           )}
@@ -386,7 +405,8 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
     videoBody: {
       width: PIP_WIDTH,
       height: PIP_HEIGHT,
-      borderRadius: 12,
+      // The same 12-point corner as a text field.
+      borderRadius: theme.radius.field,
       overflow: 'hidden',
       borderWidth: 1,
       borderColor: theme.color.mediaLine,
@@ -408,16 +428,14 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
       right: 0,
       bottom: 0,
       backgroundColor: theme.color.mediaHud,
-      paddingHorizontal: 8,
-      paddingVertical: 6,
+      paddingHorizontal: theme.space.s4,
+      paddingVertical: theme.space.s3,
+      ...theme.type.compactStrong,
       color: theme.color.mediaInk,
-      fontSize: 12,
-      fontWeight: '600',
       fontVariant: ['tabular-nums'],
     },
-    /** The audio pill: the app's own sheet, over the chat it floats on. In
-     * light the sheet is the page's own white, so its outline is its only
-     * edge: the solid forest, never a tint of it. */
+    /** The audio pill: the app's own sheet, over the chat it floats on,
+     * edged in the solid forest, never a tint of it. */
     pill: {
       position: 'absolute',
       width: OVERLAY_AUDIO_BOX.width,
@@ -428,33 +446,33 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
       backgroundColor: theme.color.paperSheet,
       flexDirection: 'row',
       alignItems: 'center',
-      paddingLeft: 6,
-      paddingRight: 6,
-      gap: 8,
+      paddingLeft: theme.space.s3,
+      paddingRight: theme.space.s3,
+      gap: theme.space.s4,
     },
     pillBody: {
       flex: 1,
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 8,
+      gap: theme.space.s4,
       // The pill is 56 tall; the whole body is the restore target.
       alignSelf: 'stretch',
     },
     pillText: { flex: 1 },
     pillName: {
+      ...theme.type.compactStrong,
       color: theme.color.inkStrong,
-      fontSize: 13,
-      fontWeight: '600',
     },
+    /** Tabular figures, so the running time's digits stand still. */
     pillLine: {
+      ...theme.type.compactBody,
       color: theme.color.pine,
-      fontSize: 12,
       fontVariant: ['tabular-nums'],
     },
     pillEnd: {
-      width: 44,
-      height: 44,
-      borderRadius: 22,
+      width: theme.layout.touchTarget,
+      height: theme.layout.touchTarget,
+      borderRadius: theme.layout.touchTarget / 2,
       alignItems: 'center',
       justifyContent: 'center',
       backgroundColor: theme.color.mediaDanger,

@@ -37,8 +37,6 @@ async function render(): Promise<ReactTestRenderer.ReactTestRenderer> {
         profile={PROFILE}
         onBack={jest.fn()}
         onProfileChanged={jest.fn()}
-        onOpenSettings={jest.fn()}
-        onSignedOut={jest.fn()}
       />,
     );
   });
@@ -94,7 +92,10 @@ test('Copy puts the bare id on the pasteboard and says so beside the row', async
 
   expect(setString).toHaveBeenCalledTimes(1);
   expect(setString).toHaveBeenCalledWith(PROFILE.userId);
-  expect(renderedText(tree)).toContain('Copied.');
+  // The same sentence New chat and the empty chat list say after a copy.
+  expect(renderedText(tree)).toContain(
+    'Copied. Paste it into a message or read it aloud in groups of four characters.',
+  );
 
   await ReactTestRenderer.act(() => tree.unmount());
 });
@@ -109,7 +110,7 @@ test('Share sends the three-line message with the id alone on its own line, and 
   expect(content.url).toBeUndefined();
   expect(content.message).toBe(shareIdMessage(PROFILE.userId));
   expect(content.message!.split('\n')[1]).toBe(PROFILE.userId);
-  // A copy is not a share (exactly four share sites are pinned).
+  // A copy is not a share (all five share sites go through `shareWithAnchor`).
   expect(setString).not.toHaveBeenCalled();
 
   await ReactTestRenderer.act(() => tree.unmount());

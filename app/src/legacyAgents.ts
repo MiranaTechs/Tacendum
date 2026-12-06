@@ -156,8 +156,9 @@ export function leftoversWarrantNotice(left: Leftovers): boolean {
   );
 }
 
-/** Whether Settings shows the section: always, and without reading
- * anything. The section always holds the way to withdraw sharing from an
+/** Whether Settings shows the Old AI connections row, the last row of
+ * Privacy and security: always, and without reading anything. The section
+ * always holds the way to withdraw sharing from an
  * account by its Tacendum ID (withdrawSharingById), because a grant an
  * earlier version never recorded here leaves no other trace on this device.
  * A duress session shows the section without listing accounts. The ID form
@@ -613,17 +614,40 @@ export type SuppliedWithdrawalResult =
 export async function withdrawSharingById(
   input: string,
 ): Promise<SuppliedWithdrawalResult> {
-  const { ids } = idsInPastedText(input);
-  if (ids.length !== 1) {
-    return { ok: false, id: null, message: WITHDRAW_COPY.notAnId };
+  const notAnId = { ok: false, id: null, message: WITHDRAW_COPY.notAnId } as const;
+  const stopped = { ok: false, id: null, message: STOP_SHARING_COPY.refused } as const;
+  const ownsSession = session.captureIdentity();
+  const workspace = db.activeWorkspace();
+  const ownsRead = () => ownsSession() && db.activeWorkspace() === workspace;
+  let { ids } = idsInPastedText(input);
+  if (ids.length > 1) return notAnId;
+  // Only consult the visible workspace if its IDs could change this answer.
+  if (idsInPastedText(input, { has: () => true }).ids.some(id => !ids.includes(id))) {
+    if ((session.mode === 'duress') !== (workspace === 'decoy')) return stopped;
+    try {
+      const [chats, groups] = await Promise.all([db.listChats(), db.listGroups()]);
+      if (!ownsRead()) return stopped;
+      const groupIds = new Set(groups.map(group => group.groupId));
+      const members = await Promise.all(groups.map(async group =>
+        foldRoster(group.ownerId, await db.listGroupMemberSlots(group.groupId), ownerOnlyPolicy).members,
+      ));
+      if (!ownsRead()) return stopped;
+      const knownIds = new Set(chats.filter(chat => !groupIds.has(chat.peerId)).map(chat => chat.peerId));
+      for (const roster of members) for (const id of roster) knownIds.add(id);
+      ids = idsInPastedText(input, knownIds).ids;
+    } catch {
+      return stopped;
+    }
   }
+  if (ids.length !== 1) return notAnId;
   const id = ids[0]!;
   let selfId: string | null = null;
   try {
     selfId = (await db.loadProfile())?.userId ?? null;
   } catch {
-    selfId = null;
+    return stopped;
   }
+  if (!ownsRead()) return stopped;
   if (id === selfId) return { ok: false, id, message: WITHDRAW_COPY.ownId };
   const result = await withdrawSharing(id);
   return result.ok ? { ok: true, id } : { ok: false, id, message: result.message };

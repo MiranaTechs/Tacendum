@@ -247,8 +247,6 @@ describe('the screens that replaced KeyboardAvoidingView lift by the inset', () 
         profile={PROFILE}
         onBack={jest.fn()}
         onProfileChanged={jest.fn()}
-        onOpenSettings={jest.fn()}
-        onSignedOut={jest.fn()}
       />,
     );
 

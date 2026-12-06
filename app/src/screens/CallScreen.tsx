@@ -824,7 +824,7 @@ export function CallScreen(props: CallScreenProps): React.JSX.Element | null {
 
       <View
         testID="call-header"
-        style={[styles.header, { paddingTop: insets.top + 12 }]}
+        style={[styles.header, { paddingTop: insets.top + theme.space.s5 }]}
         onLayout={event => {
           const measured = event.nativeEvent.layout.height;
           setHeaderHeight(previous =>
@@ -853,7 +853,13 @@ export function CallScreen(props: CallScreenProps): React.JSX.Element | null {
             <MinimizeGlyph size={22} color={surface.minimizeGlyph} />
           </Pressable>
         )}
-        <Text style={styles.peer} numberOfLines={1}>
+        <Text
+          style={styles.peer}
+          numberOfLines={1}
+          adjustsFontSizeToFit
+          minimumFontScale={0.7}
+          maxFontSizeMultiplier={1.3}
+        >
           {shownName}
         </Text>
         <View style={styles.statusRow}>
@@ -916,7 +922,7 @@ export function CallScreen(props: CallScreenProps): React.JSX.Element | null {
                   busy: pendingMedia.has('video'),
                 }}
               >
-                <Text style={styles.switchVoiceLabel}>
+                <Text style={styles.switchVoiceLabel} maxFontSizeMultiplier={1.6}>
                   Turn camera off while reconnecting
                 </Text>
               </Pressable>
@@ -975,14 +981,14 @@ export function CallScreen(props: CallScreenProps): React.JSX.Element | null {
             accessibilityLabel="Switch to voice to save battery"
             style={styles.switchVoice}
           >
-            <Text style={styles.switchVoiceLabel}>
+            <Text style={styles.switchVoiceLabel} maxFontSizeMultiplier={1.6}>
               Low battery · Switch to voice
             </Text>
           </Pressable>
         )}
       </View>
 
-      <View style={[styles.controls, { paddingBottom: insets.bottom + 20 }]}>
+      <View style={[styles.controls, { paddingBottom: insets.bottom + theme.space.s7 }]}>
         <ControlButton
           label={muted ? 'Unmute' : 'Mute'}
           glyph={muted ? 'mic-muted' : 'mic'}
@@ -1072,88 +1078,93 @@ function makeStyles(theme: ReturnType<typeof useTheme>, isVideo: boolean) {
       justifyContent: 'space-between',
     },
     header: {
-      paddingHorizontal: 20,
-      paddingBottom: 12,
+      paddingHorizontal: theme.space.s7,
+      paddingBottom: theme.space.s5,
       backgroundColor: surface.band,
     },
     /** 44×44 (HIG minimum), pulled 11pt into the gutter so the 22pt glyph's
      * left edge lines up with the name under it. */
     minimize: {
-      width: 44,
-      height: 44,
+      width: theme.layout.touchTarget,
+      height: theme.layout.touchTarget,
       marginLeft: -11,
-      marginBottom: 4,
-      borderRadius: 22,
+      marginBottom: theme.space.s2,
+      borderRadius: theme.layout.touchTarget / 2,
       alignItems: 'center',
       justifyContent: 'center',
     },
     minimizePressed: { backgroundColor: surface.minimizePressed },
-    peer: { color: surface.ink, fontSize: 22, fontWeight: '600' },
+    /** The other person's name: the display title, one line. */
+    peer: { ...theme.type.display, color: surface.ink },
     statusRow: {
       flexDirection: 'row',
       alignItems: 'baseline',
       gap: 10,
-      marginTop: 4,
+      marginTop: theme.space.s2,
     },
-    status: { color: surface.inkMuted, fontSize: 15 },
+    status: { ...theme.type.secondary, color: surface.inkMuted },
+    /** Tabular figures, so the timer's digits stand still as they change. */
     duration: {
+      ...theme.type.secondary,
       color: surface.inkMuted,
-      fontSize: 15,
       fontVariant: ['tabular-nums'],
     },
     // Quiet, not alarming: the phone being warm is normal and the call is
     // still working. A red banner would read as a failure.
     fill: { width: '100%', height: '100%' },
     notice: {
+      ...theme.type.compactBody,
       color: surface.inkMuted,
-      fontSize: 13,
-      marginTop: 6,
+      marginTop: theme.space.s3,
       textAlign: 'center',
     },
     reconnectNotice: {
       alignItems: 'center',
-      marginTop: 2,
+      marginTop: theme.space.s1,
     },
     reconnectAction: {
-      minHeight: 44,
+      minHeight: theme.layout.touchTarget,
       justifyContent: 'center',
-      marginTop: 4,
+      marginTop: theme.space.s2,
       paddingHorizontal: 14,
-      borderRadius: 999,
+      borderRadius: theme.radius.circle,
       borderWidth: 1,
       borderColor: surface.line,
     },
     controlFailure: {
+      ...theme.type.compactBody,
       color: surface.ink,
-      fontSize: 13,
-      marginTop: 8,
+      marginTop: theme.space.s4,
       textAlign: 'center',
     },
-    /** The tappable shape: padding brings the target to ~45pt (HIG minimum
-     * 44), and hugging the text instead of spanning the header keeps a
+    /** The tappable shape: padding brings the target past the 44pt minimum,
+     * and hugging the text instead of spanning the header keeps a
      * thumb reaching for the video from restoring quality by accident. */
     noticeTappable: {
       alignSelf: 'center',
-      paddingHorizontal: 16,
-      paddingVertical: 16,
-      marginTop: 0,
+      paddingHorizontal: theme.space.s6,
+      paddingVertical: theme.space.s6,
+      marginTop: theme.space.s0,
     },
+    /** At least the 44pt target, like the reconnect action beside it. */
     switchVoice: {
+      minHeight: theme.layout.touchTarget,
+      justifyContent: 'center',
       marginTop: 10,
       alignSelf: 'center',
-      paddingVertical: 8,
+      paddingVertical: theme.space.s4,
       paddingHorizontal: 14,
-      borderRadius: 999,
+      borderRadius: theme.radius.circle,
       borderWidth: 1,
       borderColor: surface.line,
     },
-    switchVoiceLabel: { color: surface.ink, fontSize: 13 },
+    switchVoiceLabel: { ...theme.type.compactBody, color: surface.ink },
     controls: {
       flexDirection: 'row',
       justifyContent: 'space-around',
       alignItems: 'center',
-      paddingHorizontal: 16,
-      paddingTop: 16,
+      paddingHorizontal: theme.space.s6,
+      paddingTop: theme.space.s6,
       backgroundColor: surface.band,
     },
     remoteVideo: {
@@ -1173,7 +1184,8 @@ function makeStyles(theme: ReturnType<typeof useTheme>, isVideo: boolean) {
       width: PIP_WIDTH,
       // 16:9.
       height: PIP_HEIGHT,
-      borderRadius: 12,
+      // The same 12-point corner as a text field.
+      borderRadius: theme.radius.field,
       overflow: 'hidden',
       borderWidth: 1,
       borderColor: theme.color.mediaLine,

@@ -91,7 +91,6 @@ async function renderList(
         onOpenChat={jest.fn()}
         onOpenProfile={jest.fn()}
         onStartChat={jest.fn()}
-        onStartRoom={jest.fn()}
         {...(onOpenLegacyAgents ? { onOpenLegacyAgents } : {})}
         deletionRefusedForMachines={deletionRefusedForMachines}
       />,

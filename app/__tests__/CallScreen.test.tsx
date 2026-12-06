@@ -795,9 +795,8 @@ describe('the person, when there is no video of them', () => {
     const rendered = texts(tree.root);
     expect(rendered).toContain('?');
     expect(rendered).not.toContain('SO');
-    // Nor the id's own characters, which is what a bare `Avatar` falls to
-    // once the sentinel is refused.
-    expect(rendered).not.toContain(monogram(peerId, null));
+    // Nor the id's own characters, the tail an id fallback would letter.
+    expect(rendered).not.toContain(monogram(peerId, null, null, { idTail: true }));
   });
 
   it('keeps showing them while their camera is off mid-call', () => {
@@ -897,14 +896,15 @@ describe('the person, when there is no video of them', () => {
     // A video surface: the media wash, not the app's neutral highlight,
     // which over black measured 1.05:1 and let the person vanish.
     expect(flat.backgroundColor).toBe(themeTokens('light').color.mediaWash);
-    // The chat's monogram — `Dana` → `DA`, never a bare initial — at a size
-    // that reads as the surface's subject. Pinned to the number because the
-    // mutation audit proved the old sizes could mutate to 73 and 1 unnoticed.
-    expect(monogram('P1', 'Dana')).toBe('DA');
+    // The chat's monogram — `Dana` → `D`, one letter for a one-word name as
+    // on every other surface — at a size that reads as the surface's
+    // subject. Pinned to the number because the mutation audit proved the
+    // old sizes could mutate to 73 and 1 unnoticed.
+    expect(monogram('P1', 'Dana')).toBe('D');
     const letters = wrap.findAll(
       n =>
         String(n.type) === 'Text' &&
-        [n.props.children].flat().join('') === 'DA',
+        [n.props.children].flat().join('') === 'D',
     )[0]!;
     expect(StyleSheet.flatten(letters.props.style).fontSize).toBe(96);
     expect(letters.props.allowFontScaling).toBe(false);
@@ -989,7 +989,7 @@ describe('the person, when there is no video of them', () => {
   it('letters the corner from the PEER, monogram and wash, never black', () => {
     // Peer's camera off, swapped: the corner is the only place the peer
     // exists. Its letters must derive from THEIR name — mutate `peerName` on
-    // the corner face and `DA` becomes someone else's initials.
+    // the corner face and `D` becomes someone else's initial.
     const { byLabel } = renderScreen({
       state: state({ name: 'connected', video: true, peerVideo: false }),
       peerAvatarB64: null,
@@ -1002,7 +1002,7 @@ describe('the person, when there is no video of them', () => {
     const letters = pip.findAll(
       n =>
         String(n.type) === 'Text' &&
-        [n.props.children].flat().join('') === 'DA',
+        [n.props.children].flat().join('') === 'D',
     )[0]!;
     expect(letters).toBeTruthy();
     // At the corner's own size — surface-sized letters would clip a 110pt box.
@@ -1069,7 +1069,7 @@ describe('the person, when there is no video of them', () => {
     ReactTestRenderer.act(() => photo.props.onError());
     expect(backdropPhotos(tree.root)).toHaveLength(0);
     const rendered = texts(byLabel("Dana's video, full screen"));
-    expect(rendered).toContain('DA');
+    expect(rendered).toContain('D');
     expect(rendered).not.toContain('P1');
   });
 
@@ -1654,17 +1654,9 @@ describe('the notice restore tap', () => {
 });
 
 /**
- * WHICH SURFACE A CALL IS (the white palette, 2026-10-04). Only a call that
- * carries or awaits video stays media black, because
- * video is dark; an audio call has no video m-line and no path to gain one, so
- * it is an app screen on the app's own ground: white in light, charcoal in
- * dark, with charcoal type and gray control rings. The status bar follows the
- * surface, and the end disc is the same red on both, in both appearances.
- *
- * FALSIFYING CASE, run at authoring time: before the change every assertion
- * on the audio call below failed (a `#000000` ground, light status glyphs,
- * white type and translucent white discs on a white app), and the dark end
- * disc read the lifted text red, `#F5725E`, under a white glyph (2.8:1).
+ * A call that carries or awaits video uses the media palette. An audio call
+ * uses the app colours. The status bar follows the surface, and both use
+ * the media end-call disc.
  */
 describe('the surface follows the call: video is media, voice is an app screen', () => {
   function renderIn(
@@ -1885,18 +1877,16 @@ describe('the surface follows the call: video is media, voice is an app screen',
         borderWidth: 1,
         borderColor: t.color.mediaLine,
       });
-      expect(textColour(tree, 'DA')).toBe(t.color.mediaInk);
+      expect(textColour(tree, 'D')).toBe(t.color.mediaInk);
       // The same values in both appearances: media is mode-invariant.
       expect(t.color.mediaWash).toBe(themeTokens('light').color.mediaWash);
       expect(t.color.mediaInk).toBe(themeTokens('light').color.mediaInk);
     }
   });
 
-  // RE-CUT (2026-10-05, superseding the earlier white disc in
-  // a gray ring): the app's own face is white letters on the solid forest
-  // disc, the same in both appearances.
-  it('an audio call keeps the app’s own face: white letters on the forest disc, in both appearances', () => {
+  it('an audio call uses the peer’s name circle in both appearances', () => {
     for (const mode of ['light', 'dark'] as const) {
+      const palette = themeTokens(mode).color;
       const tree = renderIn(mode, { peerAvatarB64: null });
       const face = tree.root.findAllByType(Avatar);
       expect(face).toHaveLength(1);
@@ -1907,10 +1897,10 @@ describe('the surface follows the call: video is media, voice is an app screen',
           StyleSheet.flatten(n.props.style)?.width === 128,
       )[0]!;
       expect(StyleSheet.flatten(discHost.props.style)).toMatchObject({
-        backgroundColor: '#0E6B45',
-        borderColor: '#0E6B45',
+        backgroundColor: palette.circle4Fill,
+        borderColor: palette.circle4Fill,
       });
-      expect(textColour(tree, 'DA')).toBe('#FFFFFF');
+      expect(textColour(tree, 'D')).toBe(palette.circle4Ink);
     }
   });
 });

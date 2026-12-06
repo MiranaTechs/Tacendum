@@ -8,8 +8,10 @@
  * code-sent notice names it, and a code older than the server's 5-minute
  * window is treated as expired (the code field goes, the request stays
  * available). */
+import { GroundProvider } from '../src/ui/ground';
 import React from 'react';
-import ReactTestRenderer from 'react-test-renderer';
+import { StyleSheet, Text, View } from 'react-native';
+import ReactTestRenderer, { type ReactTestInstance } from 'react-test-renderer';
 import { ACCOUNTS_COPY } from '../src/accountsCopy';
 import * as accounts from '../src/accounts';
 import { PENDING_CODE_TTL_MS } from '../src/accounts';
@@ -19,6 +21,10 @@ import { ApiRequestError } from '../src/api';
 import * as db from '../src/db';
 import { LINKING_COPY } from '../src/linkingCopy';
 import * as reauth from '../src/reauth';
+import { ThemeProvider, themeTokens } from '../src/theme';
+import { InfoDisclosure } from '../src/ui/InfoDisclosure';
+import { OutlineButton, PrimaryButton, TextAction } from '../src/ui/primitives';
+import { field, fieldFocused, groupedCell, groupedHeading } from '../src/ui/recipes';
 import { AccountEmailScreen } from '../src/screens/AccountEmailScreen';
 
 jest.mock('../src/registration', () => ({
@@ -79,6 +85,37 @@ test('a fresh pending row restores the address, the notice and the code field af
   expect(node(tree, 'account-email-request', 'onPress')!.props.disabled).toBe(false);
   tree.unmount();
 }, 30_000);
+
+test.each(['light', 'dark'] as const)('in %s, the pending form labels both fields, gives the code its own type, and makes resend secondary', async mode => {
+  jest.spyOn(db, 'loadAccountIdentifier').mockResolvedValue(pendingRow(Date.now() - 60_000));
+  const tree = await render(
+    <ThemeProvider mode={mode}><AccountEmailScreen onBack={jest.fn()} /></ThemeProvider>,
+  );
+  expect(tree.root.findByType(GroundProvider).props.ground).toBe('page');
+  const t = themeTokens(mode);
+  const address = node(tree, 'account-email-input', 'onChangeText')!;
+  const code = node(tree, 'account-email-code', 'onChangeText')!;
+  expect(code.props.placeholder).toBeUndefined();
+  expect(code.props).toMatchObject({
+    accessibilityLabel: ACCOUNTS_COPY.codePlaceholder,
+    keyboardType: 'number-pad',
+    autoComplete: 'one-time-code',
+    textContentType: 'oneTimeCode',
+  });
+  expect(StyleSheet.flatten(address.props.style)).toMatchObject(field(t));
+  expect(StyleSheet.flatten(code.props.style)).toMatchObject({ ...field(t), ...t.type.verificationCode });
+  for (const label of [ACCOUNTS_COPY.emailTitle, ACCOUNTS_COPY.codePlaceholder]) {
+    const text = tree.root.findAllByType(Text).find(n =>
+      n.props.children === label && n.props.accessibilityRole !== 'header',
+    )!;
+    expect(StyleSheet.flatten(text.props.style)).toMatchObject({ ...t.type.secondary, color: t.color.inkMuted });
+  }
+  await ReactTestRenderer.act(async () => code.props.onFocus());
+  expect(StyleSheet.flatten(code.props.style)).toMatchObject(fieldFocused(t));
+  expect(tree.root.findAllByType(PrimaryButton).map(n => n.props.testID)).toEqual(['account-email-verify']);
+  expect(tree.root.findAllByType(TextAction).map(n => n.props.testID)).toContain('account-email-request');
+  await ReactTestRenderer.act(async () => tree.unmount());
+});
 
 test('a pending row older than the code window is expired: no code field, resend still offered', async () => {
   jest.spyOn(db, 'loadAccountIdentifier').mockResolvedValue(
@@ -233,6 +270,134 @@ const VERIFIED_ROW: db.AccountIdentifierRow = {
   restoredAt: null,
 };
 
+function linkedEmailFixture() {
+  const address = VERIFIED_ROW.email!;
+  const since = NOW_MS - 3_600_000;
+  const account = {
+    claim: { address, since } as { address: string; since: number } | null,
+    local: { ...VERIFIED_ROW, since } as db.AccountIdentifierRow | null,
+  };
+  jest.spyOn(reauth, 'currentToken').mockResolvedValue('session');
+  jest.spyOn(db, 'loadAccountIdentifier').mockImplementation(async () => account.local);
+  jest.spyOn(db, 'clearAccountIdentifier').mockImplementation(async () => { account.local = null; });
+  const read = jest.spyOn(api, 'apiIdentifierState').mockImplementation(async () => ({
+    kind: 'state',
+    value: {
+      hasVerifiedIdentifier: account.claim !== null,
+      emailLinked: account.claim !== null,
+      phoneLinked: false,
+      holdsUsername: false,
+      usernameCooldownUntil: null,
+      usernameSince: null,
+      emailSince: account.claim === null ? null : account.claim.since / 1000,
+      usernameFindable: null,
+      emailFindable: account.claim === null ? null : true,
+    },
+  }));
+  let finish!: () => void;
+  const held = new Promise<void>(resolve => { finish = resolve; });
+  const remove = jest.spyOn(api, 'apiEmailUnlink').mockImplementation(async () => {
+    await held;
+    account.claim = null;
+  });
+  return { account, read, remove, finish };
+}
+
+test.each(['account-email-unlink', 'account-downgrade'])(
+  '%s dispatches once and Keep cannot close the pending question',
+  async action => {
+    const { account, remove, finish } = linkedEmailFixture();
+    if (action === 'account-downgrade') {
+      jest.spyOn(db, 'loadPendingLinkCeremony').mockResolvedValue(null);
+      jest.spyOn(db, 'loadLinkGroup').mockResolvedValue(null);
+      jest.spyOn(db, 'loadProfile').mockResolvedValue({
+        userId: '01HQAAAA00000000000000000A', registrationId: 1, displayName: '',
+        about: '', avatarB64: '', profileVersion: 0,
+      });
+      jest.spyOn(db, 'loadUsernameIdentifier').mockResolvedValue(null);
+      jest.spyOn(db, 'clearUsernameIdentifier').mockResolvedValue(undefined);
+      jest.spyOn(api, 'apiUnlinkUsername').mockRejectedValue(new ApiRequestError('refused', 403));
+      const readBundle = 'apiGetPrekeyBundle';
+      jest.spyOn(api, readBundle).mockImplementation(async (_token, userId) => ({
+        userId, registrationId: 1, identityKey: 'own-key', rosterVersion: 1, siblings: [],
+        signedPrekey: { keyId: 1, pub: 'AA==', sig: 'AA==' },
+        kyberPrekey: { keyId: 1, pub: 'AA==', sig: 'AA==' },
+      }));
+    }
+    const tree = await render(<AccountEmailScreen onBack={jest.fn()} />);
+    await press(tree, action);
+    const confirm = node(tree, `${action}-confirm`, 'onPress')!.props.onPress;
+    const keep = node(tree, `${action}-cancel`, 'onPress')!.props.onPress;
+    await ReactTestRenderer.act(async () => { confirm(); confirm(); });
+    const disabled = node(tree, `${action}-cancel`, 'accessibilityState')!.props.accessibilityState.disabled;
+    await ReactTestRenderer.act(async () => keep());
+    const stillOpen = has(tree, `${action}-confirm`);
+    const prematureNotice = has(tree, 'account-email-notice') || has(tree, 'account-email-error');
+    expect(account.claim).not.toBeNull();
+    await ReactTestRenderer.act(async () => finish());
+    expect({ calls: remove.mock.calls.length, disabled, stillOpen, prematureNotice }).toEqual({
+      calls: 1, disabled: true, stillOpen: true, prematureNotice: false,
+    });
+    expect(account.claim).toBeNull();
+    expect(has(tree, `${action}-confirm`)).toBe(false);
+    expect(has(tree, 'account-email-error')).toBe(false);
+    if (action === 'account-downgrade') {
+      expect(messageAt(tree, 'account-email-notice')).toBe(ACCOUNTS_COPY.downgradeDone);
+    }
+  },
+);
+
+test.each(['another device', 'this device', 'an unavailable read'])(
+  'a named email question cannot remove an unconfirmed claim after %s',
+  async change => {
+    const { account, read, remove, finish } = linkedEmailFixture();
+    const tree = await render(<AccountEmailScreen onBack={jest.fn()} />);
+    await press(tree, 'account-email-unlink');
+    expect(JSON.stringify(tree.toJSON())).toContain(`Remove ${VERIFIED_ROW.email}?`);
+    const replacement = { address: 'bob@example.com', since: NOW_MS - 60_000 };
+    if (change === 'an unavailable read') {
+      read.mockResolvedValueOnce({ kind: 'failed' });
+    } else {
+      account.claim = replacement;
+      if (change === 'this device') {
+        account.local = { ...VERIFIED_ROW, email: replacement.address, since: replacement.since };
+      }
+    }
+    finish();
+    await press(tree, 'account-email-unlink-confirm');
+    expect(remove).not.toHaveBeenCalled();
+    expect(has(tree, 'account-email-unlink-confirm')).toBe(false);
+    if (change === 'another device') {
+      expect(has(tree, 'account-email-held-elsewhere')).toBe(true);
+      expect(JSON.stringify(tree.toJSON())).not.toContain(VERIFIED_ROW.email);
+    } else if (change === 'this device') {
+      expect(JSON.stringify(tree.toJSON())).toContain(ACCOUNTS_COPY.emailVerified(replacement.address));
+    } else {
+      expect(messageAt(tree, 'account-email-error')).toBe(ACCOUNTS_COPY.emailUnlinkRefused);
+    }
+  },
+);
+
+test.each([['light', 'blue'], ['dark', 'blue'], ['light', 'green']] as const)('in %s %s, a linked address uses a grouped cell and its removal has a separate danger row', async (mode, look) => {
+  jest.spyOn(db, 'loadAccountIdentifier').mockResolvedValue(VERIFIED_ROW);
+  const tree = await render(
+    <ThemeProvider mode={mode} look={look}><AccountEmailScreen onBack={jest.fn()} /></ThemeProvider>,
+  );
+  const t = themeTokens(mode, look);
+  const views = tree.root.findAllByType(View);
+  expect(StyleSheet.flatten(views[0].props.style)).toMatchObject({ backgroundColor: t.color.groupedGround });
+  expect(tree.root.findByType(GroundProvider).props.ground).toBe('grouped');
+  const addressCell = views.find(n => n.props.testID === 'account-email-identity')!;
+  expect(StyleSheet.flatten(addressCell.props.style)).toMatchObject({ ...groupedCell(t), marginHorizontal: t.space.s0 });
+  expect(StyleSheet.flatten(addressCell.findByType(Text).props.style)).toMatchObject(t.type.body);
+  const heading = tree.root.findAllByType(Text).find(n => n.props.children === ACCOUNTS_COPY.discoverableTitle)!;
+  expect(heading.props.accessibilityRole).toBe('header');
+  expect(StyleSheet.flatten(heading.props.style)).toMatchObject({ ...groupedHeading(t), marginHorizontal: t.space.s0 });
+  const remove = node(tree, 'account-email-unlink', 'onPress')!;
+  expect(StyleSheet.flatten(remove.findByType(Text).props.style)).toMatchObject({ ...t.type.body, color: t.color.danger });
+  await ReactTestRenderer.act(async () => tree.unmount());
+});
+
 async function type(tree: ReactTestRenderer.ReactTestRenderer, testID: string, text: string) {
   await ReactTestRenderer.act(async () => {
     node(tree, testID, 'onChangeText')!.props.onChangeText(text);
@@ -362,7 +527,8 @@ describe('the linked sibling (D2): the Email screen reads the account, not only 
       await press(tree, 'account-email-unlink');
       // The question names no address — this device does not know it.
       const rendered = JSON.stringify(tree.toJSON());
-      expect(rendered).toContain(ACCOUNTS_COPY.emailHeldElsewhereUnlinkConfirm);
+      expect(tree.root.findAllByType(Text).map(n => n.props.children).join(' '))
+      .toContain(ACCOUNTS_COPY.emailHeldElsewhereUnlinkConfirm);
       expect(rendered).not.toContain('Remove undefined');
       expect(rendered).not.toContain('Remove null');
       await press(tree, 'account-email-unlink-confirm');
@@ -997,5 +1163,238 @@ describe('the proof pass: the linking device’s own row follows the account’s
     expect(has(tree, 'discoverable-restored')).toBe(true);
     expect(save).not.toHaveBeenCalled();
     tree.unmount();
+  });
+});
+
+/* ── Removing identifiers: each answer is said as what it is ──────────── */
+
+/**
+ * The removal can finish, fail, or stop part-way once the email is gone:
+ * the chosen name is still linked, or it or the separation of the devices
+ * could not be confirmed. Only a finished removal is reported as done; a
+ * part-way answer says what is left, in the error's place, because what the
+ * person asked for did not all happen.
+ */
+describe('removing identifiers says which answer came back', () => {
+  type Answer = Awaited<ReturnType<typeof accounts.downgradeToAnonymous>>;
+
+  async function openWithAnswers(...answers: Array<Answer | Promise<Answer>>) {
+    jest.spyOn(db, 'loadAccountIdentifier').mockResolvedValue(VERIFIED_ROW);
+    jest
+      .spyOn(accounts, 'loadIdentifierState')
+      .mockResolvedValue(stateOf({ emailLinked: true, holdsUsername: true }));
+    const remove = jest.spyOn(accounts, 'downgradeToAnonymous');
+    for (const answer of answers) remove.mockImplementationOnce(() => Promise.resolve(answer));
+    const tree = await render(<AccountEmailScreen onBack={jest.fn()} />);
+    return { tree, remove };
+  }
+
+  async function removeIdentifiers(tree: ReactTestRenderer.ReactTestRenderer) {
+    await press(tree, 'account-downgrade');
+    await press(tree, 'account-downgrade-confirm');
+  }
+
+  it.each([
+    ['downgraded', null, ACCOUNTS_COPY.downgradeDone],
+    ['failed', ACCOUNTS_COPY.downgradeFailed, null],
+    ['usernameRemaining', ACCOUNTS_COPY.downgradeNameRemaining, null],
+    ['usernameUnconfirmed', ACCOUNTS_COPY.downgradeNameUnconfirmed, null],
+    ['devicesUnconfirmed', 'Your email is no longer linked. Tacendum couldn’t confirm that your devices are separate.', null],
+  ] as const)('the answer %s shows its own sentence, and only a finished removal is done', async (answer, error, notice) => {
+    const { tree, remove } = await openWithAnswers(answer);
+    await removeIdentifiers(tree);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(messageAt(tree, 'account-email-error')).toBe(error);
+    expect(messageAt(tree, 'account-email-notice')).toBe(notice);
+    // The question closes whatever the answer.
+    expect(has(tree, 'account-downgrade-confirm')).toBe(false);
+    if (answer !== 'downgraded') {
+      expect(JSON.stringify(tree.toJSON())).not.toContain(ACCOUNTS_COPY.downgradeDone);
+    }
+    tree.unmount();
+  });
+
+  it('the three part-way sentences are distinct from each other and from the plain failure', () => {
+    const said = [
+      ACCOUNTS_COPY.downgradeFailed,
+      ACCOUNTS_COPY.downgradeNameRemaining,
+      ACCOUNTS_COPY.downgradeNameUnconfirmed,
+      ACCOUNTS_COPY.downgradeDevicesUnconfirmed,
+      ACCOUNTS_COPY.downgradeDone,
+    ];
+    expect(new Set(said).size).toBe(said.length);
+  });
+
+  it('a done notice from an earlier removal goes when the next one starts, not when it answers', async () => {
+    let answer!: (value: Answer) => void;
+    const held = new Promise<Answer>(resolve => {
+      answer = resolve;
+    });
+    const { tree } = await openWithAnswers('downgraded', held);
+    await removeIdentifiers(tree);
+    expect(messageAt(tree, 'account-email-notice')).toBe(ACCOUNTS_COPY.downgradeDone);
+
+    // The second removal is still waiting for its answer: the earlier
+    // "done" is already gone, so it cannot stand beside a later failure.
+    await removeIdentifiers(tree);
+    expect(messageAt(tree, 'account-email-notice')).toBeNull();
+    expect(messageAt(tree, 'account-email-error')).toBeNull();
+
+    await ReactTestRenderer.act(async () => {
+      answer('usernameRemaining');
+    });
+    expect(messageAt(tree, 'account-email-error')).toBe(ACCOUNTS_COPY.downgradeNameRemaining);
+    expect(messageAt(tree, 'account-email-notice')).toBeNull();
+    tree.unmount();
+  });
+});
+
+test.each(['light', 'dark'] as const)('in %s, removing an email or separating devices asks with an outlined danger action', async mode => {
+  jest.spyOn(db, 'loadAccountIdentifier').mockResolvedValue(VERIFIED_ROW);
+  const tree = await render(
+    <ThemeProvider mode={mode}><AccountEmailScreen onBack={jest.fn()} /></ThemeProvider>,
+  );
+  const t = themeTokens(mode);
+  for (const [id, message] of [
+    ['account-email-unlink', ACCOUNTS_COPY.emailUnlinkConfirm(VERIFIED_ROW.email!)],
+    ['account-downgrade', ACCOUNTS_COPY.downgradeConfirm],
+  ] as const) {
+    await press(tree, id);
+    const [question, ...details] = message.split('? ');
+    const action = tree.root.findAllByType(OutlineButton).find(n => n.props.testID === id + '-confirm');
+    expect(action?.props.tone).toBe('danger');
+    const button = action!.findAll(n => typeof n.props.style === 'function')[0]!;
+    expect(StyleSheet.flatten(button.props.style({ pressed: false }))).toMatchObject({
+      minHeight: t.layout.buttonHeight, borderColor: t.color.danger,
+    });
+    expect(StyleSheet.flatten(action!.findByType(Text).props.style))
+      .toMatchObject({ ...t.type.button, color: t.color.danger });
+    expect(tree.root.findAllByType(PrimaryButton)).toHaveLength(0);
+    const steps = tree.root.findAll(n =>
+      n === action || (n.type === TextAction && n.props.testID === id + '-cancel') ||
+      (n.type === Text && [ `${question}?`, details.join('? ') ].includes(n.props.children)),
+    );
+    expect(steps.map(n => n.props.testID ?? n.props.children)).toEqual([
+      `${question}?`, details.join('? '), id + '-confirm', id + '-cancel',
+    ]);
+    expect(StyleSheet.flatten(steps[0]!.props.style)).toMatchObject(t.type.bodyStrong);
+    expect(StyleSheet.flatten(steps[1]!.props.style)).toMatchObject(t.type.compactBody);
+    await press(tree, id + '-cancel');
+  }
+  await ReactTestRenderer.act(() => tree.unmount());
+});
+
+describe('the Email screen says one thing before it asks', () => {
+  type Tree = ReactTestRenderer.ReactTestRenderer;
+  const flat = (n: ReactTestInstance): Record<string, unknown> =>
+    (StyleSheet.flatten(n.props.style) ?? {}) as Record<string, unknown>;
+  /** The host Text a composite Text draws into. */
+  const hostOf = (n: ReactTestInstance) => n.findAll(m => typeof m.type === 'string')[0]!;
+  /** The host texts drawn after `start` and everything inside it, in reading order. */
+  const textsAfter = (tree: Tree, start: ReactTestInstance) => {
+    const hosts = tree.root.findAll(n => typeof n.type === 'string');
+    const own = start.findAll(n => typeof n.type === 'string');
+    const inside = new Set(own);
+    return hosts
+      .slice(hosts.indexOf(own[0]!))
+      .filter(n => !inside.has(n) && (n.type as string) === 'Text');
+  };
+  const within = (inner: ReactTestInstance, testID: string) => {
+    for (let at = inner.parent; at; at = at.parent) if (at.props.testID === testID) return true;
+    return false;
+  };
+  /** How far `target`'s left edge stands in from `column`'s content edge. */
+  const leadingEdge = (target: ReactTestInstance, column: ReactTestInstance) => {
+    let edge = 0;
+    for (let at: ReactTestInstance | null = target; at && at !== column; at = at.parent) {
+      if (typeof at.type !== 'string') continue;
+      const s = flat(at) as Record<string, number | undefined>;
+      edge += s.marginLeft ?? s.marginHorizontal ?? s.margin ?? 0;
+      if (at !== target) edge += s.paddingLeft ?? s.paddingHorizontal ?? s.padding ?? 0;
+    }
+    return edge;
+  };
+  const textOf = (tree: Tree, words: string) =>
+    tree.root.findAllByType(Text).find(n => n.props.children === words);
+
+  async function renderForm(mode: 'light' | 'dark'): Promise<Tree> {
+    jest.spyOn(db, 'loadAccountIdentifier').mockResolvedValue(null);
+    jest.spyOn(accounts, 'loadIdentifierState').mockResolvedValue(stateOf());
+    const tree = await render(
+      <ThemeProvider mode={mode}><AccountEmailScreen onBack={jest.fn()} /></ThemeProvider>,
+    );
+    expect(tree.root.findByType(GroundProvider).props.ground).toBe('page');
+    expect(node(tree, 'account-email-input', 'onChangeText')).toBeDefined();
+    return tree;
+  }
+
+  test.each(['light', 'dark'] as const)('in %s, the first sentence stands above the field and the rest of the paragraph, word for word and in order, waits behind its information line', async mode => {
+    const tree = await renderForm(mode);
+    const t = themeTokens(mode);
+    const intro = ACCOUNTS_COPY.emailIntro;
+    // The reading column opens with one sentence, the paragraph's first, in
+    // the body role.
+    const column = tree.root.findAll(
+      n => typeof n.type === 'string' && flat(n).maxWidth === t.layout.contentMax,
+    )[0]!;
+    const opening = column.findAllByType(Text)[0]!;
+    const lead = String(opening.props.children);
+    expect(lead.endsWith('.') && !lead.includes('. ')).toBe(true);
+    expect(intro.startsWith(`${lead} `)).toBe(true);
+    expect(StyleSheet.flatten(opening.props.style)).toMatchObject({ ...t.type.body, color: t.color.inkBody });
+    // Nothing after it is on the screen until the line is opened.
+    const moved = intro.slice(lead.length + 1);
+    expect(textOf(tree, intro)).toBeUndefined();
+    expect(textOf(tree, moved)).toBeUndefined();
+    // Directly under it, the information line, a closed button named by its label.
+    const [next] = textsAfter(tree, hostOf(opening));
+    expect(within(next!, 'account-email-intro-info')).toBe(true);
+    const row = tree.root.findAll(
+      n => n.props.testID === 'account-email-intro-info' && typeof n.props.style === 'function',
+    )[0]!;
+    expect(row.props.accessibilityRole).toBe('button');
+    expect(row.props.accessibilityLabel).toBe(ACCOUNTS_COPY.emailIntroInfoLabel);
+    expect(row.props.accessibilityState).toEqual({ expanded: false });
+    expect(next!.props.children).toBe(ACCOUNTS_COPY.emailIntroInfoLabel);
+    // The field comes after the line, so the form still asks under one sentence.
+    const input = tree.root.findAll(n => n.props.testID === 'account-email-input' && typeof n.type === 'string')[0]!;
+    const hosts = tree.root.findAll(n => typeof n.type === 'string');
+    expect(hosts.indexOf(next!)).toBeLessThan(hosts.indexOf(input));
+
+    await press(tree, 'account-email-intro-info');
+    expect(row.props.accessibilityState).toEqual({ expanded: true });
+    const lines = tree.root
+      .findAll(n => n.type === InfoDisclosure && n.props.testID === 'account-email-intro-info')[0]!
+      .findAllByType(Text)
+      .slice(1)
+      .map(n => String(n.props.children));
+    expect(lines).toEqual([moved]);
+    expect(StyleSheet.flatten(textOf(tree, moved)!.props.style)).toMatchObject({ color: t.color.inkMuted });
+    await ReactTestRenderer.act(async () => tree.unmount());
+  });
+
+  test.each(['light', 'dark'] as const)('in %s, on the page the red action starts at the edge of the paragraph it belongs to, with no card behind it, and a press still washes it in danger', async mode => {
+    const tree = await renderForm(mode);
+    const t = themeTokens(mode);
+    const paragraph = hostOf(textOf(tree, ACCOUNTS_COPY.downgradeIntro)!);
+    const row = tree.root.findAll(
+      n => n.props.testID === 'account-downgrade' && typeof n.props.style === 'function',
+    )[0]!;
+    const label = hostOf(row.findByType(Text));
+    const column = (() => {
+      for (let at = paragraph.parent; at; at = at.parent) {
+        if (typeof at.type === 'string' && flat(at).maxWidth === t.layout.contentMax) return at;
+      }
+      throw new Error('no reading column');
+    })();
+    expect(leadingEdge(label, column)).toBe(leadingEdge(paragraph, column));
+    for (let at = label.parent; at && at !== column; at = at.parent) {
+      if (typeof at.type === 'string') expect(flat(at).backgroundColor).toBeUndefined();
+    }
+    const pressed = StyleSheet.flatten(row.props.style({ pressed: true }));
+    expect(pressed.backgroundColor).toBe(t.color.dangerWash);
+    expect(pressed.minHeight).toBeGreaterThanOrEqual(t.layout.touchTarget);
+    expect(StyleSheet.flatten(label.props.style)).toMatchObject({ ...t.type.body, color: t.color.danger });
+    await ReactTestRenderer.act(async () => tree.unmount());
   });
 });

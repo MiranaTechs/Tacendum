@@ -19,15 +19,23 @@ import {
   type MachineProgress,
   type WithdrawalCandidate,
 } from '../legacyAgents';
-import { useTheme } from '../theme';
+import { useTheme, type Theme } from '../theme';
 import { InfoDisclosure } from './InfoDisclosure';
 import {
   InlineError,
   InlineNotice,
   OutlineButton,
-  RuledLabel,
   TextAction,
 } from './primitives';
+import {
+  field,
+  fieldFocused,
+  groupedCell,
+  groupedHeading,
+  groupedRow,
+  groupedRowBody,
+  placeholderColor,
+} from './recipes';
 import { DEVICE_NOUN } from '../deviceNoun';
 import { VAULT } from '../vault';
 
@@ -43,26 +51,26 @@ export const LEGACY_AGENTS_COPY = {
   lead: 'Tacendum no longer works with AI agents. Disconnect what earlier versions set up.',
   infoLabel: 'What disconnecting does',
   info: [
-    'Disconnect retires a machine’s key for good. It can never sign in or message you again.',
-    'Stop sharing takes back your permission for an agent to receive your messages. Tacendum tries to tell the rooms you share with it; people there on earlier versions may see a notice. You can write to it again only if no other record here marks it as an AI agent.',
+    'Disconnect retires a machine’s key for good. It can never connect to Tacendum or message you again.',
+    'Stop sharing takes back your permission for an agent to receive your messages. Tacendum tries to notify the chats you share with it. People using earlier versions may see a notice. You can write to it again only if no other record here marks it as an AI agent.',
     'A machine that isn’t listed here can be retired from the computer it runs on. The steps are in Tacendum’s source code: Settings › About › Source code.',
-    `Saved prompts are kept only on this ${DEVICE_NOUN}. Copy any you want to keep. Deleting or blocking a conversation deletes its saved prompts.`,
+    `Saved prompts are kept only on this ${DEVICE_NOUN}. Copy any you want to keep. Deleting a chat or blocking the person in it deletes its saved prompts.`,
     'Turn off sharing asks the server to withdraw any permission an earlier version gave an AI agent to receive your messages, even one never recorded here. If there was none, nothing changes.',
     'For an agent that isn’t listed, enter its Tacendum ID to turn off sharing with it.',
   ],
-  machinesHeader: 'YOUR MACHINES',
-  sharingHeader: 'SHARING',
+  machinesHeader: 'Your machines',
+  sharingHeader: 'Sharing',
   /** Accounts a room here names as an AI agent (its class there, or the AI
    * label on its messages) with no sharing recorded on this device. */
-  candidatesHeader: 'AI AGENTS IN YOUR ROOMS',
+  candidatesHeader: 'AI agents in your chats',
   candidateRooms: (rooms: readonly string[]) => `In ${rooms.join(', ')}`,
   /** Withdrawal only: asks the server, records and marks nothing here. */
   turnOff: 'Turn off sharing',
   /** The form for an agent no list here shows. */
-  byIdHeader: 'TURN OFF SHARING BY ID',
+  byIdHeader: 'Turn off sharing by ID',
   idLabel: 'Tacendum ID',
   idPlaceholder: 'Paste or type a Tacendum ID',
-  promptsHeader: 'SAVED PROMPTS',
+  promptsHeader: 'Saved prompts',
   machineState: {
     connected: 'Connected',
     disconnected: 'Disconnected',
@@ -88,11 +96,11 @@ export const LEGACY_AGENTS_COPY = {
   /** The footer of a conversation with a recognised AI agent, by record. */
   footer: {
     machine:
-      'This is one of your machines. Tacendum no longer works with AI agents, so this conversation is read-only.',
+      'This is one of your machines. Tacendum no longer works with AI agents, so this chat is read-only.',
     sibling:
-      'One of your other devices connected this machine. Tacendum no longer works with AI agents, so this conversation is read-only. Disconnect it from that device.',
+      'One of your other devices connected this machine. Tacendum no longer works with AI agents, so this chat is read-only. Disconnect it from that device.',
     grant:
-      'You allowed this AI agent to receive your messages. Tacendum no longer works with AI agents, so this conversation is read-only until you stop sharing.',
+      'You allowed this AI agent to receive your messages. Tacendum no longer works with AI agents, so this chat is read-only until you stop sharing.',
     disconnected: 'Disconnected.',
   },
 } as const;
@@ -263,25 +271,29 @@ export function LegacyAgentsSection({
   const machineRows = left ? withSettled(left.machines, machineResults) : [];
   const sharingRows = left ? withSettled(left.sharing, sharingResults) : [];
 
+  // The lines outside the cells stand in line with the cells' words.
+  const loose = { marginHorizontal: cellTextInset(t) };
   return (
     <View testID="legacy-agents">
       <Text
-        style={[t.type.body, styles.lead, { color: t.color.inkBody }]}
+        style={[t.type.body, styles.lead, loose, { color: t.color.inkBody }]}
         testID="legacy-agents-lead"
       >
         {COPY.lead}
       </Text>
-      <InfoDisclosure
-        label={COPY.infoLabel}
-        lines={COPY.info}
-        testID="legacy-agents-info"
-      />
-      {failedToLoad || candidatesFailed ? (
-        <InlineError message={COPY.loadFailed} testID="legacy-agents-load-error" />
-      ) : null}
+      <View style={loose}>
+        <InfoDisclosure
+          label={COPY.infoLabel}
+          lines={COPY.info}
+          testID="legacy-agents-info"
+        />
+        {failedToLoad || candidatesFailed ? (
+          <InlineError message={COPY.loadFailed} testID="legacy-agents-load-error" />
+        ) : null}
+      </View>
       {nothing ? (
         <Text
-          style={[t.type.compactBody, styles.lead, { color: t.color.inkMuted }]}
+          style={[t.type.compactBody, styles.lead, loose, { color: t.color.inkMuted }]}
           testID="legacy-agents-empty"
         >
           {COPY.empty}
@@ -290,7 +302,7 @@ export function LegacyAgentsSection({
 
       {machineRows.length > 0 ? (
         <>
-          <RuledLabel heading label={COPY.machinesHeader} marginTop={24} marginBottom={12} />
+          <GroupHeading label={COPY.machinesHeader} />
           <Sheet>
             {machineRows.map(({ row: machine, gone }, i) => (
               <MachineRow
@@ -309,7 +321,7 @@ export function LegacyAgentsSection({
 
       {sharingRows.length > 0 ? (
         <>
-          <RuledLabel heading label={COPY.sharingHeader} marginTop={24} marginBottom={12} />
+          <GroupHeading label={COPY.sharingHeader} />
           <Sheet>
             {sharingRows.map(({ row: agent, gone }, i) => (
               <SharingRow
@@ -328,7 +340,7 @@ export function LegacyAgentsSection({
 
       {candidates && candidates.length > 0 ? (
         <>
-          <RuledLabel heading label={COPY.candidatesHeader} marginTop={24} marginBottom={12} />
+          <GroupHeading label={COPY.candidatesHeader} />
           <Sheet>
             {candidates.map((candidate, i) => (
               <CandidateRow
@@ -345,7 +357,7 @@ export function LegacyAgentsSection({
 
       {left && left.prompts.length > 0 ? (
         <>
-          <RuledLabel heading label={COPY.promptsHeader} marginTop={24} marginBottom={12} />
+          <GroupHeading label={COPY.promptsHeader} />
           <Sheet>
             {left.prompts.map((prompt, i) => (
               <PromptRow key={prompt.id} prompt={prompt} first={i === 0} onChanged={changed} />
@@ -453,72 +465,78 @@ function WithdrawByIdForm() {
 
   return (
     <View testID="legacy-withdraw-id">
-      <RuledLabel heading label={COPY.byIdHeader} marginTop={24} marginBottom={12} />
-      <TextInput
-        value={value}
-        onChangeText={next => {
-          setValue(next);
-          setResult(undefined);
-        }}
-        onFocus={() => setFocused(true)}
-        onBlur={() => setFocused(false)}
-        placeholder={COPY.idPlaceholder}
-        placeholderTextColor={t.color.inkMuted}
-        accessibilityLabel={COPY.idLabel}
-        autoCapitalize="characters"
-        autoCorrect={false}
-        keyboardAppearance={t.scheme}
-        selectionColor={t.color.pine}
-        cursorColor={t.color.pine}
-        returnKeyType="done"
-        onSubmitEditing={() => void submit()}
-        testID="legacy-withdraw-id-input"
-        style={[
-          t.type.input,
-          styles.idInput,
-          {
-            minHeight: t.layout.buttonHeight,
-            borderRadius: t.radius.button,
-            backgroundColor: t.color.paperSheet,
-            color: t.color.inkStrong,
-            borderWidth: focused ? 2 : 1,
-            borderColor: focused ? t.color.pine : t.color.lineField,
-          },
-        ]}
-      />
-      <OutlineButton
-        label={COPY.turnOff}
-        size="compact"
-        onPress={() => void submit()}
-        disabled={busy || empty}
-        testID="legacy-withdraw-id-submit"
-        style={styles.action}
-      />
-      <OutcomeLine result={result} testID="legacy-withdraw-id" />
+      <GroupHeading label={COPY.byIdHeader} />
+      {/* The field stands in a cell, so its Surface fill reads against the
+          cell rather than against the grouped ground. */}
+      <View style={[groupedCell(t), { padding: t.space.s6 }]}>
+        <TextInput
+          value={value}
+          onChangeText={next => {
+            setValue(next);
+            setResult(undefined);
+          }}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
+          placeholder={COPY.idPlaceholder}
+          placeholderTextColor={placeholderColor(t)}
+          accessibilityLabel={COPY.idLabel}
+          autoCapitalize="characters"
+          autoCorrect={false}
+          keyboardAppearance={t.scheme}
+          selectionColor={t.color.pine}
+          cursorColor={t.color.pine}
+          returnKeyType="done"
+          onSubmitEditing={() => void submit()}
+          testID="legacy-withdraw-id-input"
+          style={[field(t), focused ? fieldFocused(t) : null]}
+        />
+        <OutlineButton
+          label={COPY.turnOff}
+          size="compact"
+          onPress={() => void submit()}
+          disabled={busy || empty}
+          testID="legacy-withdraw-id-submit"
+          style={styles.action}
+        />
+        <OutcomeLine result={result} testID="legacy-withdraw-id" />
+      </View>
     </View>
   );
 }
 
-/** The Settings sheet's anatomy: white ground, a hairline above and below,
- * running to the screen's edges. */
-function Sheet({ children }: { children: React.ReactNode }) {
+/** Where the words of a cell's rows start: the cell's side margin plus the
+ * rows' own inset. */
+function cellTextInset(t: Theme): number {
+  return (
+    (groupedCell(t).marginHorizontal as number) +
+    (groupedRow(t).paddingLeft as number)
+  );
+}
+
+/** A group's heading above its cell, offered to the screen reader's
+ * headings navigation. */
+function GroupHeading({ label }: { label: string }) {
   const t = useTheme();
   return (
-    <View
-      style={{
-        marginHorizontal: -t.layout.gutter,
-        backgroundColor: t.color.paperSheet,
-        borderColor: t.color.lineSoft,
-        borderTopWidth: t.hairline,
-        borderBottomWidth: t.hairline,
-      }}
+    <Text
+      accessible
+      accessibilityRole="header"
+      style={[groupedHeading(t), { marginTop: t.space.s8 }]}
     >
-      {children}
-    </View>
+      {label}
+    </Text>
   );
 }
 
-/** One row of a sheet: a hairline above every row but the first. */
+/** One cell of the grouped list, as Settings draws its cells. */
+function Sheet({ children }: { children: React.ReactNode }) {
+  const t = useTheme();
+  return <View style={groupedCell(t)}>{children}</View>;
+}
+
+/** One row of a cell: the grouped row, its words and actions stacked, with
+ * the hairline between rows from the words' left edge above every row but
+ * the first. */
 function Row({
   first,
   testID,
@@ -530,20 +548,12 @@ function Row({
 }) {
   const t = useTheme();
   return (
-    <View testID={testID}>
-      {first ? null : (
-        <View
-          style={{
-            marginLeft: t.layout.gutter,
-            height: t.hairline,
-            backgroundColor: t.color.lineSoft,
-          }}
-        />
-      )}
+    <View testID={testID} style={groupedRow(t)}>
       <View
         style={[
-          styles.row,
-          { paddingHorizontal: t.layout.gutter, minHeight: t.layout.rowHeight },
+          groupedRowBody(t, first),
+          styles.rowBody,
+          { paddingVertical: t.space.s4 },
         ]}
       >
         {children}
@@ -557,9 +567,9 @@ function RowText({ title, detail }: { title: string; detail?: string }) {
   const t = useTheme();
   return (
     <>
-      <Text style={[t.type.rowTitle, { color: t.color.inkStrong }]}>{title}</Text>
+      <Text style={[t.type.body, { color: t.color.inkStrong }]}>{title}</Text>
       {detail !== undefined ? (
-        <Text style={[t.type.compactBody, styles.detail, { color: t.color.inkMuted }]}>
+        <Text style={[t.type.secondary, styles.detail, { color: t.color.inkMuted }]}>
           {detail}
         </Text>
       ) : null}
@@ -1103,11 +1113,11 @@ const styles = StyleSheet.create({
   panel: { marginTop: 16 },
   panelRow: { paddingVertical: 8 },
   lead: { marginTop: 24, marginBottom: 4 },
-  row: { paddingVertical: 10 },
+  /** A row's body is a column: its words, then its actions and result. */
+  rowBody: { flexDirection: 'column', alignItems: 'stretch' },
   detail: { marginTop: 2 },
   prompt: { marginTop: 8 },
   action: { marginTop: 8, alignSelf: 'flex-start' },
   confirm: { marginTop: 8, gap: 4 },
   actions: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 4, marginLeft: -12 },
-  idInput: { paddingHorizontal: 14 },
 });

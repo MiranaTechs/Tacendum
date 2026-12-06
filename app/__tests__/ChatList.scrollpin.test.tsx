@@ -126,7 +126,6 @@ async function mount(
         onOpenChat={jest.fn()}
         onOpenProfile={jest.fn()}
         onStartChat={jest.fn()}
-        onStartRoom={jest.fn()}
       />,
     );
   });

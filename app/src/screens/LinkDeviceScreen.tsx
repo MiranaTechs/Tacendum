@@ -8,11 +8,12 @@ import { safetyGroups } from '../safety';
 import { useTheme } from '../theme';
 import {
   InlineError,
+  OutlineButton,
   PrimaryButton,
-  RuledLabel,
   ScreenHeader,
   TextAction,
 } from '../ui/primitives';
+import { card } from '../ui/recipes';
 import {
   LINKING_COPY,
   localDeviceClass,
@@ -74,7 +75,7 @@ function readError(error: unknown, source: ScanSource): string | null {
     return source === 'camera' ? null : LINKING_COPY.photoNoCode;
   }
   if (error instanceof qr.QrOwnId) {
-    return 'That is this device’s own code — scan the NEW device’s code.';
+    return 'That is this device’s own code. Scan the code on the new device.';
   }
   if (error instanceof qr.QrNotAnId) return 'That code isn’t a Tacendum ID.';
   if (error instanceof qr.QrAmbiguous) return LINKING_COPY.qrMultiple;
@@ -225,12 +226,18 @@ export function LinkDeviceScreen({
   return (
     <View style={[styles.screen, { backgroundColor: t.color.paperGround }]}>
       <ScreenHeader title="Link a device" onBack={onBack} testIDBack="link-device-back" />
-      <ScrollView contentContainerStyle={styles.body}>
+      <ScrollView contentContainerStyle={{
+        paddingHorizontal: t.layout.gutter,
+        paddingVertical: t.space.s6,
+        gap: t.space.s6,
+      }}>
         {phase.name === 'scan' && (
           <>
-            <Text style={[t.type.body, { color: t.color.inkStrong }]}>
-              {LINKING_COPY.scanIntro}
-            </Text>
+            <View style={{ gap: t.space.s4 }}>
+              {LINKING_COPY.scanIntro.split('\n').map(step => (
+                <Text key={step} style={[t.type.body, { color: t.color.inkStrong }]}>{step}</Text>
+              ))}
+            </View>
             {phase.error !== null && (
               <InlineError message={phase.error} testID="link-scan-error" />
             )}
@@ -241,9 +248,10 @@ export function LinkDeviceScreen({
                 void beginFrom(() => qr.readIdFromCamera(profile.userId), 'camera')
               }
             />
-            <TextAction
+            <OutlineButton
               label="Choose a photo of the code"
               testID="link-scan-photo"
+              style={{ width: '100%' }}
               onPress={() =>
                 void beginFrom(() => withPhotoPick(async () => {
                   const file = await pickImageFile('library');
@@ -262,28 +270,38 @@ export function LinkDeviceScreen({
           <Text style={[t.type.body, { color: t.color.inkMuted }]}>Fetching keys…</Text>
         )}
 
+        {(phase.name === 'code' || phase.name === 'waiting') && (
+          <>
+            <View style={{ gap: t.space.s4 }}>
+              <Text style={[t.type.secondary, { color: t.color.inkMuted }]}>Verification code</Text>
+              <View style={[card(t), styles.groups, { gap: t.space.s4 }]} testID="link-code">
+                {safetyGroups(phase.ceremony.code).map((group, i) => (
+                  <Text
+                    key={i}
+                    selectable
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.7}
+                    style={[t.type.verificationCode, styles.group, { color: t.color.inkStrong }]}
+                  >
+                    {group}
+                  </Text>
+                ))}
+              </View>
+            </View>
+          </>
+        )}
+
         {phase.name === 'code' && (
           <>
-            <RuledLabel label="Verification code" />
-            <View style={styles.groups} testID="link-code">
-              {safetyGroups(phase.ceremony.code).map((group, i) => (
-                <Text
-                  key={i}
-                  selectable
-                  style={[t.type.safetyNumber, styles.group, { color: t.color.inkStrong }]}
-                >
-                  {group}
-                </Text>
-              ))}
-            </View>
             <Text style={[t.type.body, { color: t.color.inkStrong }]}>
               {LINKING_COPY.codeInstruction}
             </Text>
-            <Text style={[t.type.compactBody, { color: t.color.inkMuted }]} testID="link-slot">
+            <Text style={[t.type.secondary, { color: t.color.inkMuted }]} testID="link-slot">
               {LINKING_COPY.newDeviceSlot(LINKING_COPY.slotLabel(phase.klass))}
             </Text>
             <PrimaryButton
-              label="The codes match"
+              label="Send link request"
               testID="link-confirm-code"
               disabled={phase.busy}
               onPress={confirm}
@@ -293,11 +311,13 @@ export function LinkDeviceScreen({
 
         {phase.name === 'waiting' && (
           <>
-            <Text style={[t.type.body, { color: t.color.inkStrong }]}>
-              {LINKING_COPY.waiting}
-            </Text>
+            <View style={{ gap: t.space.s4 }}>
+              {LINKING_COPY.waiting.split('\n').map(step => (
+                <Text key={step} style={[t.type.body, { color: t.color.inkStrong }]}>{step}</Text>
+              ))}
+            </View>
             <Text
-              style={[t.type.utilityData, { color: t.color.inkStrong }]}
+              style={[t.type.rowMeta, { color: t.color.inkMuted }]}
               testID="link-expires"
             >
               {LINKING_COPY.expiresIn(
@@ -333,7 +353,7 @@ export function LinkDeviceScreen({
         {phase.name === 'failed' && (
           <>
             <InlineError message={phase.message} testID="link-failed" />
-            <TextAction
+            <PrimaryButton
               label="Start again"
               testID="link-retry"
               onPress={() => setPhase({ name: 'scan', error: null })}
@@ -347,12 +367,10 @@ export function LinkDeviceScreen({
 
 const styles = StyleSheet.create({
   screen: { flex: 1 },
-  body: { padding: 20, gap: 16 },
   groups: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
     justifyContent: 'center',
   },
-  group: { letterSpacing: 1 },
+  group: { maxWidth: '100%' },
 });

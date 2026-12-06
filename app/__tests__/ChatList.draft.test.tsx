@@ -132,7 +132,6 @@ async function renderList(): Promise<ReactTestRenderer.ReactTestRenderer> {
         onOpenChat={jest.fn()}
         onOpenProfile={jest.fn()}
         onStartChat={jest.fn()}
-        onStartRoom={jest.fn()}
       />,
     );
   });
@@ -204,7 +203,7 @@ describe('a draft on the row', () => {
 
     const label = String(byId(tree, `chat-${SAM}`)[0]!.props.accessibilityLabel);
     // News still leads — an arrival is about them.
-    expect(label).toContain('new messages');
+    expect(label).toContain('2 new messages');
     // And what follows is what the row is showing.
     expect(label).toContain('Draft, about tomorrow');
     expect(label).not.toContain('see you');
@@ -216,7 +215,7 @@ describe('a draft on the row', () => {
     state.unread = [{ peerId: SAM, n: 2 }];
     const tree = await renderList();
     expect(String(byId(tree, `chat-${SAM}`)[0]!.props.accessibilityLabel)).toBe(
-      'Sam, new messages, see you',
+      'Sam, 2 new messages, see you',
     );
     await ReactTestRenderer.act(() => tree.unmount());
   });

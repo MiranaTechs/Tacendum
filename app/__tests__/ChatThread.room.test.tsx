@@ -26,6 +26,7 @@ import { ChatThreadScreen } from '../src/screens/ChatThreadScreen';
 import { clockLabel } from '../src/time';
 import { Avatar } from '../src/ui/Avatar';
 import { RoomMark } from '../src/ui/RoomMark';
+import { Icon } from '../src/ui/Icon';
 
 interface FakeDb {
   name: string;
@@ -246,16 +247,16 @@ test('membership announcements are attributed system sentences — counted, sove
   const text = renderedText(tree);
 
   // Counted (the owner's lane) and sovereign (the self lane).
-  expect(text).toContain('Ana started this room.');
+  expect(text).toContain('Ana started this group.');
   expect(text).toContain('Ana added Ben.');
   expect(text).toContain('Ben left.');
   // Declined, attributed, never silent — and the sentence names the
   // one writer whose roster writes count.
   expect(text).toContain(
-    'Cara tried to remove Ben. Only Ana can change who’s in this room.',
+    'Cara tried to remove Ben. Only Ana can change who’s in this group.',
   );
   expect(text).toContain(
-    'Cara tried to delete this room for everyone. Only Ana can do that.',
+    'Cara tried to delete this group for everyone. Only Ana can do that.',
   );
   // The applied timer announcement.
   expect(text).toContain('Cara set disappearing messages to 1 hour.');
@@ -297,7 +298,7 @@ test('an outsider row is tagged, attributed, and structurally distinct from a me
   const text = renderedText(tree);
 
   // Tagged and attributed (the sentence shape).
-  expect(text).toContain('Dan isn’t in this room.');
+  expect(text).toContain('Dan isn’t in this group.');
   // Never silently dropped: the words are real conversation.
   expect(text).toContain('wait, what happened?');
   // Structurally distinct: an outsider row exists, and no member-bubble
@@ -340,14 +341,14 @@ test('an outsider’s answer that arrived late keeps its full answer: drawn once
   const detail = 'The first is the cursor guard; the second is the retry budget.';
 
   // Attribution first, then the brief, then the full answer — once each.
-  expect(label.startsWith('Dan isn’t in this room.')).toBe(true);
+  expect(label.startsWith('Dan isn’t in this group.')).toBe(true);
   expect(label).toContain('They said: Two findings.');
   expect(label.split(detail)).toHaveLength(2);
   expect(label.indexOf('Two findings.')).toBeLessThan(label.indexOf(detail));
 
   // Drawn under the brief, inside the outsider row, once and selectable.
   const drawn = renderedTextOf(outsider);
-  expect(drawn).toContain('Dan isn’t in this room.');
+  expect(drawn).toContain('Dan isn’t in this group.');
   expect(drawn.indexOf('Two findings.')).toBeLessThan(drawn.indexOf(detail));
   const nodes = outsider.findAll(
     n => typeof n.type === 'string' && n.props.testID === `detail-body-${DAN}.M2`,
@@ -448,7 +449,7 @@ test('the room header wears the RoomMark and counts its people from the FOLD —
   const tree = await renderThread();
   const header = tree.root.findByProps({ testID: 'thread-room-header' });
 
-  // The signal: the walled square, not the person disc, in the same slot.
+  // The signal: the group's mark, not the person disc, in the same slot.
   expect(header.findAllByType(RoomMark).length).toBe(1);
   expect(header.findAllByType(Avatar).length).toBe(0);
 
@@ -463,7 +464,7 @@ test('the room header wears the RoomMark and counts its people from the FOLD —
   expect(header.props.accessibilityHint).toBe('Opens group details');
 });
 
-test('a 1:1 header is unchanged: the circle, "Just you two", and no room vocabulary anywhere', async () => {
+test('an unchecked 1:1 header keeps the circle and no subtitle', async () => {
   installRoomDb([]); // no anchor for BEN, so this thread is a person's
   const tree = await renderThread({ peerId: BEN });
 
@@ -477,9 +478,11 @@ test('a 1:1 header is unchanged: the circle, "Just you two", and no room vocabul
   expect(header.findAllByType(Avatar).length).toBe(1);
   expect(tree.root.findAllByType(RoomMark).length).toBe(0);
 
-  // The two-seat commitment stands, and the group's word appears nowhere.
+  // The empty history keeps its title, not the unchecked header.
   const text = renderedText(tree);
-  expect(text).toContain('Just you two');
+  expect(text).toContain('No messages yet');
+  expect(header.findAll(n => n.props.children === 'Just you two')).toHaveLength(0);
+  expect(header.findAllByProps({ testID: 'thread-safety-checked' })).toHaveLength(0);
   expect(text).not.toMatch(/\bRoom\b/);
   expect(text).not.toMatch(/\bGroup\b/);
   expect(text).not.toMatch(/\d+ (person|people)/);
@@ -504,10 +507,10 @@ test('Dynamic Type XXL cannot clip the room header: a floor-height control and a
   expect(style.minHeight).toBe(44);
   expect(style.height).toBeUndefined();
 
-  // The mark's monogram holds still inside its fixed box — letters that do
-  // not scale cannot clip against the walls (Avatar's own contract).
-  const markText = mark.findByType(Text);
-  expect(markText.props.allowFontScaling).toBe(false);
+  // The mark's icon holds still inside its fixed circle — an icon that does
+  // not scale cannot outgrow it (Avatar's own contract for its letters).
+  const markIcon = mark.findByType(Icon);
+  expect(markIcon.props.allowFontScaling).toBe(false);
 
   // The room name ellipsizes on its one line rather than clipping.
   const nameText = header
@@ -611,7 +614,7 @@ test('rooms send no read receipts, and the identity-change skip banner names who
   expect(skipped).toHaveBeenCalledWith(ROOM);
   const text = renderedText(tree);
   expect(text).toContain(
-    'Ben isn’t receiving messages in this room until you review their safety number change.',
+    'Ben isn’t receiving messages in this group until you review their safety number change.',
   );
   expect(
     tree.root.findAllByProps({ testID: 'composer-input' }).length,
@@ -623,10 +626,10 @@ test('the owner’s identity-change banner is one sentence louder — roster cha
   const tree = await renderThread();
   const text = renderedText(tree);
   expect(text).toContain(
-    'Ana isn’t receiving messages in this room until you review their safety number change.',
+    'Ana isn’t receiving messages in this group until you review their safety number change.',
   );
   expect(text).toContain(
-    'They run this room, so changes to who’s in it also wait until you review.',
+    'They’re the group creator. Changes to who’s in the group also wait until you review.',
   );
 });
 
@@ -811,7 +814,7 @@ test('a NON-OWNER share renders declined and attributed, exactly as a roster wri
   ]);
   const text = renderedText(await renderThread());
   expect(text).toContain(
-    'Ben tried to share 1 earlier message with Cara. Only Ana can share this room’s history.',
+    'Ben tried to share 1 earlier message with Cara. Only Ana can share this group’s history.',
   );
 });
 

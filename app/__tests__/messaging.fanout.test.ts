@@ -522,7 +522,7 @@ describe('a changed safety number skips that member loudly', () => {
     expect(messaging.skippedInRoom(ROOM)).toEqual([ben]);
     const banner = groupSafetySkipBanner(['Ben']);
     expect(banner).toContain('Ben’s safety number changed');
-    expect(banner).toContain('not receiving messages in this room');
+    expect(banner).toContain('not receiving messages in this group');
   });
 
   it('an identity change surfacing mid-compose skips that leg only; the rest still send', async () => {
@@ -677,7 +677,7 @@ describe('the honest copy', () => {
   it('the skip banner names every skipped member and never renders empty', () => {
     expect(groupSafetySkipBanner([])).toBeNull();
     expect(groupSafetySkipBanner(['Ben'])).toBe(
-      'Ben’s safety number changed. They are not receiving messages in this room until you review it.',
+      'Ben’s safety number changed. They are not receiving messages in this group until you review it.',
     );
     const two = groupSafetySkipBanner(['Ben', 'Cara'])!;
     expect(two).toContain('Ben and Cara');

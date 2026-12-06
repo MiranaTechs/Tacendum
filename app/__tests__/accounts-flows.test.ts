@@ -27,10 +27,12 @@ import type { AccountsNoticeFrame } from '@tacendum/shared';
 import { ApiRequestError } from '../src/api';
 import * as accounts from '../src/accounts';
 import {
+  currentRoster,
   dissolveGrouping,
   handleAccountsNoticeFrame,
   onRecoveryNotice,
   onPeerRosterNotice,
+  reconcilePendingLink,
   type LinkingDeps,
   type PeerRosterNotice,
 } from '../src/linking';
@@ -104,9 +106,15 @@ function fakeDeps(
         state.calls.push('authChallenge');
         return { challenge: 'CHAL' };
       },
-      getPrekeyBundle: async () => {
+      getPrekeyBundle: async (_token, userId) => {
         state.calls.push('getPrekeyBundle');
-        throw new Error('no bundle in this suite');
+        return {
+          userId,
+          registrationId: 7,
+          identityKey: 'IDKEY',
+          signedPrekey: { keyId: 1, pub: 'AA==', sig: 'AA==' },
+          kyberPrekey: { keyId: 1, pub: 'AA==', sig: 'AA==' },
+        };
       },
     },
     crypto: {
@@ -145,6 +153,7 @@ function fakeDeps(
         state.calls.push('setLocalName');
       },
       loadLinkGroup: async () => state.group,
+      loadPendingLinkCeremony: async () => null,
       saveLinkGroup: async (groupId, rosterEpoch) => {
         state.group = { groupId, rosterEpoch };
       },
@@ -152,6 +161,12 @@ function fakeDeps(
         state.calls.push('upsertLinkedDevice');
       },
     },
+    removeUsername: async () => 'ok',
+    readIdentifierState: async () => ({
+      source: 'state', eligibility: 'needs_verification', emailLinked: false,
+      holdsUsername: false, phoneLinked: false, cooldownUntil: null,
+      usernameSince: null, emailSince: null, usernameFindable: null, emailFindable: null,
+    }),
     dissolve: async () => {
       state.calls.push('dissolve');
     },
@@ -232,7 +247,7 @@ describe('email attach — refusal-first', () => {
 
   it('downgrade tolerates an already-gone identifier and still dissolves', async () => {
     const { deps, state } = fakeDeps(refusing('emailUnlink'));
-    state.identifier = null;
+    state.group = { groupId: GROUP, rosterEpoch: 2 };
     expect(await accounts.downgradeToAnonymous(deps)).toBe('downgraded');
     expect(state.calls).toContain('dissolve');
   });
@@ -952,6 +967,194 @@ describe('a REFUSED request-code, consent or remove drops the cached account sta
   });
 });
 
+describe('removing identifiers', () => {
+  function fixture(grouped: boolean) {
+    const { deps, state } = fakeDeps();
+    const email = 'alice@example.com';
+    const username = 'alice_7';
+    const relay = { email: true, username: true, linked: grouped, refuseUsername: false };
+    let localUsername: db.UsernameIdentifierRow | null = {
+      username, discoverable: true, claimedAt: NOW_MS,
+    };
+    state.group = grouped ? { groupId: GROUP, rosterEpoch: 2 } : null;
+    state.identifier = {
+      email, discoverable: true, verifiedAt: NOW_MS,
+      pendingEmail: null, pendingRequestedAt: null, restoredAt: null,
+    };
+    deps.api.emailUnlink = async () => {
+      if (!relay.email) throw REFUSAL;
+      relay.email = false;
+    };
+    deps.dissolve = async () => {
+      if (!relay.linked) return;
+      relay.linked = false;
+      relay.username = false;
+    };
+    const unknownFacts = {
+      source: 'state', eligibility: 'eligible', phoneLinked: false,
+      cooldownUntil: null, usernameSince: null, emailSince: null,
+      usernameFindable: null, emailFindable: null,
+    } as const;
+    const readIdentifierState = async (): Promise<accounts.IdentifierState> => ({
+      ...unknownFacts, emailLinked: relay.email, holdsUsername: relay.username,
+    });
+    const nameDeps: accountsUsername.AccountsUsernameDeps = {
+      api: {
+        usernameClaim: async () => undefined,
+        usernameRename: async () => undefined,
+        setUsernameDiscoverable: async () => undefined,
+        usernameUnlink: async () => {
+          if (!relay.username || relay.refuseUsername) throw REFUSAL;
+          relay.username = false;
+        },
+        discoveryLookupUsername: async (token, name) => {
+          if (token !== 'eligible-peer' || name !== username || !relay.username) throw REFUSAL;
+          return { members: [{ userId: SELF, class: 'phone' }], rosterVersion: 1 };
+        },
+      },
+      db: {
+        loadUsernameIdentifier: async () => localUsername,
+        saveUsernameIdentifier: async row => { localUsername = row; },
+        clearUsernameIdentifier: async () => { localUsername = null; },
+        loadUsernameCooldown: async () => null,
+        saveUsernameCooldown: async () => undefined,
+        clearUsernameCooldown: async () => undefined,
+        saveUsernameUnlink: async () => undefined,
+        clearUsernameUnlink: async () => undefined,
+      },
+      token: deps.token,
+      now: deps.now,
+    };
+    const removeUsername = jest.fn(() => accountsUsername.unlinkUsername(nameDeps));
+    deps.db.clearUsernameIdentifier = nameDeps.db.clearUsernameIdentifier;
+    return {
+      deps: { ...deps, readIdentifierState, removeUsername },
+      relay, state, removeUsername,
+      localUsername: () => localUsername,
+      lookup: () => accountsUsername.discoverySearchByUsername(username, {
+        ...nameDeps, token: async () => 'eligible-peer',
+      }),
+    };
+  }
+
+  it.each([false, true])('removes both claims before reporting success (linked devices: %s)', async grouped => {
+    const f = fixture(grouped);
+    expect(await f.lookup()).toMatchObject({ outcome: 'found', anchor: SELF });
+    expect(await accounts.downgradeToAnonymous(f.deps)).toBe('downgraded');
+    expect(f.relay).toMatchObject({ email: false, username: false, linked: false });
+    expect(f.state.identifier).toBeNull();
+    expect(f.localUsername()).toBeNull();
+    expect(f.removeUsername).toHaveBeenCalledTimes(grouped ? 0 : 1);
+    expect(await f.lookup()).toEqual({ outcome: 'no_match' });
+  });
+
+  it('a refused username removal can be retried without restoring the email', async () => {
+    const f = fixture(false);
+    f.relay.refuseUsername = true;
+    expect(await accounts.downgradeToAnonymous(f.deps)).toBe('usernameRemaining');
+    expect(f.state.identifier).toBeNull();
+    expect(f.localUsername()?.username).toBe('alice_7');
+    expect(await f.lookup()).toMatchObject({ outcome: 'found' });
+    f.relay.refuseUsername = false;
+    expect(await accounts.downgradeToAnonymous(f.deps)).toBe('downgraded');
+    expect(await f.lookup()).toEqual({ outcome: 'no_match' });
+  });
+
+  it('a refused dissolve cannot report the devices separated', async () => {
+    const f = fixture(true);
+    f.deps.dissolve = async () => { throw REFUSAL; };
+    expect(await accounts.downgradeToAnonymous(f.deps)).toBe('devicesUnconfirmed');
+    expect(f.state.identifier).toBeNull();
+    expect(f.relay).toMatchObject({ email: false, username: true, linked: true });
+  });
+
+  it('an accepted link with unfinished reconciliation cannot be reported separate', async () => {
+    const f = fixture(false);
+    const link = linkingFake().deps;
+    const pending: Awaited<ReturnType<typeof link.db.loadPendingLinkCeremony>> = {
+      createdAt: NOW_MS,
+      offerJson: JSON.stringify({
+        groupId: GROUP,
+        rosterEpoch: 1,
+        offerNonce: '01HQNNNN00000000000000000N',
+        expiresAt: NOW_MS / 1000 + 60,
+        acceptorUserId: OTHER,
+        acceptorClass: 'tablet',
+        acceptorIdentityKey: 'other-key',
+      }),
+    };
+    link.db.loadPendingLinkCeremony = async () => pending;
+    const deps = {
+      ...f.deps,
+      db: { ...f.deps.db, loadPendingLinkCeremony: link.db.loadPendingLinkCeremony },
+    };
+    const baseBundle = await link.api.getPrekeyBundle('bearer', SELF);
+    const acceptedBundle = {
+      ...baseBundle, rosterVersion: 2, siblings: [{ userId: OTHER, class: 'tablet' as const }],
+    };
+    let failRead!: () => void;
+    let started!: () => void;
+    const reading = new Promise<void>(resolve => { started = resolve; });
+    link.api.getPrekeyBundle = async (_token, userId) => {
+      if (userId === SELF) return acceptedBundle;
+      await new Promise<void>((_, reject) => {
+        failRead = () => reject(new Error('offline'));
+        started();
+      });
+      return { ...baseBundle, userId: OTHER, identityKey: 'other-key',
+        rosterVersion: 2, siblings: [{ userId: SELF, class: 'phone' }] };
+    };
+    deps.api.getPrekeyBundle = link.api.getPrekeyBundle;
+    const reconciliation = reconcilePendingLink(link);
+    await reading;
+    expect(await currentRoster(link)).toEqual([]);
+    const whileHeld = await accounts.downgradeToAnonymous(deps);
+    failRead();
+    expect(await reconciliation).toBe(false);
+    expect(await currentRoster(link)).toEqual([]);
+    expect([whileHeld, await accounts.downgradeToAnonymous(deps)]).toEqual([
+      'devicesUnconfirmed', 'devicesUnconfirmed',
+    ]);
+  });
+
+  it.each(['linked', 'failed', 'incomplete', 'hidden'] as const)(
+    'an empty local record does not establish separation when the account roster is %s',
+    async result => {
+      const f = fixture(false);
+      const baseBundle = await linkingFake().deps.api.getPrekeyBundle('bearer', SELF);
+      const deps = {
+        ...f.deps,
+        db: { ...f.deps.db, loadPendingLinkCeremony: async () => null },
+      };
+      deps.api.getPrekeyBundle = async () => {
+        if (result === 'failed') throw new Error('offline');
+        if (result === 'hidden') return baseBundle;
+        return result === 'linked'
+          ? { ...baseBundle, rosterVersion: 2, siblings: [{ userId: OTHER, class: 'tablet' }] }
+          : { ...baseBundle, rosterVersion: 2 };
+      };
+      if (result === 'hidden') {
+        const read = deps.readIdentifierState!;
+        deps.readIdentifierState = async () => ({ ...await read(), emailLinked: null, eligibility: 'refused' });
+      }
+      expect(await accounts.downgradeToAnonymous(deps)).toBe('devicesUnconfirmed');
+    },
+  );
+
+  it('a failed local group read does not establish separation', async () => {
+    const f = fixture(false);
+    f.deps.db.loadLinkGroup = async () => { throw new Error('unavailable'); };
+    expect(await accounts.downgradeToAnonymous(f.deps)).toBe('devicesUnconfirmed');
+  });
+
+  it('a refused email unlink does not prove the email is gone', async () => {
+    const f = fixture(false);
+    f.deps.api.emailUnlink = async () => { throw REFUSAL; };
+    expect(await accounts.downgradeToAnonymous(f.deps)).toBe('failed');
+    expect(f.state.identifier?.email).toBe('alice@example.com');
+    expect(f.removeUsername).not.toHaveBeenCalled();
+  });
+});
 describe('the downgrade takes the username rows with it where a ceremonial group dissolved', () => {
   function withUsernameRows(group: { groupId: string; rosterEpoch: number } | null) {
     const made = fakeDeps();
@@ -982,9 +1185,28 @@ describe('the downgrade takes the username rows with it where a ceremonial group
     expect(cleared).toEqual(['username', 'unlink', 'cooldown']);
   });
 
-  it('a lazily minted solo founder (no local group): the name survives the email leg, so the rows stay', async () => {
+  it('an account with no local group preserves the username unlink and cooldown memories', async () => {
     const { deps, cleared } = withUsernameRows(null);
     expect(await accounts.downgradeToAnonymous(deps)).toBe('downgraded');
     expect(cleared).toEqual([]);
+  });
+});
+
+describe('what a removal answer means, in words the screens may spell', () => {
+  it('maps each of the five answers to its own neutral result', () => {
+    const answers: accounts.DowngradeOutcome[] = [
+      'downgraded',
+      'failed',
+      'usernameRemaining',
+      'usernameUnconfirmed',
+      'devicesUnconfirmed',
+    ];
+    expect(answers.map(answer => accounts.downgradeResult(answer))).toEqual([
+      'done',
+      'failed',
+      'nameRemaining',
+      'nameUnconfirmed',
+      'devicesUnconfirmed',
+    ]);
   });
 });

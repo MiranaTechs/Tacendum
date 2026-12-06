@@ -1,17 +1,5 @@
-/**
- * An emoji-only message is drawn large and without a bubble — the messenger
- * convention: "👍" is a gesture, not a sentence, and a sentence-sized glyph
- * in a bubble reads as a typo.
- *
- * The rules pinned here:
- *  - one to three emoji, and nothing else, render at the display size with
- *    no bubble surface (no fill, no edge);
- *  - words beside an emoji, or four or more emoji, keep the ordinary bubble;
- *  - a flag (two regional indicators) is one emoji; a skin-toned or
- *    joined sequence is one emoji;
- *  - the delivery tick still rides an outbound jumbo row.
- *
- * Harness copied from ChatThread.revise.test.tsx. */
+/** Emoji-only messages keep their display size and the same bubble and
+ * delivery treatments as messages with words. */
 
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
@@ -55,8 +43,6 @@ const MINE = row({
   body: '🙏',
   ts: T0 + 4,
 });
-/** An edited jumbo send: the "edited" mark rides the same transparent
- * surface the tick does. */
 const MINE_EDITED = row({
   msgId: '01MINEEDIT',
   direction: 'out',
@@ -65,8 +51,6 @@ const MINE_EDITED = row({
   ts: T0 + 4.5,
   editedAt: T0 + 5,
 });
-/** The control: an outbound row on the ordinary pine slab, where the inks
- * must stay the on-pine pair. */
 const MINE_WORDS = row({
   msgId: '01MINEWORDS',
   direction: 'out',
@@ -146,7 +130,7 @@ function bubble(tree: ReactTestRenderer.ReactTestRenderer, msgId: string, words:
 
 const t = themeTokens();
 
-test('one to three emoji alone: display size, no fill, no edge', async () => {
+test('one to three emoji alone: display size on a filled bubble without an edge', async () => {
   const tree = await renderThread();
   for (const [id, words] of [
     ['01ONE', '👍'],
@@ -157,8 +141,8 @@ test('one to three emoji alone: display size, no fill, no edge', async () => {
   ] as const) {
     const b = bubble(tree, id, words);
     expect(b.type.fontSize).toBe(t.type.display.fontSize);
-    expect(b.surface.backgroundColor).toBe('transparent');
-    expect(b.surface.borderColor).toBe('transparent');
+    expect(b.surface.backgroundColor).toBe(id === '01MINE' ? t.color.bubbleOut : t.color.bubbleIn);
+    expect(b.surface.borderWidth).toBe(0);
   }
   await ReactTestRenderer.act(() => tree.unmount());
 });
@@ -172,7 +156,7 @@ test('words beside an emoji, or four emoji, keep the ordinary bubble', async () 
   ] as const) {
     const b = bubble(tree, id, words);
     expect(b.type.fontSize).toBe(t.type.message.fontSize);
-    expect(b.surface.backgroundColor).toBe(t.color.paperSheet);
+    expect(b.surface.backgroundColor).toBe(t.color.bubbleIn);
   }
   await ReactTestRenderer.act(() => tree.unmount());
 });
@@ -185,26 +169,14 @@ test('the delivery tick still rides an outbound jumbo row', async () => {
   await ReactTestRenderer.act(() => tree.unmount());
 });
 
-/**
- * THE GATE'S DEFECT. The jumbo surface goes transparent, but the tick and
- * the "edited" mark kept their ON-PINE inks: near-white on the white
- * thread ground in light mode, and the READ tick — the one state the glyph
- * exists to distinguish — invisible in both. The photo status already
- * solves exactly this for a paper-coloured surface; a jumbo row is the same
- * problem.
- *
- * Off the bubble, read is forest and delivered is tickMuted: a gray that
- * differs from the forest in luminance, so the read state is never told by
- * hue alone (inkMuted sat at the forest's own lightness).
- */
-test('an outbound jumbo row inks its tick for paper, not for pine', async () => {
+test('an outbound emoji-only row inks its tick for its filled bubble', async () => {
   const tree = await renderThread();
   const status = tree.root
     .findAll(n => n.props.testID === 'status-01MINE-delivered')
     .find(n => typeof n.type !== 'string')!;
   const tick = status.findByType(TickGlyph);
-  expect(tick.props.color).toBe(t.color.tickMuted);
-  expect(tick.props.readColor).toBe(t.color.pine);
+  expect(tick.props.color).toBe(t.color.onBubbleOutTick);
+  expect(tick.props.readColor).toBe(t.color.bubbleOutReadTick);
 
   // The ordinary pine bubble is untouched: on pine the inks must stay on-pine.
   const plain = tree.root
@@ -214,12 +186,12 @@ test('an outbound jumbo row inks its tick for paper, not for pine', async () => 
   await ReactTestRenderer.act(() => tree.unmount());
 });
 
-test('the "edited" mark on a jumbo send is inked for paper too', async () => {
+test('the edited mark on an emoji-only send uses the outgoing secondary ink', async () => {
   const tree = await renderThread();
   const mark = tree.root
     .findAll(n => n.props.testID === 'edited-01MINEEDIT')
     .find(n => typeof n.type === 'string')!;
-  expect(StyleSheet.flatten(mark.props.style).color).toBe(t.color.inkMuted);
+  expect(StyleSheet.flatten(mark.props.style).color).toBe(t.color.onBubbleOutMuted);
   await ReactTestRenderer.act(() => tree.unmount());
 });
 
@@ -229,10 +201,9 @@ test('an ordinary outbound bubble still inks its tick and mark for pine', async 
     .findAll(n => n.props.testID === 'status-01MINEWORDS-sent')
     .find(n => typeof n.type !== 'string')!;
   const tick = status.findByType(TickGlyph);
-  // On the forest slab: sent and delivered in the in-bubble tick gray, read
-  // in the bubble's own white words, so the two states differ in luminance.
+  // Read uses its own ink in the same bubble.
   expect(tick.props.color).toBe(t.color.onBubbleOutTick);
-  expect(tick.props.readColor).toBe(t.color.onBubbleOut);
+  expect(tick.props.readColor).toBe(t.color.bubbleOutReadTick);
   expect(tick.props.color).not.toBe(tick.props.readColor);
   const mark = tree.root
     .findAll(n => n.props.testID === 'edited-01MINEWORDS')

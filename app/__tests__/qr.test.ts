@@ -26,6 +26,7 @@ import {
   selfPayload,
   writeShareImage,
 } from '../src/qr';
+import { themeTokens } from '../src/theme';
 
 /**
  * Reading a QR must produce a string and nothing else — no prekey fetch, no
@@ -101,7 +102,8 @@ const ID = '01HZX8K3QW9YB2N4M5PRTVJ7CD';
 /** A third account, for the ambiguity case. */
 const OTHER_ID = '01HZY9M4RX0ZC3P5N6QSTVK8DE';
 
-const INK = { darkHex: '#181818', lightHex: '#FFFFFF' };
+const qrPalette = themeTokens('light').color;
+const INK = { darkHex: qrPalette.inkStrong, lightHex: qrPalette.paperGround };
 const FILE = 'file:///tmp/photo.heic';
 
 describe('selfPayload', () => {
@@ -217,9 +219,18 @@ describe('readIdFromImage — the one id in that picture', () => {
     await expect(readIdFromImage(FILE, SELF_ID)).resolves.toBe(ID);
   });
 
-  test('tolerates an id someone wrapped in a sentence before printing it', async () => {
-    nativeQr.__qr.state.payloads = [`My Tacendum ID is ${ID}`];
-    await expect(readIdFromImage(FILE, SELF_ID)).resolves.toBe(ID);
+  test.each([
+    ['a sentence', `My Tacendum ID is ${ID}`],
+    ['two IDs', `${ID} ${OTHER_ID}`],
+    ['a scheme', `scheme://${ID}`],
+    ['a path', `host/path/${ID}`],
+    ['grouping', ID.match(/.{1,4}/g)!.join(' ')],
+    ['lowercase', ID.toLowerCase()],
+  ])('both decoders refuse %s inside one symbol', async (_shape, payload) => {
+    nativeQr.__qr.state.payloads = [payload];
+    await expect(readIdFromImage(FILE, SELF_ID)).rejects.toBeInstanceOf(QrNotAnId);
+    nativeQr.__qr.state.payloads = [payload];
+    await expect(readIdFromCamera(SELF_ID)).rejects.toBeInstanceOf(QrNotAnId);
   });
 
   test('one symbol reported twice is not ambiguity', async () => {

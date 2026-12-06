@@ -3,10 +3,11 @@
 // platform-specific wording in the screen's copy deck.
 import React, { useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import Svg, { Circle, Path } from 'react-native-svg';
 import { useTheme } from '../theme';
 import { CloseGlyph } from '../ui/AttachGlyph';
+import { Icon } from '../ui/Icon';
 import { InfoDisclosure } from '../ui/InfoDisclosure';
+import { fieldFocused, placeholderColor, searchField, searchGlyph, searchInput } from '../ui/recipes';
 
 /**
  * Everything the bar says, handed in from the thread's own deck.
@@ -36,22 +37,6 @@ export interface FindCopy {
   findAbout: readonly string[];
 }
 
-/**
- * The magnifier that opens find, for the header's trailing group.
- *
- * DRAWN, not typed. It began as the character `⌕` (U+2315) in the mono
- * face; Roboto Mono has no such glyph, so on any device whose fallback
- * chain misses it the release's headline affordance is an empty box — and
- * no jest run can see that, because the test renderer has no fonts. This is
- * the house pattern instead (`AttachGlyph`, `CallGlyph`): stroked line art
- * in a 24×24 box, taking its colour from the caller, hidden from VoiceOver
- * because the button around it already carries the label.
- *
- * A FIXED `size` avoids font scaling entirely: a drawing has no font to scale
- * with, so the control cannot grow out of its 44pt target at any text size.
- * That is what keeps a three-target header from clipping at XXL — the
- * glyphs are fixed and the title, which wraps under a 1.8× cap, compresses.
- */
 export function FindGlyph({
   size = 22,
   color,
@@ -59,24 +44,7 @@ export function FindGlyph({
   size?: number;
   color: string;
 }): React.JSX.Element {
-  return (
-    <Svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      accessibilityElementsHidden
-      importantForAccessibility="no-hide-descendants"
-    >
-      <Circle cx="10.6" cy="10.6" r="6.35" stroke={color} strokeWidth={1.9} fill="none" />
-      <Path
-        d="m15.35 15.35 4.4 4.4"
-        stroke={color}
-        strokeWidth={1.9}
-        strokeLinecap="round"
-        fill="none"
-      />
-    </Svg>
-  );
+  return <Icon name="search-outline" size={size} color={color} />;
 }
 
 export function FindBar({
@@ -129,15 +97,14 @@ export function FindBar({
       style={[
         styles.bar,
         {
+          minHeight: t.layout.headerHeight,
           paddingHorizontal: t.layout.gutter,
           paddingVertical: t.space.s4,
           gap: t.space.s4,
-          borderBottomColor: t.color.lineSoft,
-          borderBottomWidth: t.hairline,
         },
       ]}
     >
-      <View style={[styles.row, { gap: t.space.s5 }]}>
+      <View style={[styles.row, { gap: t.space.s2 }]}>
         <Pressable
           onPress={onClose}
           accessibilityRole="button"
@@ -153,48 +120,40 @@ export function FindBar({
             pressed && { backgroundColor: t.color.pineWash },
           ]}
         >
-          <CloseGlyph size={20} color={t.color.inkStrong} />
+          <CloseGlyph size={t.layout.icon.header} color={t.color.pine} />
         </Pressable>
 
-        <TextInput
-          value={value}
-          onChangeText={onChange}
-          onFocus={() => setFocused(true)}
-          onBlur={() => setFocused(false)}
-          placeholder={copy.findPlaceholder}
-          placeholderTextColor={t.color.inkMuted}
-          accessibilityLabel={copy.findPlaceholder}
-          // The lookup field's hygiene: nothing here is a sentence, so
-          // autocorrect and a capital first letter would only fight the
-          // person. `returnKeyType` is the keyboard's own word — the COPY
-          // never says "search".
-          autoCorrect={false}
-          autoCapitalize="none"
-          returnKeyType="search"
-          clearButtonMode="while-editing"
-          autoFocus
-          // The system keyboard follows the palette, the selection is pine,
-          // and the placeholder is muted ink — the three theming props every
-          // field in this app carries. The caret is named too: left alone,
-          // Android draws it from the system's day or night accent rather
-          // than the palette chosen in the app.
-          keyboardAppearance={t.scheme}
-          selectionColor={t.color.pine}
-          cursorColor={t.color.pine}
-          testID="thread-find-field"
-          style={[
-            t.type.input,
-            styles.field,
-            {
-              minHeight: t.layout.touchTarget,
-              borderRadius: t.radius.button,
-              backgroundColor: t.color.paperSheet,
-              color: t.color.inkStrong,
-              borderWidth: focused ? 2 : 1,
-              borderColor: focused ? t.color.pine : t.color.lineField,
-            },
-          ]}
-        />
+        <View testID="thread-find-search-box" style={[searchField(t), styles.searchBox, focused && fieldFocused(t)]}>
+          <Icon {...searchGlyph(t)} />
+          <TextInput
+            value={value}
+            onChangeText={onChange}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
+            placeholder={copy.findPlaceholder}
+            placeholderTextColor={placeholderColor(t)}
+            accessibilityLabel={copy.findPlaceholder}
+            // The lookup field's hygiene: nothing here is a sentence, so
+            // autocorrect and a capital first letter would only fight the
+            // person. `returnKeyType` is the keyboard's own word — the COPY
+            // never says "search".
+            autoCorrect={false}
+            autoCapitalize="none"
+            returnKeyType="search"
+            clearButtonMode="while-editing"
+            autoFocus
+            // The system keyboard follows the palette, the selection is pine,
+            // and the placeholder is muted ink — the three theming props every
+            // field in this app carries. The caret is named too: left alone,
+            // Android draws it from the system's day or night accent rather
+            // than the palette chosen in the app.
+            keyboardAppearance={t.scheme}
+            selectionColor={t.color.pine}
+            cursorColor={t.color.pine}
+            testID="thread-find-field"
+            style={[searchInput(t), styles.input, { minHeight: t.layout.touchTarget }]}
+          />
+        </View>
 
         {settled && total > 0 ? (
           <Text
@@ -203,7 +162,9 @@ export function FindBar({
             // the steppers off a narrow header when the text size grows.
             numberOfLines={1}
             maxFontSizeMultiplier={1.4}
-            style={[t.type.timeStatus, { color: t.color.inkMuted }]}
+            adjustsFontSizeToFit
+            minimumFontScale={0.7}
+            style={[t.type.timeStatus, styles.count, { color: t.color.inkMuted }]}
           >
             {copy.findCount(cursor + 1, total)}
           </Text>
@@ -229,15 +190,7 @@ export function FindBar({
             pressed && { backgroundColor: t.color.pineWash },
           ]}
         >
-          <Text
-            allowFontScaling={false}
-            style={[
-              t.type.iconGlyph,
-              { color: atOldest ? t.color.inkMuted : t.color.inkStrong },
-            ]}
-          >
-            ↑
-          </Text>
+          <Icon name="arrow-up" size={t.layout.icon.header} color={atOldest ? t.color.inkMuted : t.color.pine} />
         </Pressable>
         <Pressable
           onPress={onPrevious}
@@ -256,15 +209,7 @@ export function FindBar({
             pressed && { backgroundColor: t.color.pineWash },
           ]}
         >
-          <Text
-            allowFontScaling={false}
-            style={[
-              t.type.iconGlyph,
-              { color: atNewest ? t.color.inkMuted : t.color.inkStrong },
-            ]}
-          >
-            ↓
-          </Text>
+          <Icon name="arrow-down" size={t.layout.icon.header} color={atNewest ? t.color.inkMuted : t.color.pine} />
         </Pressable>
       </View>
 
@@ -306,8 +251,10 @@ const styles = StyleSheet.create({
   // Never shorter than the header it replaces (`ScreenHeader`'s own
   // `minHeight`), so opening and closing find does not shift the list up
   // and down under the eye of someone trying to read a match.
-  bar: { flexDirection: 'column', minHeight: 56 },
+  bar: { flexDirection: 'column' },
   row: { flexDirection: 'row', alignItems: 'center' },
   target: { alignItems: 'center', justifyContent: 'center' },
-  field: { flex: 1, minWidth: 0, paddingHorizontal: 12 },
+  searchBox: { flex: 1, minWidth: 0 },
+  input: { minWidth: 0 },
+  count: { flexShrink: 1, maxWidth: '25%' },
 });

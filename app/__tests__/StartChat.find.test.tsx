@@ -35,6 +35,7 @@ import { LINKING_COPY } from '../src/linkingCopy';
 import { messaging } from '../src/messaging';
 import * as reauth from '../src/reauth';
 import { COPY, StartChatScreen } from '../src/screens/StartChatScreen';
+import { FoundCard } from '../src/screens/startChat/FoundCard';
 import {
   LOOKUPS_PER_DAY,
   LOOKUPS_PER_MINUTE,
@@ -42,8 +43,9 @@ import {
 } from '../src/screens/startChat/useReachLookup';
 import { session } from '../src/session';
 import { ThemeProvider, themeTokens } from '../src/theme';
-import { Avatar } from '../src/ui/Avatar';
+import { Avatar, circleColours } from '../src/ui/Avatar';
 import { InfoDisclosure } from '../src/ui/InfoDisclosure';
+import * as recipes from '../src/ui/recipes';
 
 jest.mock('react-native-image-picker', () => ({
   launchImageLibrary: jest.fn(),
@@ -96,13 +98,7 @@ const PROFILE: db.ProfileRow = {
 const PEER = '01BX5ZZKBKACTAV9WEVGEMMVRZ';
 const ANCHOR = '01HQZZZZ00000000000000000A';
 const PHOTO = 'file:///tmp/picked/IMG_0042.HEIC';
-// RE-CUT (D3, fix/username-discovery 2026-10-08): the miss now says how the
-// day's searches work — shared by the account's linked devices, reset at
-// midnight UTC — where it used to name "today's searches" and nothing else.
-const MISS_EMAIL =
-  'No match — or your account is under three days old, or today’s searches are used up. Tacendum cannot tell you which, by design. Searches are shared by your linked devices and reset at midnight UTC.';
-const MISS_NAME =
-  'No match — or you’ve used today’s searches. Tacendum cannot tell you which, by design. Searches are shared by your linked devices and reset at midnight UTC.';
+const MISS = 'No match. Check what they sent you. They may not have chosen to be found. You can ask for their QR code.';
 
 const VERIFIED: db.AccountIdentifierRow = {
   email: 'me@example.com',
@@ -164,6 +160,7 @@ async function advance(ms: number): Promise<void> {
 
 async function render(
   opts: {
+    onBack?: jest.Mock;
     onOpenChat?: jest.Mock;
     onOpenAccountEmail?: jest.Mock;
     initialDraft?: string;
@@ -174,7 +171,7 @@ async function render(
   const screen = (
     <StartChatScreen
       profile={PROFILE}
-      onBack={jest.fn()}
+      onBack={opts.onBack ?? jest.fn()}
       onOpenChat={opts.onOpenChat ?? jest.fn()}
       onOpenAccountEmail={opts.onOpenAccountEmail ?? jest.fn()}
       initialDraft={opts.initialDraft}
@@ -337,19 +334,20 @@ describe('found: the typed text, never an ID, and the tap opens the chat', () =>
     await findEmail(tree, '  Alice@Example.com ');
 
     expect(textIn(card(tree))).toContain('Alice@Example.com');
-    expect(textIn(card(tree))).toContain('Found · 2 devices');
+    expect(textIn(card(tree))).toContain('Account found · 2 devices');
     // The central assertion of the found path, My ID collapsed.
     expect(ULID_RE.test(rendered(tree))).toBe(false);
-    // The name opens with the visible label, unbroken (WCAG 2.5.3 Label in
-    // Name), so "Tap Open room" reaches it by voice. It once said "Start a
-    // chat with …", which did not contain the words on the button.
-    expect(textIn(control(tree, 'discovery-result'))).toBe('Open room');
+    // Keep the visible label first so it can be invoked by voice.
+    expect(textIn(control(tree, 'discovery-result'))).toBe('Message');
     expect(control(tree, 'discovery-result').props.accessibilityLabel).toBe(
-      'Open room with Alice@Example.com',
+      'Message Alice@Example.com',
     );
 
+    expect(started).not.toHaveBeenCalled();
+    await press(tree, 'discovery-result-info');
+    expect(textIn(card(tree))).toContain('It doesn’t prove who is holding it.');
     await press(tree, 'discovery-result');
-    expect(started).toHaveBeenCalledWith('Alice@Example.com', ANCHOR, undefined, 'discovery');
+    expect(started).toHaveBeenCalledWith('Alice@Example.com', ANCHOR, undefined, 'discovery', expect.any(Function));
   });
 
   test('the tap opens the chat at the resolved anchor, and the typed label rides to the other devices', async () => {
@@ -361,7 +359,7 @@ describe('found: the typed text, never an ID, and the tap opens the chat', () =>
     await findEmail(tree, 'alice@example.com');
     await press(tree, 'discovery-result');
 
-    expect(started).toHaveBeenCalledWith('alice@example.com', ANCHOR, undefined, 'discovery');
+    expect(started).toHaveBeenCalledWith('alice@example.com', ANCHOR, undefined, 'discovery', expect.any(Function));
     expect(sync).toHaveBeenCalledWith(ANCHOR, 'alice@example.com');
     expect(onOpenChat).toHaveBeenCalledWith(ANCHOR);
   });
@@ -390,11 +388,91 @@ describe('found: the typed text, never an ID, and the tap opens the chat', () =>
       ANCHOR,
       undefined,
       db.DISCOVERY_USERNAME_INTRODUCED,
+      expect.any(Function),
     );
     expect(db.serverIntroduced(started.mock.calls[0]![3])).toBe(true);
   });
 
-  test('someone you already named: the card says so and offers Open room, and the tap renames nothing', async () => {
+  test.each(['cancel', 'relock'] as const)('a held chat read cannot create, name or open a chat after %s', async exit => {
+    foundBy();
+    const onBack = jest.fn();
+    const onOpenChat = jest.fn();
+    const synced = jest.spyOn(messaging, 'syncLocalName').mockResolvedValue(undefined);
+    const tree = await render({ onBack, onOpenChat });
+    await findEmail(tree, 'real-label@example.com');
+
+    const real = sqlite.instances.get('tacendum.sqlite')!.execute;
+    let release!: (value: { rows: unknown[] }) => void;
+    const held = new Promise<{ rows: unknown[] }>(resolve => { release = resolve; });
+    const execute = real.getMockImplementation()!;
+    real.mockImplementation((sql, args) =>
+      String(sql).includes('FROM chats WHERE peerId') && args?.[0] === ANCHOR
+        ? held
+        : execute(sql, args),
+    );
+    real.mockClear();
+    await press(tree, 'discovery-result');
+    expect(real.mock.calls.some(([sql, args]) =>
+      String(sql).includes('FROM chats WHERE peerId') && args?.[0] === ANCHOR,
+    )).toBe(true);
+
+    if (exit === 'cancel') {
+      await press(tree, 'start-chat-back');
+      expect(onBack).toHaveBeenCalledTimes(1);
+    } else {
+      session.advanceEpoch();
+      await db.close();
+      session.setMode('duress');
+      db.setWorkspace('decoy');
+      await db.initDb();
+      const decoy = sqlite.instances.get('tacendum-decoy.sqlite')!.execute;
+      decoy.mockImplementationOnce(async () => ({ rows: [{ peerId: ANCHOR, localName: 'Other label' }] }));
+      expect((await db.getChat(ANCHOR))?.localName).toBe('Other label');
+      decoy.mockClear();
+    }
+    real.mockClear();
+    await ReactTestRenderer.act(async () => { release({ rows: [] }); });
+
+    expect(onOpenChat).not.toHaveBeenCalled();
+    expect(synced).not.toHaveBeenCalled();
+    expect(chatWrites()).toHaveLength(0);
+    for (const { execute: dbExecute } of sqlite.instances.values()) {
+      expect(dbExecute.mock.calls.some(([sql]) => String(sql).includes('UPDATE chats SET localName'))).toBe(false);
+    }
+    expect(has(tree, 'start-chat-error')).toBe(false);
+    if (exit === 'cancel') expect(has(tree, 'discovery-result-card')).toBe(false);
+    await ReactTestRenderer.act(async () => tree.unmount());
+  });
+
+  test('relocking during the originating chat write drops the pending nickname', async () => {
+    foundBy();
+    const onOpenChat = jest.fn();
+    const tree = await render({ onOpenChat });
+    await findEmail(tree, 'real-label@example.com');
+    const real = sqlite.instances.get('tacendum.sqlite')!.execute;
+    let release!: (value: { rows: unknown[] }) => void;
+    const held = new Promise<{ rows: unknown[] }>(resolve => { release = resolve; });
+    const execute = real.getMockImplementation()!;
+    real.mockImplementation((sql, args) =>
+      String(sql).includes('INSERT INTO chats') ? held : execute(sql, args),
+    );
+    await press(tree, 'discovery-result');
+    expect(chatWrites()).toHaveLength(1);
+    session.advanceEpoch();
+    await db.close();
+    session.setMode('duress');
+    db.setWorkspace('decoy');
+    await db.initDb();
+    const decoy = sqlite.instances.get('tacendum-decoy.sqlite')!.execute;
+    decoy.mockClear();
+    await ReactTestRenderer.act(async () => { release({ rows: [] }); });
+    expect(decoy).not.toHaveBeenCalled();
+    expect(onOpenChat).not.toHaveBeenCalled();
+    expect(has(tree, 'start-chat-error')).toBe(false);
+    await ReactTestRenderer.act(async () => tree.unmount());
+  });
+
+  test('someone you already named: the card says so and offers Message, and the tap renames nothing', async () => {
     foundBy();
     jest
       .spyOn(db, 'getChat')
@@ -410,10 +488,10 @@ describe('found: the typed text, never an ID, and the tap opens the chat', () =>
     const tree = await render({ onOpenChat });
     await findEmail(tree, 'mira@x.com');
 
-    expect(textIn(card(tree))).toContain('You already have a room with Mira');
-    expect(control(tree, 'discovery-result').props.label).toBe('Open room');
+    expect(textIn(card(tree))).toContain('Private nickname · Mira');
+    expect(control(tree, 'discovery-result').props.label).toBe('Message');
     expect(control(tree, 'discovery-result').props.accessibilityLabel).toBe(
-      'Open room with Mira',
+      'Message Mira',
     );
 
     await press(tree, 'discovery-result');
@@ -481,7 +559,7 @@ describe('the card is announced and takes focus on its name line', () => {
       const children = n?.props?.children ?? n?.children;
       if (testID === 'discovery-result-who') return 11;
       if (testID === 'discovery-result') return 22;
-      if (children === MISS_EMAIL) return 33;
+      if (children === MISS) return 33;
       return null;
     });
     const original = Object.getOwnPropertyDescriptor(RN, 'findNodeHandle')!;
@@ -622,7 +700,7 @@ describe('the card belongs to the field’s text, so nothing that leaves the tex
     await press(tree, 'discovery-search');
 
     expect(textIn(card(tree))).toContain('lena@studio.co');
-    expect(textIn(card(tree))).toContain('Found · 3 devices');
+    expect(textIn(card(tree))).toContain('Account found · 3 devices');
     expect(search).toHaveBeenCalledTimes(1);
 
     // A miss is asked again: the person may have just turned findability on.
@@ -665,7 +743,7 @@ describe('a failure to start on this device stays on the card', () => {
     const error = card(tree).findAll(
       n => n.props.testID === 'start-chat-error' && typeof n.type === 'string',
     )[0]!;
-    expect(textIn(error)).toBe('We couldn’t open this room. Try again.');
+    expect(textIn(error)).toBe('Couldn’t open this chat. Try again.');
     expect(textIn(error)).toBe(COPY.errorLocal);
     expect(onOpenChat).not.toHaveBeenCalled();
     expect(search).toHaveBeenCalledTimes(1);
@@ -718,12 +796,7 @@ describe('a duress session is network-silent', () => {
 /* ── misses ─────────────────────────────────────────────────────────── */
 
 describe('every miss looks the same, and the copy says so', () => {
-  // AMENDED (D6, fix/username-discovery 2026-10-08): Find stays hidden and
-  // the go key still calls nothing after a miss; the miss now carries a
-  // quiet Search again — exactly one more lookup — because a person waiting
-  // for a friend to turn findability on, or suspecting a budget, had to
-  // change the text and change it back to ask again.
-  test('after a miss Find is hidden and the go key calls nothing; Search again sends exactly one more lookup; an edit brings Find back', async () => {
+  test('after a miss Find is hidden and the go key calls nothing; Try again sends exactly one more lookup; an edit brings Find back', async () => {
     const search = jest
       .spyOn(accounts, 'discoverySearch')
       .mockResolvedValueOnce({ outcome: 'no_match' })
@@ -737,9 +810,9 @@ describe('every miss looks the same, and the copy says so', () => {
     await submit(tree);
     expect(search).toHaveBeenCalledTimes(1);
 
-    // Search again: the same text, one more lookup, and the answer renders.
-    expect(textIn(control(tree, 'discovery-search-again'))).toBe('Search again');
-    expect(control(tree, 'discovery-search-again').props.accessibilityLabel).toBe('Search again');
+    // Try again: the same text, one more lookup, and the answer renders.
+    expect(textIn(control(tree, 'discovery-search-again'))).toBe('Try again');
+    expect(control(tree, 'discovery-search-again').props.accessibilityLabel).toBe('Try again');
     await press(tree, 'discovery-search-again');
     expect(search).toHaveBeenCalledTimes(2);
     expect(search).toHaveBeenLastCalledWith('lena@studio.co');
@@ -758,7 +831,7 @@ describe('every miss looks the same, and the copy says so', () => {
     expect(has(tree, 'discovery-search')).toBe(true);
   });
 
-  test('Search again on a username miss runs the lookup again from the visit’s one state answer: no second preflight read', async () => {
+  test('Try again on a username miss runs the lookup again from the visit’s one state answer: no second preflight read', async () => {
     const state = stateReads(stateOf('eligible'));
     const byName = jest
       .spyOn(accountsUsername, 'discoverySearchByUsername')
@@ -790,40 +863,30 @@ describe('every miss looks the same, and the copy says so', () => {
 
     expect(lookup).toHaveBeenCalledTimes(4);
     expect(new Set(seen).size).toBe(1);
-    expect(seen[0]).toContain('Tacendum cannot tell you which, by design.');
+    expect(seen[0]).toBe(`${MISS} Try again`);
   });
 
-  test('an email miss names the three-day rule; a username miss never does', async () => {
+  test('email and username show the same miss, with the email age rule visible only after opening the disclosure', async () => {
     jest.spyOn(accounts, 'discoverySearch').mockResolvedValue({ outcome: 'no_match' });
-    // The device that verified the address holds its row: it catches its
-    // own email before sending, so the miss line never adds the self case
-    // here (the proof pass — the sibling's line does; see D1 below).
     jest.spyOn(db, 'loadAccountIdentifier').mockResolvedValue(VERIFIED);
     stateReads(stateOf('eligible'));
-    jest
-      .spyOn(accountsUsername, 'discoverySearchByUsername')
-      .mockResolvedValue({ outcome: 'no_match' });
+    jest.spyOn(accountsUsername, 'discoverySearchByUsername').mockResolvedValue({ outcome: 'no_match' });
     const tree = await render();
 
     await findEmail(tree, 'lena@studio.co');
-    expect(sentenceOf(tree, 'discovery-no-match')).toBe(MISS_EMAIL);
-    expect(messageOf(tree, 'discovery-no-match')).toContain('under three days old');
-    // The only other words in the notice are its action's.
-    expect(messageOf(tree, 'discovery-no-match')).toBe(`${MISS_EMAIL} ${COPY.searchAgain}`);
+    expect(sentenceOf(tree, 'discovery-no-match')).toBe(MISS);
+    expect(rendered(tree)).not.toContain('at least three days old');
+    await press(tree, 'discovery-info');
+    expect(rendered(tree)).toContain('at least three days old');
+    expect(rendered(tree)).toContain('midnight UTC');
 
     await type(tree, '@mira_k');
     await press(tree, 'discovery-search');
-    expect(sentenceOf(tree, 'discovery-no-match')).toBe(MISS_NAME);
-    expect(messageOf(tree, 'discovery-no-match')).not.toContain('three days');
-
-    // D3: both say how the day's searches work — shared across the
-    // account's linked devices, reset at midnight UTC — so fast testing on
-    // two devices no longer reads as "broken".
-    for (const line of [COPY.missLine, COPY.missLineEmail]) {
-      expect(line).toContain('shared by your linked devices');
-      expect(line).toContain('reset at midnight UTC');
-      expect(line).toContain('Tacendum cannot tell you which, by design.');
-    }
+    expect(sentenceOf(tree, 'discovery-no-match')).toBe(MISS);
+    expect(rendered(tree)).not.toContain('three days old');
+    await press(tree, 'discovery-info');
+    expect(rendered(tree)).not.toContain('three days old');
+    expect(rendered(tree)).toContain('midnight UTC');
   });
 
   test('the miss ⓘ: the email lead and its explainer; the username lead and its explainer', async () => {
@@ -836,7 +899,7 @@ describe('every miss looks the same, and the copy says so', () => {
 
     await findEmail(tree, 'lena@studio.co');
     const emailLines = info(tree, 'discovery-info').props.lines as string[];
-    expect(info(tree, 'discovery-info').props.label).toBe(ACCOUNTS_COPY.discoverExplainLabel);
+    expect(info(tree, 'discovery-info').props.label).toBe('Why might this happen?');
     expect(emailLines).toEqual([COPY.missInfoLeadEmail, ...ACCOUNTS_COPY.discoverExplain]);
     expect(emailLines[0]).toContain('is recovering their account');
     expect(emailLines.join(' ')).not.toContain('recovery pause');
@@ -933,7 +996,7 @@ describe('D1: your own email or name from a linked sibling — no local rows, th
     expect(COPY.missInfoLeadEmail).not.toContain('from any of your devices');
   });
 
-  test('the proof pass: on a sibling the VISIBLE miss line says the self case too — the account holds an email or a name this device cannot match', async () => {
+  test('a sibling’s own email or username still misses and the separate disclosure explains why', async () => {
     sibling();
     misses();
     stateReads({
@@ -950,21 +1013,23 @@ describe('D1: your own email or name from a linked sibling — no local rows, th
     });
     const tree = await render();
     await findEmail(tree, OWN_EMAIL);
-    expect(sentenceOf(tree, 'discovery-no-match')).toBe(COPY.missLineEmailMaybeSelf);
-    expect(COPY.missLineEmailMaybeSelf).toContain('your own email always shows no match');
-    expect(COPY.missLineEmailMaybeSelf).toContain('Tacendum cannot tell you which, by design.');
-    expect(COPY.missLineEmailMaybeSelf).toContain('reset at midnight UTC');
+    expect(sentenceOf(tree, 'discovery-no-match')).toBe(MISS);
+    expect(rendered(tree)).not.toContain('Searching for your own email');
+    await press(tree, 'discovery-info');
+    expect(rendered(tree)).toContain('Searching for your own email');
 
     await type(tree, OWN_NAME);
     await ReactTestRenderer.act(async () => {
       input(tree).props.onBlur();
     });
     await press(tree, 'discovery-search');
-    expect(sentenceOf(tree, 'discovery-no-match')).toBe(ACCOUNTS_USERNAME_COPY.startChatMissLineMaybeSelf);
-    expect(ACCOUNTS_USERNAME_COPY.startChatMissLineMaybeSelf).toContain('your own username always shows no match');
+    expect(sentenceOf(tree, 'discovery-no-match')).toBe(MISS);
+    expect(rendered(tree)).not.toContain('Searching for your own email or username');
+    await press(tree, 'discovery-info');
+    expect(rendered(tree)).toContain('Searching for your own email or username');
   });
 
-  test('the proof pass: the self case is said only where the account holds that class — a sibling of a name-less account gets the plain line', async () => {
+  test('an account with only email gets the same miss for both kinds of lookup', async () => {
     sibling();
     misses();
     stateReads(stateOf('eligible')); // emailLinked true, holdsUsername false
@@ -974,9 +1039,9 @@ describe('D1: your own email or name from a linked sibling — no local rows, th
       input(tree).props.onBlur();
     });
     await press(tree, 'discovery-search');
-    expect(sentenceOf(tree, 'discovery-no-match')).toBe(MISS_NAME);
+    expect(sentenceOf(tree, 'discovery-no-match')).toBe(MISS);
     await findEmail(tree, OWN_EMAIL);
-    expect(sentenceOf(tree, 'discovery-no-match')).toBe(COPY.missLineEmailMaybeSelf);
+    expect(sentenceOf(tree, 'discovery-no-match')).toBe(MISS);
   });
 
   test('an own-username miss: the state read is the preflight (never the uncached legacy read), and no door either', async () => {
@@ -1213,44 +1278,43 @@ describe('the typed text survives the Link-an-email detour', () => {
 /* ── palette and the disc ───────────────────────────────────────────── */
 
 describe('the card on white, and in the charcoal option', () => {
-  test('a soft hairline edge; the face is the shared Avatar, lettered from the typed label; hidden, so the name line starts with the name', async () => {
+  test('the card is the shared card in both modes and uses the found ID for colour without showing or speaking it', async () => {
     foundBy();
     const light = await render();
     await findEmail(light, 'Alice@Example.com');
-    const lightEdge = StyleSheet.flatten(card(light).props.style);
-    expect(lightEdge.borderColor).toBe(themeTokens('light').color.lineSoft);
-    expect(lightEdge.borderWidth).toBe(themeTokens('light').hairline);
+    const lightCard = StyleSheet.flatten(card(light).props.style);
+    expect(lightCard).toMatchObject(recipes.card(themeTokens('light')));
+    expect(lightCard.borderWidth).toBeUndefined();
     await ReactTestRenderer.act(async () => {
       light.unmount();
     });
 
     const dark = await render({ mode: 'dark' });
     await findEmail(dark, 'Alice@Example.com');
-    expect(StyleSheet.flatten(card(dark).props.style).borderColor).toBe(
-      themeTokens('dark').color.lineSoft,
+    expect(StyleSheet.flatten(card(dark).props.style)).toMatchObject(
+      recipes.card(themeTokens('dark')),
     );
     const disc = hosts(dark, 'discovery-result-disc')[0]!;
-    // The found person wears every person's face: the shared Avatar, never a
-    // disc of the card's own, so the card follows whatever a monogram looks
-    // like everywhere else. It is lettered from what was TYPED and handed no
-    // account ID: the resolved ID must never reach the card.
+    // The account ID selects the same colour as the chat. The typed label
+    // supplies the letter, and neither rendered text nor a label shows the ID.
+    expect(dark.root.findByType(FoundCard).props.peerId).toBe(ANCHOR);
     const faces = card(dark).findAllByType(Avatar);
     expect(faces).toHaveLength(1);
-    expect(faces[0]!.props).toMatchObject({ peerId: '', monogramOverride: 'A', size: 40 });
-    expect(ULID_RE.test(JSON.stringify(faces[0]!.props))).toBe(false);
-    // In the charcoal option too, that face is the forest disc (2026-10-05),
-    // never the card's old white disc in a gray ring.
+    expect(faces[0]!.props).toMatchObject({ peerId: ANCHOR, monogramOverride: 'A', size: 40 });
+    const expected = circleColours(themeTokens('dark'), ANCHOR);
+    await press(dark, 'discovery-result-info');
+    expect(ULID_RE.test(rendered(dark))).toBe(false);
     const face = disc.findAll(
       n => typeof n.type === 'string' && StyleSheet.flatten(n.props.style)?.width === 40,
     )[0]!;
-    expect(StyleSheet.flatten(face.props.style).backgroundColor).toBe('#0E6B45');
+    expect(StyleSheet.flatten(face.props.style).backgroundColor).toBe(expected.fill);
     expect(disc.props.accessibilityElementsHidden).toBe(true);
     expect(disc.props.importantForAccessibility).toBe('no-hide-descendants');
     // The letter is geometry, frozen like every monogram: at the largest
     // text sizes a scaling letter outgrew its fixed 40pt ring.
     const letter = disc.findAll(n => typeof n.type === 'string' && n.props.children === 'A')[0]!;
     expect(letter.props.allowFontScaling).toBe(false);
-    expect(StyleSheet.flatten(letter.props.style).color).toBe('#FFFFFF');
+    expect(StyleSheet.flatten(letter.props.style).color).toBe(expected.ink);
     // One letter, at the card's heading size, as the card's own disc drew it:
     // Avatar's default fraction of the disc is sized for two.
     expect(StyleSheet.flatten(letter.props.style).fontSize).toBe(
@@ -1279,6 +1343,7 @@ describe('offline is the one distinguishable answer', () => {
       'Could not reach Tacendum. Check your connection and try again.',
     );
     expect(search).toHaveBeenCalledTimes(1);
+    expect(textIn(control(tree, 'discovery-retry'))).toBe('Try again');
     await press(tree, 'discovery-retry');
     expect(search).toHaveBeenCalledTimes(2);
     expect(has(tree, 'discovery-no-match')).toBe(true);

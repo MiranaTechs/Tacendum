@@ -1,27 +1,21 @@
 /**
  * The keypad at the largest text size.
  *
- * PinPad is the lock screen and the account-delete re-auth — the two screens
- * nobody can skip — and its keys were a fixed 84×60 box around a 22pt mono
- * glyph with no cap on scaling. At a 3.1x accessibility size that is roughly
- * 68pt of glyph in a 60pt box: the digits are clipped on the screen you have
- * to read to get back into the app. Three fixed pixel sizes were doing three
- * different jobs, so each gets the answer it needs:
+ * PinPad is the lock screen and the account-delete re-auth, the two screens
+ * nobody can skip, so its digits must never be clipped:
  *
- * height 60 -> minHeight 60 the box grows with the glyph
- * width 84 -> flex 1 three keys and two gaps no longer overflow a
- * 320pt window (276 + 48 of gutter is 324)
- * no cap -> 1.6x a keypad is a data grid; the ULID row at
- * primitives.tsx uses the same ceiling
- *
- * PinPad had zero referencing test files before this one.
+ * the key box is a floor (minHeight), so it grows with the glyph;
+ * the key width is asked for (72) with a floor (64), so three keys fit a
+ * narrow window without overflowing it;
+ * a digit's size is computed from the key and does not follow the system
+ * text size, so no text size can push a digit out of its key.
  */
 
 import React from 'react';
-import { StyleSheet } from 'react-native';
+import { StyleSheet, Text } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import { themeTokens } from '../src/theme';
-import { PinPad } from '../src/ui/PinPad';
+import { DIGIT_SIZE, PinPad } from '../src/ui/PinPad';
 
 const t = themeTokens();
 
@@ -64,7 +58,7 @@ describe('PinPad keys grow with the type size', () => {
 
     expect(keys.length).toBe(12);
     for (const key of keys) {
-      expect(key.minHeight).toBe(60);
+      expect(key.minHeight).toBe(64);
       // The defect itself: a fixed height clips the glyph it contains.
       expect(key.height).toBeUndefined();
     }
@@ -72,43 +66,53 @@ describe('PinPad keys grow with the type size', () => {
     unmount(tree);
   });
 
-  test('the key width is the row, not a number', () => {
+  test('the key width is asked for, not fixed, and has a floor', () => {
     const tree = render();
 
     for (const key of keyStyles(tree)) {
-      expect(key.flex).toBe(1);
+      // 72 where the row has room, shrinking to no less than 64 where it
+      // has not: a fixed width would overflow a narrow window.
+      expect(key.flexBasis).toBe(72);
+      expect(key.flexShrink).toBe(1);
+      expect(key.minWidth).toBe(64);
       expect(key.width).toBeUndefined();
-      // Still bounded, so a keypad on a wide pane stays a keypad rather than
-      // three 190pt slabs: 84 is the ceiling it used to be the fixed size.
-      expect(key.maxWidth).toBe(84);
     }
 
     unmount(tree);
   });
 
-  test('every glyph carries the data-grid cap', () => {
+  test('every digit takes a size computed from the key, not the system text size', () => {
     const tree = render();
 
-    const capped = tree.root.findAll(
-      n =>
-        typeof n.type === 'string' && n.props.maxFontSizeMultiplier === 1.6,
-    );
-    expect(capped.length).toBe(12);
+    const digits = tree.root.findAllByType(Text);
+    // Ten digits; delete and submit draw icons, which do not scale.
+    expect(digits.length).toBe(10);
+    for (const digit of digits) {
+      expect(digit.props.allowFontScaling).toBe(false);
+      const style = StyleSheet.flatten(digit.props.style) as Record<string, unknown>;
+      expect(style.fontSize).toBe(DIGIT_SIZE);
+      // A share of the smallest key, so it fits every key.
+      expect(DIGIT_SIZE).toBe(Math.round((64 * 7) / 16));
+      expect(style.lineHeight as number).toBeLessThan(64);
+    }
 
     unmount(tree);
   });
 
   test('the pad still spends the scale, not literals', () => {
     const tree = render();
-    // The rows are the only host views holding a gap; the five spacing
-    // literals in this stylesheet are now steps on the scale.
-    const gaps = tree.root
+    const styles = tree.root
       .findAll(n => typeof n.type === 'string')
       .map(n => StyleSheet.flatten(n.props.style) as Record<string, unknown>)
-      .filter(s => s !== undefined && s.gap !== undefined);
-
-    expect(gaps.length).toBe(5); // one dot row plus four key rows
-    for (const s of gaps) expect(s.gap).toBe(t.space.s5);
+      .filter(s => s !== undefined);
+    // The dot row is the one host view holding a gap; the four key rows
+    // space themselves evenly and step down by the same scale value.
+    const gaps = styles.filter(s => s.gap !== undefined);
+    expect(gaps.length).toBe(1);
+    expect(gaps[0]!.gap).toBe(t.space.s5);
+    const rows = styles.filter(s => s.justifyContent === 'space-evenly');
+    expect(rows.length).toBe(4);
+    for (const s of rows) expect(s.marginBottom).toBe(t.space.s5);
 
     unmount(tree);
   });

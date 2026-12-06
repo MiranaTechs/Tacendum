@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useTheme } from '../theme';
+import { Icon } from './Icon';
 
 /**
  * Teaching copy behind an ⓘ — the house pattern for honest limits. The label says what the
@@ -10,7 +11,14 @@ import { useTheme } from '../theme';
  *
  * Deliberately dumb: no links, no actions, no per-line styling. A disclosure
  * that can carry controls stops being teaching copy and starts being a menu.
+ *
+ * Closed, it is one row: the glyph and the label, a button label that stops
+ * growing at 1.6x and wraps rather than being cut. Open, its sentences are
+ * in the secondary type and the muted ink.
  */
+
+/** The label is a button's label, so it stops growing at 1.6x. */
+const LABEL_MAX_SCALE = 1.6;
 export function InfoDisclosure({
   label,
   lines,
@@ -35,19 +43,27 @@ export function InfoDisclosure({
         style={({ pressed }) => [
           styles.toggle,
           {
+            gap: t.space.s4,
+            // The pressed wash reaches past the glyph and the words; the
+            // negative margin keeps the glyph at the caller's edge.
+            paddingHorizontal: t.space.s4,
+            marginHorizontal: -t.space.s4,
             minHeight: t.layout.touchTarget,
+            minWidth: t.layout.touchTarget,
             borderRadius: t.radius.button,
             backgroundColor: pressed ? t.color.pineWash : 'transparent',
           },
         ]}
       >
+        <Icon
+          name="information-circle-outline"
+          size={t.layout.icon.chevron}
+          color={t.color.inkMuted}
+        />
         <Text
-          allowFontScaling={false}
-          style={[t.type.iconGlyph, { color: t.color.inkMuted }]}
+          maxFontSizeMultiplier={LABEL_MAX_SCALE}
+          style={[t.type.buttonCompact, styles.label, { color: t.color.pine }]}
         >
-          ⓘ
-        </Text>
-        <Text style={[t.type.buttonCompact, { color: t.color.pine }]}>
           {label}
         </Text>
       </Pressable>
@@ -55,7 +71,10 @@ export function InfoDisclosure({
         ? lines.map(line => (
             <Text
               key={line}
-              style={[t.type.compactBody, styles.line, { color: t.color.inkMuted }]}
+              style={[
+                t.type.secondary,
+                { marginTop: t.space.s4, color: t.color.inkMuted },
+              ]}
             >
               {line}
             </Text>
@@ -69,10 +88,9 @@ const styles = StyleSheet.create({
   toggle: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
     alignSelf: 'flex-start',
-    paddingHorizontal: 8,
-    marginHorizontal: -8,
   },
-  line: { marginTop: 8 },
+  // A label too long for the row wraps beside its glyph instead of running
+  // off the screen.
+  label: { flexShrink: 1 },
 });

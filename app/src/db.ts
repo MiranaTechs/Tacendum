@@ -970,14 +970,19 @@ function runExclusive<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export async function initDb(): Promise<void> {
-  // Prepare BOTH database families up front, not just the active one. The
-  // point is the one-time migration into the excluded directory: the decoy
-  // file must move out of the old backed-up Library-root location on the
-  // first launch of the build that knows better — not on the first decoy
-  // open, which for an owner who is never coerced (exactly the population
-  // the decoy exists for) might be never. Cheap after the first run: one
-  // stat-and-return per file.
-  databaseLocation(WORKSPACE_FILES.real);
+  // A real opening prepares BOTH database families up front, not just the
+  // active one. The point is the one-time migration into the excluded
+  // directory: the decoy file must move out of the old backed-up
+  // Library-root location on the first launch of the build that knows
+  // better — not on the first decoy open, which for an owner who is never
+  // coerced (exactly the population the decoy exists for) might be never.
+  // Cheap after the first run: one stat-and-return per file.
+  //
+  // A decoy opening prepares the decoy family ONLY. Preparing a family is a
+  // write to it — the native side moves a legacy database and its side
+  // files, or deletes side files left without one — and a decoy session must
+  // never touch the real workspace's files.
+  if (workspace === 'real') databaseLocation(WORKSPACE_FILES.real);
   databaseLocation(WORKSPACE_FILES.decoy);
   // UNLATCHED HERE, not on the first line: the two calls above are the ones
   // that can throw (an App Group container that cannot be prepared), and
@@ -2612,6 +2617,82 @@ export async function saveMyProfileCard(fields: {
   return loadProfile();
 }
 
+/**
+ * The profile chosen at set-up, for the account set-up has just created:
+ * the card's name, photo and version, and the answer to the naming reminder,
+ * written in one transaction, so they are stored together or not at all. A
+ * failure anywhere rolls every one of them back.
+ *
+ * `owned` is asked inside the transaction, before the first write: once the
+ * session that created the account has ended, whatever workspace is open
+ * belongs to someone else, and nothing is written to it.
+ *
+ * The profile is read back on the same transaction, before the commit, and
+ * checked against what was written; a read that fails or does not match
+ * rolls everything back. Returns that profile once committed. Nothing is
+ * read after the commit, so a stored card is never reported as unsaved, and
+ * the profile handed back is the one this workspace stored.
+ */
+export async function saveSetUpProfileCard(
+  fields: {
+    displayName: string;
+    about: string;
+    avatarB64: string;
+    version: number;
+  },
+  owned: () => boolean = () => true,
+): Promise<ProfileRow | null> {
+  const d = conn();
+  return runExclusive(async () => {
+    if (!owned()) throw new Error('profile_session_changed');
+    await d.execute('BEGIN IMMEDIATE');
+    try {
+      for (const [key, value] of [
+        ['displayName', fields.displayName],
+        ['about', fields.about],
+        ['avatarB64', fields.avatarB64],
+        ['profileVersion', String(fields.version)],
+        [NAMING_SETTLED_KEY, '1'],
+      ] as const) {
+        await d.execute(
+          `INSERT OR REPLACE INTO profile (key, value) VALUES (?, ?)`,
+          [key, value],
+        );
+      }
+      const res = await d.execute(`SELECT key, value FROM profile`);
+      const map = new Map<string, string>();
+      for (const row of res.rows as { key: string; value: string }[]) {
+        map.set(row.key, row.value);
+      }
+      const userId = map.get('userId');
+      const registrationId = map.get('registrationId');
+      if (
+        !userId ||
+        !registrationId ||
+        map.get('displayName') !== fields.displayName ||
+        map.get('about') !== fields.about ||
+        map.get('avatarB64') !== fields.avatarB64 ||
+        map.get('profileVersion') !== String(fields.version) ||
+        map.get(NAMING_SETTLED_KEY) !== '1'
+      ) {
+        throw new Error('profile_not_saved');
+      }
+      await d.execute('COMMIT');
+      return {
+        userId,
+        registrationId: Number(registrationId),
+        displayName: fields.displayName,
+        about: fields.about,
+        avatarB64: fields.avatarB64,
+        profileVersion: Number(map.get('profileVersion')),
+      };
+    } catch (error) {
+      await d.execute('ROLLBACK').catch(() => undefined);
+      throw error;
+    }
+  });
+}
+
 export const DB_TABLES = [
   'profile',
   'chats',
@@ -4119,15 +4200,22 @@ export async function tombstoneMessage(
  * The `seen` row is deliberately left behind: it is what makes a redelivery of
  * the same frame a no-op, so without it the message a person just removed
  * could reappear on the next reconnect.
+ *
+ * A line this app wrote for an outgoing change (a vault item, a group's
+ * members or settings, a timer, a screenshot notice) is also the row that
+ * change's queued delivery hangs off. While any of its outbox rows is still
+ * live the line is not removed: removing it would cancel a change this phone
+ * has already made. Returns whether a row was removed; false when refused.
  */
 export async function deleteMessage(
   msgId: string,
   direction: 'in' | 'out',
-): Promise<void> {
+): Promise<boolean> {
   const d = conn();
+  let removed = false;
   await runExclusive(async () => {
     await d.execute('BEGIN IMMEDIATE');
-    let owner: { peerId: string; ts: number } | undefined;
+    let owner: { peerId: string; ts: number; body: string } | undefined;
     try {
       // Whose line this row may be holding:
       // read before the deletes, so the chat's preview can be recomputed
@@ -4136,10 +4224,23 @@ export async function deleteMessage(
       // the chat's current sort key — see recomputeChatPreviewInTx.
       owner = (
         await d.execute(
-          `SELECT peerId, ts FROM messages WHERE msgId = ? AND direction = ?`,
+          `SELECT peerId, ts, body FROM messages WHERE msgId = ? AND direction = ?`,
           [msgId, direction],
         )
-      ).rows[0] as unknown as { peerId: string; ts: number } | undefined;
+      ).rows[0] as unknown as { peerId: string; ts: number; body: string } | undefined;
+      const kind = owner ? readDeclaredKind(owner.body)?.kind : undefined;
+      const announcesChange =
+        kind === 'vault' || kind === 'timer' || kind === 'shot' || kind?.startsWith('grp.') === true;
+      if (direction === 'out' && announcesChange) {
+        const owed = await d.execute(
+          `SELECT 1 FROM outbox WHERE (msgId = ? OR localMsgId = ?) AND attempts >= 0 LIMIT 1`,
+          [msgId, msgId],
+        );
+        if (owed.rows.length > 0) {
+          await d.execute('COMMIT');
+          return;
+        }
+      }
       await d.execute(
         `DELETE FROM reactions WHERE targetMsgId = ? AND targetDirection = ?`,
         [msgId, direction],
@@ -4174,6 +4275,7 @@ export async function deleteMessage(
       // words, sorted under the deleted message's timestamp.
       if (owner) await recomputeChatPreviewInTx(d, owner.peerId, owner.ts);
       await d.execute('COMMIT');
+      removed = owner !== undefined;
     } catch (err) {
       await d.execute('ROLLBACK');
       throw err;
@@ -4185,6 +4287,7 @@ export async function deleteMessage(
       void removeMessageNotice(owner.peerId, msgId);
     }
   });
+  return removed;
 }
 
 /**

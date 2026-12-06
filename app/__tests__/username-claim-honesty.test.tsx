@@ -20,6 +20,7 @@
  * Pin OFF stays byte-identical on every surface touched here.
  */
 
+import { Text } from 'react-native';
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import * as accounts from '../src/accounts';
@@ -300,8 +301,7 @@ describe('the held state says HOW others reach the name', () => {
     const findable = await render(<AccountUsernameScreen onBack={jest.fn()} />);
     expect(has(findable, 'account-username-how-found')).toBe(true);
     expect(rendered(findable)).toContain(ACCOUNTS_USERNAME_COPY.howFound);
-    // Reworded for build 33: the door is gone, the field itself finds names.
-    expect(ACCOUNTS_USERNAME_COPY.howFound).toContain('open a room');
+    expect(ACCOUNTS_USERNAME_COPY.howFound).toContain('New chat');
     expect(ACCOUNTS_USERNAME_COPY.howFound).not.toContain('→');
     findable.unmount();
     jest.restoreAllMocks();
@@ -319,7 +319,7 @@ describe('the held state says HOW others reach the name', () => {
 // Rewritten for build 33: the "Find by email or username" door is replaced
 // by the smart field. Its words come from the deck under the pin, and the
 // pin-OFF byte guarantee is kept with a positive control.
-describe('the Start a chat field names the classes this binary can find', () => {
+describe('the New chat field names the classes this binary can find', () => {
   const PROFILE: db.ProfileRow = {
     userId: '01KYDBSSDJSPC9J0E5N2AWMJ5Y',
     registrationId: 7,
@@ -341,16 +341,17 @@ describe('the Start a chat field names the classes this binary can find', () => 
       .findAllByProps({ testID: 'new-peer-input' })
       .find(n => n.props.onChangeText !== undefined)!;
 
-  it('pin ON: the placeholder and the field’s name come from the deck; the ⓘ names both classes; there is no door', async () => {
+  it('the field label and help name the enabled lookup classes', async () => {
     const tree = await render(screen());
-    expect(field(tree).props.placeholder).toBe('Paste their ID, username or email');
+    expect(field(tree).props.placeholder).toBe('Username, ID or email');
     expect(field(tree).props.placeholder).toBe(ACCOUNTS_USERNAME_COPY.startChatFieldPlaceholder);
     expect(field(tree).props.accessibilityLabel).toBe(ACCOUNTS_USERNAME_COPY.startChatFieldLabel);
+    expect(field(tree).props.accessibilityLabel).toBe('Username, ID or email');
     expect(has(tree, 'find-by-email')).toBe(false);
 
     await press(tree, 'start-chat-info');
     const text = rendered(tree);
-    expect(text).toContain(ACCOUNTS_USERNAME_COPY.startChatNoDirectory);
+    expect(text).toContain('Start with a Tacendum ID, or use the exact username or email of someone who chose to be found.');
     expect(text).toContain(ACCOUNTS_USERNAME_COPY.startChatFindScope);
     expect(text).toContain('no public directory');
     tree.unmount();
@@ -359,11 +360,11 @@ describe('the Start a chat field names the classes this binary can find', () => 
   it('pin OFF: the email-only sentences, and no username wording anywhere — the ⓘ open, after typing and blurring, and after the go key', async () => {
     mockUsernameUiEnabled = false;
     const tree = await render(screen());
-    expect(field(tree).props.placeholder).toBe('Paste their ID or email');
+    expect(field(tree).props.placeholder).toBe('ID or email');
 
     await press(tree, 'start-chat-info');
     let text = rendered(tree);
-    expect(text).toContain('Tacendum has no public directory. A room starts with a Tacendum ID one person hands the other — or with the email of someone who chose to be found.');
+    expect(text).toContain('Tacendum has no public directory. Start with a Tacendum ID or the exact email of someone who chose to be found.');
     expect(text).toContain('An email finds only someone who verified it and chose to be found. Searches are limited each day.');
     expect(text.toLowerCase().includes('username')).toBe(false);
 
@@ -412,7 +413,7 @@ describe('the find flow: a bare handle typed with no chip chosen runs the userna
     expect(chipSelected(tree, 'discovery-class-email')).toBe(false);
     const text = rendered(tree);
     expect(text).toContain(ACCOUNTS_USERNAME_COPY.findTitle);
-    expect(text).toContain('Open a room with Alice_7?');
+    expect(text).toContain('Message Alice_7?');
     expect(text).toContain(ACCOUNTS_USERNAME_COPY.findTofu);
     // Still no chip tapped: an email-shaped edit moves it back.
     await type(tree, 'discovery-input', 'bob@example.com');
@@ -652,7 +653,8 @@ describe('a linked sibling with no local row on a group that holds a name', () =
     const tree = await render(<AccountUsernameScreen onBack={jest.fn()} />);
     expect(has(tree, 'account-username-held-elsewhere')).toBe(true);
     await press(tree, 'account-username-unlink');
-    expect(rendered(tree)).toContain(ACCOUNTS_USERNAME_COPY.unlinkConfirm);
+    expect(tree.root.findAllByType(Text).map(n => n.props.children).join(' '))
+      .toContain(ACCOUNTS_USERNAME_COPY.unlinkConfirm);
     await press(tree, 'account-username-unlink-confirm');
     expect(unlink).toHaveBeenCalledWith('tok');
     expect(claim).not.toHaveBeenCalled();

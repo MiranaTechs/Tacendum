@@ -544,6 +544,42 @@ describe('the Tacendum ID a person supplies', () => {
     expect(globalThis.fetch as unknown as jest.Mock).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['an unknown letter-led address', 'Z' + AGENT.slice(1)],
+    ['a leading eight', '8' + AGENT.slice(1)],
+    ['a leading nine', '9' + AGENT.slice(1)],
+    ['a long token', AGENT + 'X'],
+    ['a stray character', `${AGENT.slice(0, 8)}!${AGENT.slice(8)}`],
+    ['a second, grouped ID', `${AGENT} ${MARKED.replace(/(.{4})/g, '$1 ').trim()}`],
+  ])('does not withdraw a grant for %s', async (_label, input) => {
+    const before = new Set([`${ME}>${AGENT}`, `${ME}>${MARKED}`, `${ME}>${input}`]);
+    edges = new Set(before);
+    expect(await withdrawSharingById(input)).toEqual({
+      ok: false, id: null, message: WITHDRAW_COPY.notAnId,
+    });
+    expect(globalThis.fetch as unknown as jest.Mock).not.toHaveBeenCalled();
+    expect(edges).toEqual(before);
+  });
+
+  it('reads a grouped, letter-led ID held by the open workspace', async () => {
+    const id = 'Z' + AGENT.slice(1);
+    await db.upsertChat(id);
+    edges.add(`${ME}>${id}`);
+    expect(await withdrawSharingById(id.replace(/(.{4})/g, '$1 ').trim()))
+      .toEqual({ ok: true, id });
+    expect(edges.size).toBe(0);
+  });
+
+  it('does not withdraw when it cannot read this user’s ID', async () => {
+    edges.add(`${ME}>${AGENT}`);
+    jest.spyOn(db, 'loadProfile').mockRejectedValueOnce(new Error());
+    expect(await withdrawSharingById(AGENT)).toEqual({
+      ok: false, id: null, message: STOP_SHARING_COPY.refused,
+    });
+    expect(globalThis.fetch as unknown as jest.Mock).not.toHaveBeenCalled();
+    expect(edges.has(`${ME}>${AGENT}`)).toBe(true);
+  });
+
   it('refuses this user’s own ID', async () => {
     expect(await withdrawSharingById(ME)).toEqual({
       ok: false,

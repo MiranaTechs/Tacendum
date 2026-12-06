@@ -29,9 +29,9 @@ export const ACCOUNTS_PHONE_COPY = {
   /** The deck slot for the third one-line Settings row (the honest-ledger
    * shape). STAGED: the row itself is DEFERRED — no Settings surface mounts
    * it yet, so this label has no consumer until the phone surfaces ship. No idiom noun on purpose: the row names the surface. */
-  settingsRow: 'Phone number & discovery',
+  settingsRow: 'Phone number',
   numberTitle: 'Phone number',
-  numberIntro: `A phone number is optional. It never becomes your login — this ${DEVICE_NOUN} still signs in with its key — and people you message never see it. It does two things only: it can win back which devices are yours if every device is lost, and, only if you turn it on below, it can let someone who already knows this number find you.`,
+  numberIntro: `A phone number is optional. This ${DEVICE_NOUN} uses its private key to connect. People you message never see your phone number. You can use a linked phone number to recover which devices belong to your account if every device is lost. You can also let people find you if they already know your exact phone number.`,
   numberPlaceholder: '+1 555 555 0100',
   /** Said before the field: the + is part of the number. */
   numberFormatNote:
@@ -99,32 +99,32 @@ export const ACCOUNTS_PHONE_COPY = {
   /** Per-class unlink honesty: the
    * other class survives by construction. */
   numberUnlinkConfirm: (number: string) =>
-    `Remove ${number}? It can no longer win back which devices are yours, and nobody can find you by it. Your devices and rooms are untouched — and so is your email, if you linked one.`,
+    `Remove ${number}? You can no longer use it to recover your account, and nobody can find you by it. Your devices and chats are untouched — and so is your email, if you linked one.`,
   numberUnlinkRefused: 'That did not work. Try again.',
 
   /* ── discoverability (the design consent toggle, per CLASS) ──────── */
-  discoverableTitle: 'Findable by phone number',
-  discoverableLabel: 'People who have my number can find me',
+  discoverableTitle: 'Being found by phone number',
+  discoverableLabel: 'Let people find me by my exact phone number',
   discoverableExplainLabel: 'What turning this on discloses',
   discoverableExplain: [
-    'On means: anyone who types this exact number into Tacendum can find your account — they learn how many devices it has and what kinds, and can open a room with you. Nobody is told your number by Tacendum; only someone who already knows it can use it.',
+    'On means: anyone who types this exact number into Tacendum can find your account — they learn how many devices it has and what kinds, and can start a chat with you. Nobody is told your number by Tacendum; only someone who already knows it can use it.',
     'Off is the default, and off means nobody can look you up by this number.',
     // Consent is PER CLASS — structural since the per-class
     // migration (each class's consent lives on its own row).
-    'This switch covers your phone number only. Turning it on does not make your email findable, and the other way round — each has its own switch.',
+    'This switch covers your phone number only. You can change the setting for being found by email separately in Settings › Account.',
     // At FULL sharpness for phone — leak-resistance, never
     // server-blindness, and the sentence does not soften. The MECHANISM is
     // in the sentence: what resists guessing is the
     // secret PLUS the caller gates and budgets — never the scrambling
     // alone, and never the server's own blindness.
-    'What the server stores is a scrambled form of the number, keyed by a secret the server holds. Be honest about what that buys: there are only about ten billion possible phone numbers, so the stored list resists guessing only through that secret plus the strict limits on who may search and how often. That is leak-resistance and scraper-resistance, never server-blindness — the operator of the server, or someone who compels them, could still test every number against it.',
-    'After an account recovery, findability pauses for 7 days even when this is on — so a stolen number cannot instantly redirect the people who look you up.',
+    'What the server stores is a scrambled form of the number, keyed by a secret the server holds. There are only about ten billion possible phone numbers. The secret and the limits on who can search and how often make guessing harder. That is leak-resistance and scraper-resistance, never server-blindness — the operator of the server, or someone who compels them, could still test every number against it.',
+    'After account recovery, people can’t find you by phone number for 7 days even when this is on — so a stolen number cannot instantly redirect the people who look you up.',
     'This switch is your side of the record: the server deliberately answers every consent change identically, so what you see here is what you set — never a receipt.',
   ],
   /** The restored-placeholder honesty (per class):
    * recovery restored the server-side setting, which cannot be read back. */
   discoverableRestored:
-    'Your findability came back with your account: whatever it was before recovery is still in force on the server, after the 7-day pause. It cannot be read back here, so the switch below starts unset. Choose once — your choice replaces the old setting.',
+    'Your previous setting for being found takes effect again after the 7-day pause. It cannot be read back here, so the switch below starts unset. Choose once — your choice replaces the old setting.',
   discoverableFailed:
     'That change did not save here. The server may or may not have recorded it — set the switch again so both agree.',
 
@@ -133,11 +133,11 @@ export const ACCOUNTS_PHONE_COPY = {
   classLabelEmail: 'Email',
   classLabelNumber: 'Phone number',
   discoverIntroNumber:
-    'Type the phone number of someone who chose to be found — with its country code. Only people who verified a number and turned findability on can appear here.',
+    'Type the phone number of someone who chose to be found — with its country code. Only people who verified a number and allowed people to find them can appear here.',
   /** The four-way indistinguishability, extended to the phone
    * classes — same designed collapse, same closing sentence. */
   discoverNoMatchNumber:
-    'No match. That covers several cases on purpose: this number may not be on Tacendum, its owner may not have turned findability on, they may be inside a recovery pause — or your searches for today (shared by your linked devices, resets at midnight UTC) may be used up. Tacendum cannot tell you which, by design.',
+    'No match. That covers several cases on purpose: this number may not be on Tacendum, its owner may not have allowed people to find them, they may be inside a recovery pause — or your searches for today (shared by your linked devices, resets at midnight UTC) may be used up. Tacendum cannot tell you which, by design.',
   /** The class-blind caller gate, stated honestly: ANY
    * verified identifier passes, so the hint names both. */
   discoverNeedsOwnIdentifier:
@@ -149,13 +149,13 @@ export const ACCOUNTS_PHONE_COPY = {
   /** The result card's trust sentence for the number class:
    * the same TOFU fact, the class named honestly. */
   discoverTofuNumber:
-    'The first message sets up keys exactly like any new room — being found by phone number changes who you can reach, never how much they are trusted.',
+    'The first message sets up keys as in any new chat — being found by phone number changes who you can reach, never how much they are trusted.',
   /** The why-every-miss explainer for the number class: the
    * email lines discussed typing and verifying an email; these name the
    * number, and the caller-gate line says the CLASS-BLIND gate honestly
    * (any verified identifier passes). */
   discoverExplainNumber: [
-    'If a miss looked different from “registered but not findable”, typing a number would reveal whether its owner uses Tacendum — without their consent. So every refusal is identical, including the one your own daily search budget causes.',
+    'If a miss looked different from “registered but not searchable”, typing a number would reveal whether its owner uses Tacendum — without their consent. So every refusal is identical, including the one your own daily search budget causes.',
     'Searching needs a verified email or phone number on your own account, and an account at least three days old. That makes bulk scraping expensive without changing what you see here.',
     // D3 — the email deck's budget line BY REFERENCE (one source, no drift).
     ACCOUNTS_COPY.discoverExplain[2],
@@ -182,7 +182,7 @@ export const ACCOUNTS_PHONE_COPY = {
    * pair. Renders ONLY under PHONE_UI_ENABLED; the landed email-only
    * sentence keeps its bytes while the pin is false. */
   recoverScopeBoth:
-    'Recovery restores two things only: which devices are yours, and your findability by the email or phone number linked to your account. Your messages are not here — they lived only on your old devices. Your old keys are not here — they were never stored anywhere else. People you message will see a new safety number and be asked to review it, exactly as if you were a new device — and until each of them accepts that change, messages between you and them wait. That warning is real and correct.',
+    'Recovery restores two things only: which devices belong to your account and whether people can find you by your exact email or phone number. Your messages are not here — they lived only on your old devices. Your old keys are not here — they were never stored anywhere else. People you message will see a new safety number and be asked to review it, exactly as if you were a new device — and until each of them accepts that change, messages between you and them wait. That warning is real and correct.',
   recoverNumberLabel: 'The phone number linked to your account',
   recoverCodeSentNumber: (number: string) =>
     `If ${number} is linked to an account, a code is on its way. The answer here looks the same either way — only the device holding that number knows.`,
@@ -192,7 +192,7 @@ export const ACCOUNTS_PHONE_COPY = {
   /** The pre-registration handoff with the phone door open:
    * the landed email-only sentence keeps its bytes while the pin is
    * false. */
-  recoverNeedsIdentityBoth: `First, this ${DEVICE_NOUN} creates its own fresh identity — that part is the same for everyone and asks for no email or phone number. Then the email or phone number linked to your old account can attach it to that account.`,
+  recoverNeedsIdentityBoth: `First, this ${DEVICE_NOUN} creates its own account with a new key. Setting it up does not ask for an email or phone number. Then the email or phone number linked to your old account can attach it to that account.`,
   /** The why-recovery-is-narrow lines with the phone door open:
    * the first three commitments are the landed sentences BY REFERENCE (one
    * source, no drift) — only the findability-pause line widens to the class
@@ -202,7 +202,7 @@ export const ACCOUNTS_PHONE_COPY = {
     ACCOUNTS_COPY.recoverExplain[0],
     ACCOUNTS_COPY.recoverExplain[1],
     ACCOUNTS_COPY.recoverExplain[2],
-    'After recovery, being findable by the email or phone number linked to your account pauses for 7 days.',
+    'After recovery, people can’t find you by the email or phone number linked to your account for 7 days.',
   ],
 
   /* ── the EMAIL surface with the phone class live — rendered ONLY under PHONE_UI_ENABLED, the recoverScopeBoth
@@ -216,7 +216,7 @@ export const ACCOUNTS_PHONE_COPY = {
   emailDiscoverableExplainBoth: [
     ACCOUNTS_COPY.discoverableExplain[0],
     'Off is the default, and off means nobody can look you up by this email.',
-    'This switch covers your email only. Turning it on does not make your phone number findable, and the other way round — each has its own switch.',
+    'This switch covers your email only. You can change the setting for being found by phone number separately in Settings › Account.',
     ACCOUNTS_COPY.discoverableExplain[2],
     ACCOUNTS_COPY.discoverableExplain[3],
     ACCOUNTS_COPY.discoverableExplain[4],
@@ -225,7 +225,7 @@ export const ACCOUNTS_PHONE_COPY = {
    * dissolve takes the phone claim server-side and the local phone row
    * with it, so hiding the phone class from this confirmation would
    * destroy state the sentence never disclosed. */
-  downgradeIntroBoth: `Removes any email or phone number linked to your account, with your findability by either, and un-groups your devices. Every device keeps its own rooms — nothing leaves this ${DEVICE_NOUN} — and each continues as its own separate account, exactly what it always was underneath.`,
+  downgradeIntroBoth: `Removes any linked email or phone number and the settings that let people find you by them. It also separates your devices. Chat history stays on this ${DEVICE_NOUN}.`,
   downgradeConfirmBoth:
-    'Go back to anonymous? Any linked email or phone number and your findability are deleted, your devices stop being grouped, and the people you talk to will see your devices as separate, unrelated accounts from now on.',
+    'Remove identifiers and separate devices? This removes any linked email or phone number and the settings that let people find you by them. The people you talk to will see your devices as separate accounts.',
 } as const;

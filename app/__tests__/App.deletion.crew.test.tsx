@@ -379,11 +379,18 @@ async function unlockWithCode(): Promise<void> {
   await ReactTestRenderer.act(async () => {});
 }
 
-/** From Rooms: open Profile, then Delete account and its confirm (App Lock
- * off, so no code is asked). */
-async function deleteFromProfile(tree: ReactTestRenderer.ReactTestRenderer): Promise<void> {
-  await press(tree, 'home-profile-door');
-  expect(currentRoute()).toBe('profile');
+/** From the chat list: the Settings tab, then Account. */
+async function openAccount(tree: ReactTestRenderer.ReactTestRenderer): Promise<void> {
+  await press(tree, 'tab-settings');
+  expect(currentRoute()).toBe('settings');
+  await press(tree, 'settings-category-account');
+  expect(currentRoute()).toBe('settings');
+}
+
+/** Settings › Account › Delete account and its confirm (App Lock off, so no
+ * code is asked). */
+async function deleteFromSettings(tree: ReactTestRenderer.ReactTestRenderer): Promise<void> {
+  await openAccount(tree);
   await press(tree, 'profile-sign-out');
   await press(tree, 'profile-sign-out-confirm');
 }
@@ -529,9 +536,9 @@ const UNREAD_LINE =
   'Tacendum couldn’t read this device’s secure storage, so it can’t tell whether an account deletion is waiting. Nothing was sent or erased. Try again.';
 const REFUSAL_UNSAVED_TITLE = 'Your account wasn’t deleted';
 const REFUSAL_UNSAVED_LINE =
-  'The server refused because this account still has machines. This device couldn’t save that answer, so your rooms stay closed until it can. Try again.';
+  'The server refused because this account still has machines. This device couldn’t save that answer, so your chats stay closed until it can. Try again.';
 const STRANDED_LINE =
-  'This device doesn’t know which account it was deleting, so it can’t sign in to finish. Trying again won’t help. You can erase this device instead; the account may still exist on the server.';
+  'This device doesn’t know which account it was deleting, so it can’t connect to finish. Trying again won’t help. You can erase this device instead; the account may still exist on the server.';
 const KEEP_NOTE =
   'Keeping your account stops this device from retrying the deletion. It can’t undo a deletion the server already accepted.';
 const KEEP_UNCHECKED =
@@ -663,12 +670,80 @@ describe('a refusal for machines leaves no armed request behind', () => {
   });
 });
 
-describe('a delete from Profile that leaves its request stored hands over to the protected cover', () => {
+describe('Delete account from Settings › Account, against the real App', () => {
+  test('start, then Keep my account: nothing is sent, nothing is erased, and the account stays open', async () => {
+    deleteAnswer = { status: 204 };
+    const tree = await renderApp();
+    expect(currentRoute()).toBe('chats');
+    await openAccount(tree);
+    await press(tree, 'profile-sign-out');
+    expect(has(tree, 'profile-sign-out-confirm')).toBe(true);
+    expect(text(tree)).toContain('Deleting your account erases');
+    await press(tree, 'profile-keep-signed-in');
+    expect(has(tree, 'profile-sign-out-confirm')).toBe(false);
+    expect(deleteRequests()).toBe(0);
+    expect(wiped()).toBe(false);
+    expect(currentRoute()).toBe('settings');
+    expect(crypto.__keychain.has(MARKER)).toBe(false);
+  });
+
+  test('complete: the server confirms, this device is cleared, and the app returns to Welcome', async () => {
+    deleteAnswer = { status: 204 };
+    const tree = await renderApp();
+    await deleteFromSettings(tree);
+    expect(deleteRequests()).toBe(1);
+    expect(currentRoute()).toBe('landing');
+    expect(wiped()).toBe(true);
+    expect(has(tree, 'account-deletion-pending')).toBe(false);
+    expect(crypto.__keychain.has(MARKER)).toBe(false);
+  });
+
+  test('a completion that arrives after something else moved the route still ends on Welcome', async () => {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => (release = resolve));
+    deleteAnswer = { status: 204 };
+    const realFetchImpl = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
+      if (String(url).endsWith('/v1/account') && init?.method === 'DELETE') await held;
+      return realFetchImpl(url, init);
+    });
+    try {
+      const tree = await renderApp();
+      await openAccount(tree);
+      await press(tree, 'profile-sign-out');
+      await press(tree, 'profile-sign-out-confirm');
+      // Settings' own Back refuses while the request is out…
+      await press(tree, 'settings-back');
+      expect(currentRoute()).toBe('settings');
+      expect(has(tree, 'profile-sign-out-confirm')).toBe(true);
+      // …and when something other than a press moves the route meanwhile,
+      // the account is still being deleted: its completion belongs to the
+      // opening that asked, not to the route, and ends on Welcome.
+      await ReactTestRenderer.act(async () => {
+        (globalThis as unknown as { TacendumDevNav: (r: { name: string }) => void })
+          .TacendumDevNav({ name: 'chats' });
+      });
+      expect(currentRoute()).toBe('chats');
+      await ReactTestRenderer.act(async () => {
+        release();
+        for (let i = 0; i < 40; i++) await Promise.resolve();
+      });
+      await ReactTestRenderer.act(async () => {});
+      expect(currentRoute()).toBe('landing');
+      expect(wiped()).toBe(true);
+      expect(has(tree, 'account-deletion-running')).toBe(false);
+    } finally {
+      fetchMock.mockImplementation(realFetchImpl);
+    }
+  });
+});
+
+describe('a delete from Settings that leaves its request stored hands over to the protected cover', () => {
   test('no answer: the cover offers Try again and Keep; Keep proven live stops every retry, across a restart', async () => {
     deleteAnswer = 'offline';
     const tree = await renderApp();
     expect(currentRoute()).toBe('chats');
-    await deleteFromProfile(tree);
+    await deleteFromSettings(tree);
     expect(deleteRequests()).toBe(1);
     expect(has(tree, 'account-deletion-pending')).toBe(true);
     expect(has(tree, 'account-deletion-retry')).toBe(true);
@@ -699,7 +774,7 @@ describe('a delete from Profile that leaves its request stored hands over to the
   test('a rate limit: the cover says how long to wait; Keep proven live stops every retry, across a restart', async () => {
     deleteAnswer = { status: 429, body: RATE_LIMITED, retryAfter: '40' };
     const tree = await renderApp();
-    await deleteFromProfile(tree);
+    await deleteFromSettings(tree);
     expect(deleteRequests()).toBe(1);
     expect(has(tree, 'account-deletion-pending')).toBe(true);
     expect(text(tree)).toContain('Wait 40 s before trying again.');
@@ -716,12 +791,12 @@ describe('a delete from Profile that leaves its request stored hands over to the
     expect(wiped()).toBe(false);
   });
 
-  test('a refusal from Profile that this device cannot record takes the same protected cover, with no machine panel', async () => {
+  test('a refusal from Settings that this device cannot record takes the same protected cover, with no machine panel', async () => {
     markerCannotBeErased();
     const tree = await renderApp();
-    // Profile's own write of the request works; only after the refusal does
-    // secure storage refuse both the erase and the record.
-    await press(tree, 'home-profile-door');
+    // The delete's own write of the request works; only after the refusal
+    // does secure storage refuse both the erase and the record.
+    await openAccount(tree);
     await press(tree, 'profile-sign-out');
     markerCannotBeWritten();
     // The first write (the request itself) must go through, so let exactly

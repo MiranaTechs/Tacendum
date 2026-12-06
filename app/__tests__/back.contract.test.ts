@@ -103,8 +103,8 @@ const OVERLAY_STATE = /^(confirming|menu|flow|step|editing|sheet)/;
 const STATE_HOOKS = new Set(['useState', 'useReducer']);
 
 /**
- * The eight screens this cluster wired, and the two that were already wired
- * before it. Ten files carry overlay state; eight registrations were added.
+ * The eight screens this cluster wired, and the one that was already wired
+ * before it. Nine files carry overlay state; eight registrations were added.
  * The arithmetic is pinned here on purpose: if the
  * predicate ever silently stops matching a screen, the sweep below would
  * pass by finding nothing, and this list is what refuses that.
@@ -120,9 +120,9 @@ const WIRED_BY_THIS_CLUSTER = [
   'SettingsScreen.tsx',
 ] as const;
 
-/** Screens that already answer Back presses: the thread
- * and Register's mid-flight refusal. */
-const WIRED_ALREADY = ['ChatThreadScreen.tsx', 'RegisterScreen.tsx'] as const;
+/** Screens that already answer Back presses: the thread. (The set-up
+ * screen also answers, refusing mid-flight, but holds no overlay.) */
+const WIRED_ALREADY = ['ChatThreadScreen.tsx'] as const;
 
 const ENUMERATED: string[] = [...WIRED_BY_THIS_CLUSTER, ...WIRED_ALREADY];
 
@@ -235,7 +235,7 @@ const HOLDS_OVERLAY: Scan[] = ALL.filter(s => s.states.length > 0);
 const nameOf = (s: Scan): string => basename(s.file);
 
 describe('every screen with an overlay answers the Android back button', () => {
-  it('the scanner really scans (it finds the ten known screens, not nothing)', () => {
+  it('the scanner really scans (it finds the nine known screens, not nothing)', () => {
     // A floor plus the enumeration, never an equality: an eleventh screen
     // with overlay state must not have to edit this test — it must only
     // carry the listener, which the next case is what demands.
@@ -244,16 +244,16 @@ describe('every screen with an overlay answers the Android back button', () => {
     expect(found.length).toBeGreaterThanOrEqual(ENUMERATED.length);
   });
 
-  it('the arithmetic in the plan is the arithmetic here: ten hold one, eight were added', () => {
-    // Ten screens hold overlay state; two answered the
+  it('the arithmetic in the plan is the arithmetic here: nine hold one, eight were added', () => {
+    // Nine screens hold overlay state; one answered the
     // press already; so this cluster owed exactly eight registrations. If
     // the predicate drifts, this is the line that says so.
-    expect(ENUMERATED).toHaveLength(10);
+    expect(ENUMERATED).toHaveLength(9);
     expect(ENUMERATED.length - WIRED_ALREADY.length).toBe(8);
     expect(WIRED_BY_THIS_CLUSTER).toHaveLength(8);
   });
 
-  it('each of the ten answers the button in exactly one place', () => {
+  it('each of the nine answers the button in exactly one place', () => {
     // ONE listener per screen. Two would put the order in
     // which a screen retires its overlays at the mercy of which component
     // mounted last — React runs a child's effects before its parent's, and RN

@@ -187,8 +187,7 @@ describe('a coerced tap never reaches the network', () => {
 /** What the push row is showing: the two chips' state and every string in it.
  * Not the whole screen — the claim is about this row. */
 interface PushRowState {
-  on: unknown;
-  off: unknown;
+  state: unknown;
   error: string | null;
 }
 
@@ -215,9 +214,7 @@ async function renderSettings(): Promise<ReactTestRenderer.ReactTestRenderer> {
 function pushRow(tree: ReactTestRenderer.ReactTestRenderer): PushRowState {
   const errors = tree.root.findAllByProps({ testID: 'settings-push-error' });
   return {
-    on: tree.root.findByProps({ testID: 'settings-push-on' }).props
-      .accessibilityState,
-    off: tree.root.findByProps({ testID: 'settings-push-off' }).props
+    state: tree.root.findByProps({ testID: 'settings-push-switch' }).props
       .accessibilityState,
     error: errors.length
       ? String(errors[0].props.message ?? errors[0].props.children)
@@ -226,8 +223,11 @@ function pushRow(tree: ReactTestRenderer.ReactTestRenderer): PushRowState {
 }
 
 async function tapOff(tree: ReactTestRenderer.ReactTestRenderer): Promise<void> {
+  const row = tree.root.findByProps({ testID: 'settings-push-switch' });
+  // A tap that turns it off: the switch reads On before it.
+  expect(row.props.accessibilityState.checked).toBe(true);
   await ReactTestRenderer.act(async () => {
-    tree.root.findByProps({ testID: 'settings-push-off' }).props.onPress();
+    row.props.onPress();
     await flush();
   });
 }

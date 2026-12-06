@@ -4,8 +4,7 @@ import { useTheme } from '../../theme';
 import { CheckGlyph, IdGlyph, MailGlyph, PersonGlyph } from './glyphs';
 
 /**
- * The row under Open a room's field that says what the field was given —
- * "Tacendum ID · 26 of 26", "Email", "That’s you · Your ID" — and, for a
+ * The row under the New chat field names what the field was given and, for a
  * complete ID that is not yours, reads it back in two lines of groups.
  *
  * Presentational: the screen computes every string. Three rules this row
@@ -32,7 +31,7 @@ export interface ReachHintProps {
   counter?: { text: string; tone: 'muted' | 'pine' | 'danger'; check: boolean };
   status?: { text: string; tone: 'muted' | 'danger' };
   /** A complete ID that is not yours, in two lines of groups. */
-  readback?: { text: string; spoken: string };
+  readback?: { label?: string; text: string; spoken: string };
   /** The last kind announced on iOS, kept by the screen across mounts. */
   announced?: { current: string | null };
 }
@@ -116,14 +115,24 @@ export function ReachHint({
         ) : null}
       </View>
       {readback ? (
-        <Text
-          testID="reach-id-readback"
-          accessibilityLabel={readback.spoken}
-          maxFontSizeMultiplier={2}
-          style={[styles.readback, { fontFamily: t.mono, color: t.color.inkStrong }]}
-        >
-          {readback.text}
-        </Text>
+        <>
+          {readback.label ? (
+            <Text
+              testID="reach-id-label"
+              style={[t.type.secondary, styles.readbackLabel, { color: t.color.inkMuted }]}
+            >
+              {readback.label}
+            </Text>
+          ) : null}
+          <Text
+            testID="reach-id-readback"
+            accessibilityLabel={readback.spoken}
+            maxFontSizeMultiplier={2}
+            style={[t.type.safetyNumber, styles.readback, { color: t.color.inkStrong }]}
+          >
+            {readback.text}
+          </Text>
+        </>
       ) : null}
     </View>
   );
@@ -142,6 +151,8 @@ const styles = StyleSheet.create({
   kind: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   counter: { flexDirection: 'row', alignItems: 'center', gap: 4 },
   status: { flexShrink: 1 },
-  // Mono 15/20: the other person's My ID, line for line, at any width.
-  readback: { fontSize: 15, lineHeight: 20, fontWeight: '400', marginTop: 4 },
+  readbackLabel: { marginTop: 8 },
+  // The other person's My ID, line for line, at any width, in the
+  // safety-number role's monospace face.
+  readback: { marginTop: 4 },
 });

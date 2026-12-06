@@ -67,7 +67,6 @@ import { createOrRestoreAccount } from '../src/registration';
 import { session } from '../src/session';
 import * as calling from '../src/call';
 import { SettingsScreen } from '../src/screens/SettingsScreen';
-import { ProfileScreen } from '../src/screens/ProfileScreen';
 
 interface FakeDb {
   name: string;
@@ -296,22 +295,21 @@ test('Lock now waits for call teardown before it shows the lock screen', async (
   expect(currentRoute()).toBe('locked');
 });
 
-test('a stale profile deletion completion cannot replace a newer lock or unlock', async () => {
+test('a stale Settings deletion completion cannot replace a newer lock or unlock', async () => {
   const tree = await unlockWorkspace();
   const nav = (globalThis as unknown as {
-    TacendumDevNav: (route: { name: string; from?: string }) => void;
+    TacendumDevNav: (route: { name: string; from?: string; section?: string }) => void;
   }).TacendumDevNav;
-  await ReactTestRenderer.act(async () => nav({ name: 'profile', from: 'chats' }));
-  const oldProfile = tree.root.findByType(ProfileScreen).props;
-  await ReactTestRenderer.act(async () => nav({ name: 'settings', from: 'profile' }));
+  await ReactTestRenderer.act(async () => nav({ name: 'settings', section: 'account' }));
+  const oldSettings = tree.root.findByType(SettingsScreen).props;
   await ReactTestRenderer.act(async () => {
-    await tree.root.findByType(SettingsScreen).props.onLockNow();
+    await oldSettings.onLockNow();
     await flush();
   });
   expect(currentRoute()).toBe('locked');
   await ReactTestRenderer.act(async () => {
-    oldProfile.onSignedOut();
-    oldProfile.onDeletionPending();
+    oldSettings.onSignedOut();
+    oldSettings.onDeletionPending();
     await flush();
   });
   expect(currentRoute()).toBe('locked');
@@ -319,9 +317,19 @@ test('a stale profile deletion completion cannot replace a newer lock or unlock'
   await press(tree, 'pin-submit');
   await ReactTestRenderer.act(flush);
   expect(currentRoute()).toBe('chats');
+  // Back on Settings in the NEW opening, the old opening's completion is
+  // still refused: the generation, not only the route, belongs to it.
+  await ReactTestRenderer.act(async () => nav({ name: 'settings', section: 'account' }));
   await ReactTestRenderer.act(async () => {
-    oldProfile.onSignedOut();
-    oldProfile.onDeletionPending();
+    oldSettings.onSignedOut();
+    oldSettings.onDeletionPending();
+    await flush();
+  });
+  expect(currentRoute()).toBe('settings');
+  await ReactTestRenderer.act(async () => nav({ name: 'chats' }));
+  await ReactTestRenderer.act(async () => {
+    oldSettings.onSignedOut();
+    oldSettings.onDeletionPending();
     await flush();
   });
   expect(currentRoute()).toBe('chats');

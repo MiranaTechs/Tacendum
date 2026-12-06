@@ -303,6 +303,7 @@ async function deletionToken(
  * (screen sharing and update policy) deliberately survive.
  */
 async function finishAccountDeletion(): Promise<void> {
+  keyMadeThisRun = null;
   session.advanceEpoch();
   await endCallOnQuiesce().catch(() => undefined);
   messaging.stop();
@@ -698,7 +699,114 @@ export async function replenishPrekeys(
   return 'uploaded';
 }
 
-export async function createOrRestoreAccount(): Promise<db.ProfileRow> {
+/**
+ * The caller's statement that the person ticked the consent of record on the
+ * set-up screen: the page that says what creating the account sends and that
+ * nothing can restore it if this device is lost.
+ */
+export interface AccountConsent {
+  readonly consented: boolean;
+  /**
+   * Asked once, immediately before the step that makes the identity (or
+   * signs an existing one in), and after every read that decides what that
+   * step is. It answers whether the person who gave the consent is still
+   * asking for the account: the same visit of the set-up screen, the same
+   * session, the box still ticked, the app still in front. A false answer
+   * creates nothing, sends nothing and writes nothing, and the call rejects
+   * with `SetUpAbandonedError`.
+   */
+  readonly stillWanted?: () => boolean | Promise<boolean>;
+}
+
+/**
+ * The person who asked for the account stopped asking before anything was
+ * made: they left the set-up screen, the session ended, the box was
+ * unticked, or the app went to the background. Nothing was made, sent or
+ * written.
+ */
+export class SetUpAbandonedError extends Error {
+  constructor() {
+    super('set_up_abandoned');
+    this.name = 'SetUpAbandonedError';
+  }
+}
+
+/**
+ * One registration at a time in this process. A second call (a set-up
+ * screen opened again while an earlier visit's attempt is still finishing,
+ * or the launch's repair of a missing sign-in token) starts only once the
+ * one before it has settled, so it reads what that one left behind instead
+ * of making a second identity beside it.
+ */
+let registrationQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * The identity key this module's own `generateAndStoreKeys` call returned in
+ * this run of the app, until a profile is saved for it or an account
+ * deletion finishes. Held in memory only, so a key that was on this device
+ * when the app started is never taken for one this run made.
+ */
+let keyMadeThisRun: string | null = null;
+
+/**
+ * Creating an account was asked for without a statement of consent. Nothing
+ * was made, sent or written.
+ */
+export class ConsentRequiredError extends Error {
+  constructor() {
+    super('consent_required');
+    this.name = 'ConsentRequiredError';
+  }
+}
+
+/**
+ * THE CONSENT OF RECORD, RE-CHECKED AT THE CALL THAT CREATES. Only an
+ * explicit `true` from the caller counts. Without it the one thing this
+ * function may still do is sign back in an account this device already holds
+ * a profile for (the launch's repair of a missing sign-in token, whose
+ * consent was given when that account was created); a device with no profile
+ * gets nothing made, nothing sent and nothing written. Checked right after the
+ * duress refusal (which stays the very first step, so a coerced attempt
+ * touches nothing at all), before any other step, and again on the read that
+ * decides what to mint.
+ */
+export function createOrRestoreAccount(
+  consent?: AccountConsent,
+): Promise<db.ProfileRow> {
+  return registerAccount(consent).then(outcome => outcome.profile);
+}
+
+/**
+ * What a registration did. `created` is true only for a key this run of the
+ * app generated: made by this call, or by an earlier call of this run that
+ * ended before any profile was saved for it (a press that failed at the
+ * server). A new key, so a new account. A key this device already held when
+ * the app started is false, whether its profile was here and its sign-in
+ * restored, or the profile was missing and has been rebuilt with no card:
+ * that account may already have people who talk to it, and nothing chosen at
+ * set-up may be applied to its profile.
+ */
+export interface AccountOutcome {
+  readonly profile: db.ProfileRow;
+  readonly created: boolean;
+}
+
+/** `createOrRestoreAccount`, saying whether it created the account or
+ * restored one this device already held. */
+export function registerAccount(consent?: AccountConsent): Promise<AccountOutcome> {
+  const run = registrationQueue.then(noop, noop).then(() => createOrRestore(consent));
+  registrationQueue = run.then(noop, noop);
+  return run;
+}
+
+async function createOrRestore(
+  consent?: AccountConsent,
+): Promise<AccountOutcome> {
+  refuseInDuress();
+  const consented = consent?.consented === true;
+  if (!consented && (await db.loadProfile()) === null) {
+    throw new ConsentRequiredError();
+  }
   refuseInDuress();
   // A stored deletion finishes first; setup never starts one. One the server
   // refused for machines deleted nothing and is disarmed, so the account
@@ -720,6 +828,9 @@ export async function createOrRestoreAccount(): Promise<db.ProfileRow> {
   resumeReauth();
 
   const existingProfile = await db.loadProfile();
+  if (!consented && existingProfile === null) {
+    throw new ConsentRequiredError();
+  }
   const identityExists = await hasIdentity();
   refuseInDuress();
 
@@ -747,9 +858,24 @@ export async function createOrRestoreAccount(): Promise<db.ProfileRow> {
   // Group container: SQLite and the keystore now have different deletion and
   // backup lifecycles, and a reinstall can legitimately land here holding a
   // live, fully-registered, recoverable identity.
+  //
+  // THE LAST CHECK BEFORE ANYTHING IS MADE OR SENT. Everything above only
+  // read; everything below makes the identity, signs it in, or writes. The
+  // person's answer is asked for here, after the last read, so a press that
+  // was abandoned while those reads ran creates nothing.
+  if (consent?.stillWanted && !(await consent.stillWanted())) {
+    throw new SetUpAbandonedError();
+  }
+  refuseInDuress();
   const keys = identityExists
     ? await existingKeysForUpload()
     : await generateAndStoreKeys();
+  if (!identityExists) keyMadeThisRun = keys.identityKey;
+  // This call made the key, or an earlier call of this run made it and no
+  // profile has been saved for it since: nobody has been given its account.
+  const generated =
+    !identityExists ||
+    (existingProfile === null && keyMadeThisRun !== null && keys.identityKey === keyMadeThisRun);
 
   refuseInDuress();
   const { challenge } = await apiAuthChallenge(keys.identityKey);
@@ -812,8 +938,11 @@ export async function createOrRestoreAccount(): Promise<db.ProfileRow> {
           profileVersion: 0,
         };
   await db.saveProfile(profile);
+  keyMadeThisRun = null;
   refuseInDuress();
   await bindCallingAccount(userId);
   refuseInDuress();
-  return profile;
+  // Created only for a key this run made: a key that was already here can
+  // belong to an account the server knows, with people who talk to it.
+  return { profile, created: generated };
 }

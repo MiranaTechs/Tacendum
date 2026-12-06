@@ -21,6 +21,7 @@ import {
   invalidateIdentifierState,
   localRowStale,
   noteIdentifierRouteCall,
+  unlinkUsername,
 } from './accountsUsername';
 import type { IdentifierState } from './accountsUsername';
 import * as cryptoModule from 'tacendum-crypto';
@@ -114,7 +115,7 @@ export interface AccountsDeps {
     | 'saveLinkGroup'
     | 'upsertLinkedDevice'
   > &
-    /** The username class's local rows the downgrade takes with it: the
+    /** Local reads and writes used by bulk removal. The
      * dissolve's last exit tombstones the name
      * server-side, so a row left behind read, on the next visit, as
      * "changed or removed from another device". Optional for the suites
@@ -122,10 +123,12 @@ export interface AccountsDeps {
     Partial<
       Pick<
         typeof dbModule,
-        'clearUsernameIdentifier' | 'clearUsernameUnlink' | 'clearUsernameCooldown'
+        'clearUsernameIdentifier' | 'clearUsernameUnlink' | 'clearUsernameCooldown' | 'loadPendingLinkCeremony'
       >
     >;
   dissolve(): Promise<void>;
+  removeUsername?(): ReturnType<typeof unlinkUsername>;
+  readIdentifierState?(): Promise<IdentifierState>;
   token(): Promise<string | null>;
   selfId(): Promise<string | null>;
   now(): number;
@@ -351,9 +354,31 @@ export async function setDiscoverable(
  * truth it has rather than inventing a cleaner one. */
 export async function unlinkIdentifier(
   deps: AccountsDeps = defaultDeps(),
-): Promise<SimpleOutcome> {
+  expected?: { address: string; since: number | null },
+): Promise<SimpleOutcome | 'stale'> {
+  const ownsSession = session.captureIdentity();
+  const workspace = dbModule.activeWorkspace();
+  const current = () => ownsSession() && dbModule.activeWorkspace() === workspace;
   const token = await deps.token();
-  if (!token) return 'failed';
+  if (!token || !current()) return 'failed';
+  if (expected !== undefined) {
+    // The relay removes the current claim, not an address. Compare the
+    // named local row and a fresh account stamp before sending the request.
+    invalidateIdentifierState();
+    try {
+      const row = await deps.db.loadAccountIdentifier();
+      if (!current()) return 'failed';
+      if (row?.email !== expected.address || (row.since ?? null) !== expected.since) return 'stale';
+      const state = await (deps.readIdentifierState ?? getIdentifierState)();
+      if (!current()) return 'failed';
+      if (state.emailLinked === false) return 'stale';
+      if (state.source !== 'state' || state.emailLinked !== true ||
+          expected.since === null || state.emailSince === null) return 'failed';
+      if (state.emailSince !== expected.since) return 'stale';
+    } catch {
+      return 'failed';
+    }
+  }
   noteIdentifierRouteCall(deps.now());
   try {
     await deps.api.emailUnlink(token);
@@ -367,6 +392,7 @@ export async function unlinkIdentifier(
     }
     return 'failed';
   }
+  if (!current()) return 'failed';
   await deps.db.clearAccountIdentifier();
   // The account's email is gone — for every device, since the claim is the
   // GROUP's (a linked sibling may run this with no local row at all).
@@ -374,56 +400,146 @@ export async function unlinkIdentifier(
   return 'ok';
 }
 
+/** The answers `downgradeToAnonymous` gives. */
+export type DowngradeOutcome =
+  | 'downgraded'
+  | 'failed'
+  | 'usernameRemaining'
+  | 'usernameUnconfirmed'
+  | 'devicesUnconfirmed';
+
 /**
- * Downgrade to anonymous (the settings-surface flow): identifier
- * first (its own server delete — tolerated as already-gone), then the
- * dissolve producer (linking.dissolveGrouping: the signed peer-visible
- * statement + the roster walked down on the landed unlink verb, whose last
- * exit deletes the group row and any remaining claims), then the local
- * record. Every step is capability-shrinking, so a failure mid-way leaves
- * a state strictly no worse than where it stopped — and the copy says so.
+ * Remove the email first. The last device leaving a linked group takes the
+ * remaining claims with it. A standalone account removes its username with
+ * the same request as the username screen. A refusal does not prove absence.
  */
 export async function downgradeToAnonymous(
   deps: AccountsDeps = defaultDeps(),
-): Promise<'downgraded' | 'failed'> {
-  const token = await deps.token();
-  if (!token) return 'failed';
-  noteIdentifierRouteCall(deps.now());
+): Promise<DowngradeOutcome> {
+  const ownsSession = session.captureIdentity();
+  const workspace = dbModule.activeWorkspace();
+  const current = () => ownsSession() && dbModule.activeWorkspace() === workspace;
+  const readState = deps.readIdentifierState ?? getIdentifierState;
   try {
-    await deps.api.emailUnlink(token);
-  } catch (error) {
-    // Already-gone / never-attached refuses here; that IS the desired
-    // state. A transport failure still surfaces below through dissolve —
-    // and an identifier-less dissolve is a complete downgrade.
-    if (!isRefusal(error)) return 'failed';
-  }
-  // Whatever the dissolve below does, the identifier leg has already
-  // changed the account's facts: drop the cached read now, not only on the
-  // complete exit (a partial downgrade must not keep showing the email).
-  invalidateIdentifierState();
-  // Whether a ceremonial group stands to dissolve: its last exit tombstones
-  // the account's username server-side (nobody reclaims), so the local
-  // username row and this device's cool-down memories go with it below —
-  // a row left behind read, on the next visit, as "changed or removed from
-  // another device". A lazily minted solo group
-  // has no local row and keeps its name through the email leg alone.
-  const grouped = (await deps.db.loadLinkGroup()) !== null;
-  try {
-    await deps.dissolve();
+    const token = await deps.token();
+    if (!token || !current()) return 'failed';
+    noteIdentifierRouteCall(deps.now());
+    try {
+      await deps.api.emailUnlink(token);
+    } catch (error) {
+      if (!isRefusal(error) || !current()) return 'failed';
+      invalidateIdentifierState();
+      if ((await readState()).emailLinked !== false) return 'failed';
+    }
+    if (!current()) return 'failed';
+    invalidateIdentifierState();
+    await deps.db.clearAccountIdentifier();
+    if (!current()) return 'failed';
+
+    let grouped: boolean;
+    try {
+      if (!deps.db.loadPendingLinkCeremony) return 'devicesUnconfirmed';
+      const pending = await deps.db.loadPendingLinkCeremony();
+      if (!current()) return 'failed';
+      if (pending) return 'devicesUnconfirmed';
+      grouped = (await deps.db.loadLinkGroup()) !== null;
+    } catch {
+      return 'devicesUnconfirmed';
+    }
+    if (!current()) return 'failed';
+
+    if (grouped) {
+      try {
+        await deps.dissolve();
+      } catch {
+        return 'devicesUnconfirmed';
+      }
+      if (!current()) return 'failed';
+      await deps.db.clearPhoneIdentifier();
+      if (!current()) return 'failed';
+      await deps.db.clearUsernameIdentifier?.();
+      if (!current()) return 'failed';
+      await deps.db.clearUsernameUnlink?.();
+      if (!current()) return 'failed';
+      await deps.db.clearUsernameCooldown?.();
+    } else {
+      let removed = false;
+      try {
+        removed = (await (deps.removeUsername ?? unlinkUsername)()) === 'ok';
+      } catch {
+        // A lost answer or a local write failure is not proof of removal.
+        return 'usernameUnconfirmed';
+      }
+      if (!current()) return 'failed';
+      if (!removed) {
+        invalidateIdentifierState();
+        const { holdsUsername } = await readState();
+        if (!current()) return 'failed';
+        if (holdsUsername !== false) {
+          return holdsUsername === true ? 'usernameRemaining' : 'usernameUnconfirmed';
+        }
+        await deps.db.clearUsernameIdentifier?.();
+      }
+    }
+    if (!current()) return 'failed';
+    invalidateIdentifierState();
+    try {
+      const self = await deps.selfId();
+      if (!current()) return 'failed';
+      if (self === null) return 'devicesUnconfirmed';
+      const own = await deps.api.getPrekeyBundle(token, self);
+      if (!current()) return 'failed';
+      if (own.userId !== self) return 'devicesUnconfirmed';
+      if (own.rosterVersion === undefined && own.siblings === undefined) {
+        // The relay omits roster fields for an ungrouped device and when
+        // accounts are unavailable. Check that the account read still works.
+        const state = await readState();
+        if (!current()) return 'failed';
+        if (state.source !== 'state' || state.emailLinked !== false) return 'devicesUnconfirmed';
+      } else if (own.rosterVersion === undefined || own.siblings?.length !== 0) {
+        return 'devicesUnconfirmed';
+      }
+    } catch {
+      return 'devicesUnconfirmed';
+    }
+    return 'downgraded';
   } catch {
     return 'failed';
   }
-  await deps.db.clearAccountIdentifier();
-  // The phone class's local row goes with the downgrade too: the
-  // dissolve's last exit takes EVERY claim server-side, and a flag-dark
-  // binary simply has no phone row for this to touch.
-  await deps.db.clearPhoneIdentifier();
-  if (grouped) {
-    await deps.db.clearUsernameIdentifier?.();
-    await deps.db.clearUsernameUnlink?.();
-    await deps.db.clearUsernameCooldown?.();
+}
+
+/** What a removal answer means, in words any screen may spell: only
+ * `done` is a finished removal. */
+export type DowngradeResult =
+  | 'done'
+  | 'failed'
+  | 'nameRemaining'
+  | 'nameUnconfirmed'
+  | 'devicesUnconfirmed';
+
+/** Maps each answer of `downgradeToAnonymous` to its result, one case per
+ * answer. */
+export function downgradeResult(outcome: DowngradeOutcome): DowngradeResult {
+  switch (outcome) {
+    case 'downgraded':
+      return 'done';
+    case 'failed':
+      return 'failed';
+    case 'usernameRemaining':
+      return 'nameRemaining';
+    case 'usernameUnconfirmed':
+      return 'nameUnconfirmed';
+    case 'devicesUnconfirmed':
+      return 'devicesUnconfirmed';
+    default: {
+      // An answer added to DowngradeOutcome without a case above is not
+      // `never` here, so this line stops the build. At run time anything
+      // else is a failure, never a success.
+      const unmapped: never = outcome;
+      void unmapped;
+      return 'failed';
+    }
   }
-  return 'downgraded';
 }
 
 /* ── find by email ───────────────────────────────────────────── */
@@ -504,8 +620,11 @@ export async function startDiscoveredChat(
    * introduction like the others, distinguishable in the record only so a
    * client-local "found as X" line can one day read it. */
   introducedBy: dbModule.IntroducedBy = 'discovery',
+  stillOpening?: () => boolean,
 ): Promise<void> {
+  if (stillOpening && !stillOpening()) return;
   await deps.db.upsertChat(anchor, undefined, introducedBy);
+  if (stillOpening && !stillOpening()) return;
   try {
     // The label is the TYPED email, exactly as typed (trimmed only): it is
     // the finder's own knowledge, a nickname — normalization is a WIRE
@@ -515,6 +634,7 @@ export async function startDiscoveredChat(
     // zero-width characters — and leaves every visible byte alone.
     await deps.db.setLocalName(anchor, sanitizeDisplayName(typedEmail));
   } catch {
+    if (stillOpening) throw new Error('could not save chat nickname');
     // A label is a convenience; losing it must not block the chat.
   }
 }

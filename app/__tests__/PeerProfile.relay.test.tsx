@@ -333,7 +333,7 @@ describe('what the stored choice does to an actual call', () => {
     const reopened = await mount();
     expect(
       reopened.root.findByProps({ testID: 'peer-relay-status' }).props.children,
-    ).toMatch(/Relay every call” is on in Settings/);
+    ).toMatch(/Always relay calls” in Settings › Chats and calls/);
     // And the memory is untouched: turning the switch off must restore it.
     await expect(db.getPeerRelayPref(PEER)).resolves.toBe(false);
     await calling.setAlwaysRelay(false);

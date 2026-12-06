@@ -40,19 +40,19 @@ describe('the deck, by identity', () => {
 
   it('line 1 — the key was made here and nobody else ever had it', () => {
     expect(LOSS_COPY.lines[0]).toBe(
-      'Your identity is a key that was made here and has never left. If it is gone, it is gone — nobody at Tacendum can bring it back, because we never had it.',
+      'Your private key was made here and has never left. If it is gone, it is gone — nobody at Tacendum can bring it back, because we never had it.',
     );
   });
 
   it('line 2 — what goes with it, and that you would come back as someone new', () => {
     expect(LOSS_COPY.lines[1]).toBe(
-      'What goes with it: your Tacendum ID, every room here, and the trust each person has pinned to you. To reach them again you would be someone new, and they would add you again.',
+      'What goes with it: your Tacendum ID, every chat here, and the trust each person has pinned to you. To reach them again you would be someone new, and they would add you again.',
     );
   });
 
   it('line 3 — what an email brings back, in the scope the recovery deck states', () => {
     expect(LOSS_COPY.lines[2]).toBe(
-      'What an email brings back, if you have linked one: which devices are yours, and being findable by that email. Never the key, never the messages, never the trust — everyone sees a fresh safety number.',
+      'What an email brings back, if you have linked one: which devices belong to your account and whether people can find you by that exact email. Never the key, never the messages, never the trust — everyone sees a fresh safety number.',
     );
   });
 
@@ -81,15 +81,15 @@ describe('every line agrees with the module that owns its truth', () => {
     );
   });
 
-  it('line 2 says what the safety deck says: a new device is a new contact', () => {
+  it('line 2 agrees with the safety deck that a new device gets a new Tacendum ID', () => {
     // In `safety.ts` this is load-bearing — it is the ARGUMENT for refusing
     // the innocent reading of a changed safety number. Line 2 restates it as
     // a cost, so it must not outlive it: if the changed-number body were
     // ever reworded to allow "they reinstalled", this goes red here first.
     expect(SAFETY_COPY.changed.body('Ada')).toContain(
-      'a new contact with a new ID',
+      'would give them a new Tacendum ID',
     );
-    expect(SAFETY_EXPLAINER[1]).toContain('a NEW contact with a new ID');
+    expect(SAFETY_EXPLAINER[1]).toContain('gets a new Tacendum ID');
     expect(LOSS_COPY.lines[1]).toContain(
       'To reach them again you would be someone new, and they would add you again',
     );
@@ -101,17 +101,17 @@ describe('every line agrees with the module that owns its truth', () => {
     // drafted and CUT here for exactly that reason.
     expect(ACCOUNTS_COPY.recoverScope).toContain('two things only');
     // The first thing is named the way the site and both store listings name
-    // it ("which devices are yours"), never as a bare "your account": the key
+    // it ("which devices belong to your account"), never as a bare "your account": the key
     // IS the account (RegisterScreen), and no recovery brings a key back.
     expect(ACCOUNTS_COPY.recoverScope).toContain(
-      'two things only: which devices are yours, and your findability',
+      'two things only: which devices belong to your account and whether people can find you by your exact email',
     );
     expect(LOSS_COPY.lines[2]).toContain(
-      'which devices are yours, and being findable by that email',
+      'which devices belong to your account and whether people can find you by that exact email',
     );
     expect(ACCOUNTS_COPY.recoverScope).not.toMatch(/only: your account\b/);
     expect(LOSS_COPY.lines[2]).not.toMatch(/one: your account\b/);
-    expect(ACCOUNTS_COPY.recoverScope).toContain('your findability by email');
+    expect(ACCOUNTS_COPY.recoverScope).toContain('whether people can find you by your exact email');
     expect(ACCOUNTS_COPY.recoverScope).not.toMatch(/username/i);
     expect(LOSS_COPY.lines[2]).not.toMatch(/username/i);
 

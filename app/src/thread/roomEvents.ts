@@ -35,9 +35,9 @@ export function roomEventSentence(args: {
     ? ownerId === selfId
       ? 'you'
       : nameFor(ownerId)
-    : 'the person who runs this room';
+    : 'the group creator';
   if (envelope.tcm === 'grp.new') {
-    return `${subject} started this room.`;
+    return `${subject} started this group.`;
   }
   if (envelope.tcm === 'grp.roster') {
     const object = envelope.m === selfId ? 'you' : nameFor(envelope.m);
@@ -54,8 +54,8 @@ export function roomEventSentence(args: {
     }
     // Declined, attributed, never silent: dead the moment it arrived.
     return envelope.s === 'in'
-      ? `${subject} tried to add ${object}. Only ${ownerName} can change who’s in this room.`
-      : `${subject} tried to remove ${object}. Only ${ownerName} can change who’s in this room.`;
+      ? `${subject} tried to add ${object}. Only ${ownerName} can change who’s in this group.`
+      : `${subject} tried to remove ${object}. Only ${ownerName} can change who’s in this group.`;
   }
   if (envelope.tcm === 'grp.consent') {
     // A member's sharing change with an AI agent, as builds up to 34 stored
@@ -81,7 +81,7 @@ export function roomEventSentence(args: {
     if (writer !== null && ownerId !== null && writer === ownerId) {
       return `${subject} shared ${count} with ${object}.`;
     }
-    return `${subject} tried to share ${count} with ${object}. Only ${ownerName} can share this room’s history.`;
+    return `${subject} tried to share ${count} with ${object}. Only ${ownerName} can share this group’s history.`;
   }
   if (envelope.tcm === 'grp.set') {
     const label = disappearLabel(envelope.s);
@@ -94,7 +94,7 @@ export function roomEventSentence(args: {
   if (envelope.tcm === 'grp.del') {
     // Only a DECLINED grp.del ever persists as a row — a counted one purges
     // the room it would have announced into.
-    return `${subject} tried to delete this room for everyone. Only ${ownerName} can do that.`;
+    return `${subject} tried to delete this group for everyone. Only ${ownerName} can do that.`;
   }
   return null;
 }

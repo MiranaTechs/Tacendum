@@ -65,9 +65,9 @@ export const LOSS_COPY = {
    * route, so nothing about the visible-surface matrix moves). */
   title: 'If this is lost or taken',
   lines: [
-    'Your identity is a key that was made here and has never left. If it is gone, it is gone — nobody at Tacendum can bring it back, because we never had it.',
-    'What goes with it: your Tacendum ID, every room here, and the trust each person has pinned to you. To reach them again you would be someone new, and they would add you again.',
-    'What an email brings back, if you have linked one: which devices are yours, and being findable by that email. Never the key, never the messages, never the trust — everyone sees a fresh safety number.',
+    'Your private key was made here and has never left. If it is gone, it is gone — nobody at Tacendum can bring it back, because we never had it.',
+    'What goes with it: your Tacendum ID, every chat here, and the trust each person has pinned to you. To reach them again you would be someone new, and they would add you again.',
+    'What an email brings back, if you have linked one: which devices belong to your account and whether people can find you by that exact email. Never the key, never the messages, never the trust — everyone sees a fresh safety number.',
     'What helps today: a second linked device keeps its own copy of what it has seen since you linked it. It is not a backup — it starts empty and fills from there.',
   ],
   /** The ⓘ says what the disclosure is ABOUT, the house rule for every ⓘ in

@@ -1403,7 +1403,7 @@ export function previewFor(
   // also the floor beneath the failed-bubble `previewFor(body) || body`
   // fallback, so a grp.consent body can never print its raw JSON.
   if (envelope?.tcm === 'grp.consent') return 'Sharing changed';
-  if (envelope?.tcm === 'grp.del') return 'Room deleted';
+  if (envelope?.tcm === 'grp.del') return 'Group deletion requested';
   // Same wording as the 1:1 timer, and direction-free for the same reason:
   // previewFor is handed a body and has no idea which side sent it.
   if (envelope?.tcm === 'grp.set') {

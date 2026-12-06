@@ -323,6 +323,62 @@ async function settle(
   }
 }
 
+test.each(['room-leave', 'room-delete', 'room-delete-everyone'] as const)(
+  '%s dispatches once and Cancel cannot close the pending question',
+  async action => {
+    await db.upsertChat(BEN, 'Ben');
+    const groupId = await makeRoom([BEN]);
+    const onRoomGone = jest.fn();
+    const tree = await renderProfile({ groupId, onRoomGone });
+    await press(tree, action);
+
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const file = sqlite.__sqlite.instances.get('tacendum.sqlite')!;
+    const execute = file.execute.getMockImplementation()!;
+    file.execute.mockImplementation(async (sql: string, params?: unknown[]) => {
+      const isWriteStart = action === 'room-delete'
+        ? sql === 'BEGIN IMMEDIATE'
+        : sql.includes('INSERT INTO group_counters');
+      if (isWriteStart) await held;
+      return execute(sql, params);
+    });
+    const mutation = action === 'room-delete'
+      ? jest.spyOn(db, 'deleteGroup')
+      : jest.spyOn(db, 'reserveGroupSeq');
+    try {
+      const control = (id: string) => tree.root.findAll(
+        n => n.props.testID === id && typeof n.props.onPress === 'function',
+      )[0]!;
+      const confirm = control(`${action}-confirm`).props.onPress;
+      const cancel = control(`${action}-cancel`).props.onPress;
+      await ReactTestRenderer.act(async () => {
+        confirm();
+        confirm();
+        cancel();
+      });
+      const disabledWhilePending = tree.root.findAll(
+        n => n.props.testID === `${action}-cancel` &&
+          n.props.accessibilityRole === 'button',
+      )[0]?.props.accessibilityState.disabled;
+
+      await ReactTestRenderer.act(async () => {
+        release();
+        await flush();
+      });
+      await settle(() => !has(tree, `${action}-confirm`));
+      expect(mutation).toHaveBeenCalledTimes(1);
+      expect(disabledWhilePending).toBe(true);
+      expect(has(tree, `${action}-confirm`)).toBe(false);
+      expect(errorShown(tree)()).toBe(false);
+      expect(onRoomGone).toHaveBeenCalledTimes(action === 'room-leave' ? 0 : 1);
+    } finally {
+      release();
+      mutation.mockRestore();
+    }
+  },
+);
+
 const outboxLegs = (): Row[] =>
   q(`SELECT msgId, peerId, payload, localMsgId FROM outbox ORDER BY peerId`);
 
@@ -670,7 +726,7 @@ describe('who may join is checked when the Add is made', () => {
 
     nothingAdded(groupId, DAN);
     expect(renderedText(tree)).toContain(
-      'Tacendum no longer works with AI agents, so Dan can’t be added to this room.',
+      'Tacendum no longer works with AI agents, so Dan can’t be added to this group.',
     );
     await addPersonStillWorks(tree, groupId);
   });
@@ -684,7 +740,7 @@ describe('who may join is checked when the Add is made', () => {
 
     nothingAdded(groupId, DAN);
     expect(renderedText(tree)).toContain(
-      'Tacendum no longer works with AI agents, so Dan can’t be added to this room.',
+      'Tacendum no longer works with AI agents, so Dan can’t be added to this group.',
     );
     await addPersonStillWorks(tree, groupId);
   });
@@ -707,7 +763,7 @@ describe('who may join is checked when the Add is made', () => {
     expect(counters(groupId).writer).toBe(1);
     expect(composedFor().size).toBe(0);
     expect(renderedText(tree)).toContain(
-      'Tacendum no longer works with AI agents, so Dan can’t be added to this room.',
+      'Tacendum no longer works with AI agents, so Dan can’t be added to this group.',
     );
   });
 
@@ -753,7 +809,7 @@ describe('who may join is checked when the Add is made', () => {
       await settle(errorShown(tree));
 
       expect(tree.root.findAll(n => n.props.testID === `room-add-${DAN}`)).toHaveLength(0);
-      expect(renderedText(tree)).toContain('Tacendum couldn’t check who can join this room. Try again.');
+      expect(renderedText(tree)).toContain('Tacendum couldn’t check who can join this group. Try again.');
       expect(renderedText(tree)).not.toContain(ROOM_COPY.addNobody);
     },
   );

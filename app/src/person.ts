@@ -145,32 +145,87 @@ export function spellId(id: string): string {
 }
 
 /**
- * Monogram for the avatar disc: initials of a real name ("Maya Ruiz" → MR),
- * or two id characters when there is no name yet.
+ * What extends a character without starting a new one: combining marks
+ * (accents, vowel signs, variation selectors, the keycap), the skin-tone
+ * modifiers and the tag characters of a subdivision flag.
+ */
+const EXTENDER = /^[\p{M}\u{1F3FB}-\u{1F3FF}\u{E0020}-\u{E007F}]$/u;
+/** One half of a flag: a flag is two regional indicators. */
+const REGIONAL_INDICATOR = /^[\u{1F1E6}-\u{1F1FF}]$/u;
+const ZERO_WIDTH_JOINER = '\u200D';
+/** Georgian letters (Mkhedruli): the script capitalises no first letter. */
+const GEORGIAN = /^[\u10D0-\u10FF]/;
+
+/**
+ * The first character of a word as the eye counts it. Taken by code point,
+ * never by UTF-16 unit, so an emoji or a letter outside the basic plane is
+ * never cut in half; with the marks that sit on it, a flag's second half,
+ * and whatever a zero-width joiner joins to it.
+ */
+function firstCharacter(word: string): string {
+  const points = Array.from(word);
+  let character = points[0] ?? '';
+  let i = 1;
+  if (REGIONAL_INDICATOR.test(character) && REGIONAL_INDICATOR.test(points[i] ?? '')) {
+    character += points[i];
+    i += 1;
+  }
+  while (i < points.length) {
+    const point = points[i]!;
+    if (EXTENDER.test(point)) {
+      character += point;
+      i += 1;
+    } else if (point === ZERO_WIDTH_JOINER && i + 1 < points.length) {
+      character += point + points[i + 1];
+      i += 2;
+    } else {
+      break;
+    }
+  }
+  return character;
+}
+
+/**
+ * A character in capitals where its script has case; a script without case
+ * keeps it as it is. A mapping that would make one letter two (ß to SS) is
+ * not taken, and Georgian keeps its letters, because the script writes no
+ * capital first letter.
+ */
+function capital(character: string): string {
+  if (GEORGIAN.test(character)) return character;
+  const upper = character.toUpperCase();
+  return firstCharacter(upper) === upper ? upper : character;
+}
+
+/**
+ * The initials for a name circle: one character for a one-word name
+ * ("Maya" → M), the first characters of the first and last words for a
+ * longer one ("Maya Ruiz" → MR, "Maya de la Ruiz" → MR). With no usable
+ * name it is the empty string, and the circle draws a person icon instead:
+ * an ID's characters are not a name.
  *
- * The id fallback deliberately takes the TAIL, not the head (a documented
- * departure from the spec's "first two characters"). Account ids are ULIDs
- * whose leading characters encode registration time, so everyone who joined
- * in the same hour would wear an identical monogram — "01" for the whole
- * address book. The tail is the random half, so two people look different.
+ * `idTail` asks for the ID instead when there is no usable name: the last
+ * two letters or digits of the ID (the random half of a ULID), or `?` when
+ * there are none.
  */
 export function monogram(
   peerId: string,
   sharedName?: string | null,
   localName?: string | null,
+  options: { idTail?: boolean } = {},
 ): string {
   // Same precedence as personName: the disc and the name below it must never
   // disagree about who this is.
   const name =
     sanitizeDisplayName(localName) || sanitizeDisplayName(sharedName);
   if (name) {
-    const words = name.split(/\s+/).filter(Boolean);
-    const letters =
-      words.length > 1
-        ? `${words[0]![0]}${words[words.length - 1]![0]}`
-        : name.slice(0, 2);
-    return letters.toUpperCase();
+    const words = name.split(' ');
+    const first = capital(firstCharacter(words[0]!));
+    return words.length > 1
+      ? `${first}${capital(firstCharacter(words[words.length - 1]!))}`
+      : first;
   }
+  if (!options.idTail) return '';
   return (
     peerId
       .replace(/[^a-zA-Z0-9]/g, '')
@@ -183,6 +238,10 @@ export function monogram(
  * Deterministic tint index for a person without a photo, so the same person
  * always gets the same monogram color (identity you can recognize at a glance
  * without a server ever assigning one).
+ *
+ * A pure function of the ID's characters: the running value stays below
+ * 100,000 and each step below 2^31, so the arithmetic is exact on every
+ * engine, and every device and platform gives the same ID the same index.
  */
 export function tintIndex(peerId: string, buckets: number): number {
   let hash = 0;

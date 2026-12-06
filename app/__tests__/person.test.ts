@@ -6,6 +6,7 @@ import {
   shortId,
   spellId,
   spokenPersonName,
+  tintIndex,
 } from '../src/person';
 
 /**
@@ -229,5 +230,162 @@ describe('the raw-read idiom is gone from the render surfaces', () => {
       }
     }
     expect(hits).toEqual([]);
+  });
+});
+
+/**
+ * The index that picks a name circle's colour. The colour must belong to the
+ * person: the same on every screen, on every device and platform, and in
+ * either workspace, so the index depends on the ID's characters and nothing
+ * else, and nothing about it is stored.
+ */
+describe('tintIndex: one colour per ID', () => {
+  /** Six IDs that differ only in the last character, one per index. */
+  const BY_INDEX: [string, number][] = [
+    ['01HQAAAA00000000000000000A', 1],
+    ['01HQAAAA00000000000000000B', 2],
+    ['01HQAAAA00000000000000000C', 3],
+    ['01HQAAAA00000000000000000D', 4],
+    ['01HQAAAA00000000000000000E', 5],
+    ['01HQAAAA00000000000000000F', 0],
+  ];
+
+  it('gives fixed IDs fixed indexes', () => {
+    expect(tintIndex(PEER, 6)).toBe(1);
+    expect(tintIndex('01HQAAAA000000000000000QZX', 6)).toBe(5);
+    expect(tintIndex('01HQRRRR00000000000000000K', 6)).toBe(5);
+    expect(tintIndex('', 6)).toBe(0);
+    for (const [id, index] of BY_INDEX) expect(tintIndex(id, 6)).toBe(index);
+  });
+
+  it('reaches all six indexes', () => {
+    const reached = new Set(BY_INDEX.map(([id]) => tintIndex(id, 6)));
+    expect([...reached].sort()).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  it('gives an ID the same index whatever name is passed around it', () => {
+    const before = tintIndex(PEER, 6);
+    for (const name of ['Maya Ruiz', 'Mum', `${ZWSP}Helen`, '', null]) {
+      personName(PEER, name, null);
+      monogram(PEER, name, 'Mum');
+      expect(tintIndex(PEER, 6)).toBe(before);
+    }
+  });
+
+  it('is exact integer arithmetic, so every engine gives the same answer', () => {
+    // The same walk in arbitrary-precision integers: if a step ever lost
+    // precision in a double, an engine could round it differently.
+    const exact = (id: string, buckets: number): number => {
+      let hash = 0n;
+      for (let i = 0; i < id.length; i++) {
+        hash = (hash * 31n + BigInt(id.charCodeAt(i))) % 100000n;
+      }
+      return Number(hash % BigInt(buckets));
+    };
+    const ids = [
+      PEER,
+      ...BY_INDEX.map(([id]) => id),
+      'ZZZZZZZZZZZZZZZZZZZZZZZZZZ',
+      cp(0xffff).repeat(64),
+      `${cp(0x1f469)}${ZWJ}${cp(0x1f469)}`,
+    ];
+    for (const id of ids) expect(tintIndex(id, 6)).toBe(exact(id, 6));
+  });
+});
+
+/**
+ * The letters of a name circle. One character for a one-word name, the
+ * first characters of the first and last words for a longer one, taken as
+ * the eye counts characters rather than as UTF-16 units, in capitals only
+ * where the script has case. No usable name gives no letters: the circle
+ * draws a person icon, never characters of the ID.
+ */
+describe('monogram: the initials a name circle draws', () => {
+  const COMBINING_ACUTE = cp(0x301);
+
+  it('takes one letter from a one-word name and two from a longer one', () => {
+    expect(monogram(PEER, 'Maya', null)).toBe('M');
+    expect(monogram(PEER, 'Maya Ruiz', null)).toBe('MR');
+    // Three words and more: the first and the last.
+    expect(monogram(PEER, 'Maya de Ruiz', null)).toBe('MR');
+    expect(monogram(PEER, 'Ana María López Ortega', null)).toBe('AO');
+  });
+
+  it('ignores extra spaces and capitalises a name typed in lower case', () => {
+    expect(monogram(PEER, '   maya    ruiz  ', null)).toBe('MR');
+    expect(monogram(PEER, `maya\t\nruiz`, null)).toBe('MR');
+    expect(monogram(PEER, '  maya  ', null)).toBe('M');
+  });
+
+  it('puts a private nickname before the shared name', () => {
+    expect(monogram(PEER, 'Helen Ruiz', 'Mum')).toBe('M');
+    expect(monogram(PEER, 'Helen Ruiz', `${ZWSP}${RLO}`)).toBe('HR');
+  });
+
+  it('keeps a base letter with its combining marks', () => {
+    // Decomposed: E followed by a combining acute is one letter, not two.
+    expect(monogram(PEER, `e${COMBINING_ACUTE}mile zola`, null)).toBe(
+      `E${COMBINING_ACUTE}Z`,
+    );
+    expect(monogram(PEER, 'élodie', null)).toBe('É');
+    // An Arabic letter keeps its vowel mark.
+    expect(monogram(PEER, `م${cp(0x64f)}حمد`, null)).toBe(`م${cp(0x64f)}`);
+  });
+
+  it('draws Ethiopic, Arabic and Chinese names as they are written', () => {
+    expect(monogram(PEER, 'ሰላም ተስፋዬ', null)).toBe('ሰተ');
+    expect(monogram(PEER, 'ሰላም', null)).toBe('ሰ');
+    expect(monogram(PEER, 'محمد علي', null)).toBe('مع');
+    expect(monogram(PEER, '王小明', null)).toBe('王');
+    expect(monogram(PEER, '王 小明', null)).toBe('王小');
+  });
+
+  it('never cuts a character outside the basic plane in half', () => {
+    // 𠮷 (U+20BB7) is two UTF-16 units; half of it is not a character.
+    const yoshi = monogram(PEER, '𠮷野家', null);
+    expect(yoshi).toBe(cp(0x20bb7));
+    expect(yoshi.codePointAt(0)).toBe(0x20bb7);
+    // Adlam has case outside the basic plane: small 𞤢 becomes capital 𞤀.
+    expect(monogram(PEER, `${cp(0x1e922)}${cp(0x1e923)}${cp(0x1e924)}`, null)).toBe(cp(0x1e900));
+  });
+
+  it('keeps an emoji at the start of a name whole', () => {
+    expect(monogram(PEER, `${cp(0x1f642)} Sam`, null)).toBe(`${cp(0x1f642)}S`);
+    expect(monogram(PEER, cp(0x1f642), null)).toBe(cp(0x1f642));
+    // A skin tone, a joined family, a flag and a keycap stay one character.
+    const thumb = `${cp(0x1f44d)}${cp(0x1f3fd)}`;
+    expect(monogram(PEER, `${thumb} bo`, null)).toBe(`${thumb}B`);
+    const family = cp(0x1f469) + ZWJ + cp(0x1f469) + ZWJ + cp(0x1f467);
+    expect(monogram(PEER, `${family} Home`, null)).toBe(`${family}H`);
+    const ethiopia = `${cp(0x1f1ea)}${cp(0x1f1f9)}`;
+    expect(monogram(PEER, `${ethiopia} Abebe`, null)).toBe(`${ethiopia}A`);
+    const keycap = `1${cp(0xfe0f)}${cp(0x20e3)}`;
+    expect(monogram(PEER, `${keycap} club`, null)).toBe(`${keycap}C`);
+  });
+
+  it('uses capitals only where the script has them, and never makes one letter two', () => {
+    // No case: unchanged.
+    expect(monogram(PEER, 'محمد', null)).toBe('م');
+    // Georgian writes no capital first letter: it keeps its letters.
+    expect(monogram(PEER, 'ნინო ბერიძე', null)).toBe('ნბ');
+    // ß in capitals is SS, two letters: it stays ß.
+    expect(monogram(PEER, 'ßeta', null)).toBe('ß');
+    expect(monogram(PEER, 'ελένη', null)).toBe('Ε');
+  });
+
+  it('gives no letters when there is no usable name, so the circle draws a person icon', () => {
+    expect(monogram(PEER, null, null)).toBe('');
+    expect(monogram(PEER, '', '')).toBe('');
+    expect(monogram(PEER, `${RLO}${ZWSP} `, `${LRM}`)).toBe('');
+    // Nothing from the ID stands in for a name.
+    expect(monogram(PEER, null, null)).not.toContain(PEER.slice(-2));
+  });
+
+  it('keeps the ID-tail fallback for a caller that asks for it', () => {
+    expect(monogram(PEER, null, null, { idTail: true })).toBe('AV');
+    expect(monogram(PEER, `${ZWSP}`, null, { idTail: true })).toBe('AV');
+    expect(monogram('', null, null, { idTail: true })).toBe('?');
+    // A name still wins over the ID.
+    expect(monogram(PEER, 'Maya', null, { idTail: true })).toBe('M');
   });
 });

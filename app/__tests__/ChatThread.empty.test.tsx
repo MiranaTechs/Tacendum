@@ -29,7 +29,7 @@ const sqlite = (
   }
 ).__sqlite;
 
-const READY = 'This room is ready.';
+const READY = 'No messages yet';
 const PEER = 'peer-empty';
 
 /** Every pending answer to the thread's message-list query. */

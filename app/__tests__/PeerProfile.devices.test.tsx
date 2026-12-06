@@ -80,8 +80,15 @@ it('a cross-signed sibling is listed as vouched-for; a pending one as the hold i
   const rendered = JSON.stringify(tree.toJSON());
   expect(rendered).toContain('Their devices');
   expect(rendered).toContain('Vouched for by a device you already knew.');
-  // Per-pair honesty: the UI never pretends one number covers all.
-  expect(rendered).toContain('Safety numbers are between two devices.');
+  // Per-pair honesty: the UI never pretends one number covers all. The
+  // sentence that says so waits behind the group's information line.
+  expect(rendered).not.toContain('Safety numbers are between two devices.');
+  await ReactTestRenderer.act(async () => {
+    tree.root
+      .findAll(n => n.props.testID === 'peer-devices-info' && typeof n.props.onPress === 'function')[0]!
+      .props.onPress();
+  });
+  expect(JSON.stringify(tree.toJSON())).toContain('Safety numbers are between two devices.');
   tree.unmount();
 
   jest

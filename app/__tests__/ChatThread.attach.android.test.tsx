@@ -29,6 +29,7 @@ import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
 import { ChatThreadScreen } from '../src/screens/ChatThreadScreen';
+import { clockLabel } from '../src/time';
 
 interface FakeDb {
   name: string;
@@ -93,7 +94,7 @@ test('the location card opens a geo: URI — no Apple host, no browser, no tile 
   const tree = await renderThread();
 
   const card = tree.root
-    .findAllByProps({ accessibilityLabel: 'Shared location, opens in Maps' })
+    .findAllByProps({ accessibilityLabel: `You, Shared location, opens in Maps, ${clockLabel(LOC_OUT.ts)}, Sent` })
     .find(n => n.props.onPress);
   expect(card).toBeDefined();
   await ReactTestRenderer.act(async () => {

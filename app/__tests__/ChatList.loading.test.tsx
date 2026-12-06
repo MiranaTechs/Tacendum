@@ -1,10 +1,10 @@
 /**
- * The home screen stops flashing "Nobody else is here yet".
+ * The home screen stops flashing its empty state.
  *
  * `chats` initialised to `[]` with no loading gate, and the router is
  * deliberately not keep-alive, so
- * every return from a thread remounted this screen and painted the Quiet
- * Room — the empty title, the numbered first-run steps — at a person with
+ * every return from a thread remounted this screen and painted the empty
+ * state — "No chats yet" and its first-run buttons — at a person with
  * forty conversations, until `db.listChats()` answered. It is the
  * highest-frequency friction in the app: it happens on every navigation, to
  * everyone.
@@ -17,12 +17,11 @@
  */
 
 import React from 'react';
-import { Text, StyleSheet } from 'react-native';
+import { Text } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
 import { messaging } from '../src/messaging';
 import { ChatListScreen } from '../src/screens/ChatListScreen';
-import { themeTokens } from '../src/theme';
 
 interface FakeDb {
   name: string;
@@ -119,7 +118,6 @@ async function mount(): Promise<ReactTestRenderer.ReactTestRenderer> {
         onOpenChat={jest.fn()}
         onOpenProfile={jest.fn()}
         onStartChat={jest.fn()}
-        onStartRoom={jest.fn()}
       />,
     );
   });
@@ -152,10 +150,11 @@ describe('the chat list before its first answer', () => {
     const tree = await mount();
     expect(reads.length).toBe(1); // the read is genuinely still in flight
 
-    expect(texts(tree)).not.toContain('Nobody else is here yet');
-    expect(texts(tree)).not.toContain('Send someone your ID.');
-    expect(has(tree, 'empty-actions-hint')).toBe(false);
-    expect(has(tree, 'empty-copy-id')).toBe(false);
+    expect(texts(tree)).not.toContain('No chats yet');
+    expect(texts(tree)).not.toContain(
+      'Scan someone’s QR code or share your ID to start a chat.',
+    );
+    expect(has(tree, 'empty-new-chat')).toBe(false);
     // And no substitute was invented in its place (app-spec cut list).
     expect(has(tree, 'chat-list-skeleton')).toBe(false);
     expect(has(tree, 'chat-list-spinner')).toBe(false);
@@ -169,11 +168,11 @@ describe('the chat list before its first answer', () => {
 
   test('an answer of zero rows is what raises the empty state, once', async () => {
     const tree = await mount();
-    expect(texts(tree)).not.toContain('Nobody else is here yet');
+    expect(texts(tree)).not.toContain('No chats yet');
 
     await answer([]);
-    expect(texts(tree)).toContain('Nobody else is here yet');
-    expect(has(tree, 'empty-actions-hint')).toBe(true);
+    expect(texts(tree)).toContain('No chats yet');
+    expect(has(tree, 'empty-new-chat')).toBe(true);
 
     await ReactTestRenderer.act(() => tree.unmount());
   });
@@ -182,7 +181,7 @@ describe('the chat list before its first answer', () => {
     const tree = await mount();
     await answer([chatRow(SAM)]);
     expect(has(tree, `chat-${SAM}`)).toBe(true);
-    expect(texts(tree)).not.toContain('Nobody else is here yet');
+    expect(texts(tree)).not.toContain('No chats yet');
 
     await ReactTestRenderer.act(() => tree.unmount());
   });
@@ -193,19 +192,19 @@ describe('the chat list before its first answer', () => {
       reads[reads.length - 1]!.reject(new Error('connection closed'));
     });
 
-    expect(texts(tree)).not.toContain('Nobody else is here yet');
-    expect(has(tree, 'empty-copy-id')).toBe(false);
-    expect(texts(tree)).toContain('Your Rooms couldn’t load.');
+    expect(texts(tree)).not.toContain('No chats yet');
+    expect(has(tree, 'empty-new-chat')).toBe(false);
+    expect(texts(tree)).toContain('Tacendum couldn’t load the chat list.');
 
     await ReactTestRenderer.act(async () => {
       tree.root.findAll(n => n.props.testID === 'rooms-load-retry')[0].props.onPress();
     });
     expect(reads).toHaveLength(2);
-    expect(texts(tree)).not.toContain('Nobody else is here yet');
+    expect(texts(tree)).not.toContain('No chats yet');
     await answer([chatRow(SAM)]);
     expect(has(tree, `chat-${SAM}`)).toBe(true);
     expect(has(tree, 'rooms-load-retry')).toBe(false);
-    expect(texts(tree)).not.toContain('Nobody else is here yet');
+    expect(texts(tree)).not.toContain('No chats yet');
 
     await ReactTestRenderer.act(() => tree.unmount());
   });
@@ -231,7 +230,7 @@ describe('the chat list before its first answer', () => {
     expect(has(tree, `chat-${SAM}`)).toBe(true);
     expect(texts(tree)).toContain('Picnic');
     expect(has(tree, 'rooms-load-retry')).toBe(true);
-    expect(texts(tree)).not.toContain('Nobody else is here yet');
+    expect(texts(tree)).not.toContain('No chats yet');
 
     // Without the anchors, an empty rows answer still isn't a usable snapshot.
     anchors.mockRejectedValueOnce(new Error('connection closed'));
@@ -240,23 +239,30 @@ describe('the chat list before its first answer', () => {
     });
     await answer([]);
     expect(texts(tree)).toContain('Picnic');
-    expect(texts(tree)).not.toContain('Nobody else is here yet');
+    expect(texts(tree)).not.toContain('No chats yet');
     await ReactTestRenderer.act(() => tree.unmount());
   });
 
-  // Added for build 33: the step numerals are ordinal marks, not an
-  // action, so they are gray; forest stays for what can be pressed.
-  test('the empty state numbers its steps in gray, never forest', async () => {
+  test('New chat is always reachable: the compose control stands until an empty answer hands it to the empty state', async () => {
+    const compose = (tree: ReactTestRenderer.ReactTestRenderer) =>
+      has(tree, 'new-chat-header') || has(tree, 'new-chat-fab');
+    // Before the first answer the header's control is there.
     const tree = await mount();
+    expect(compose(tree)).toBe(true);
+    // An empty answer: the empty state's own button replaces it.
     await answer([]);
-    const numerals = tree.root.findAll(
-      n => typeof n.type === 'string' && (n.props.children === '1.' || n.props.children === '2.'),
-    );
-    expect(numerals).toHaveLength(2);
-    for (const numeral of numerals) {
-      expect(StyleSheet.flatten(numeral.props.style).color).toBe(themeTokens().color.inkMuted);
-    }
+    expect(compose(tree)).toBe(false);
+    expect(has(tree, 'empty-new-chat')).toBe(true);
     await ReactTestRenderer.act(() => tree.unmount());
+
+    // A failed first read shows no empty state, so the control stays.
+    const failed = await mount();
+    await ReactTestRenderer.act(async () => {
+      reads[reads.length - 1]!.reject(new Error('connection closed'));
+    });
+    expect(has(failed, 'empty-new-chat')).toBe(false);
+    expect(compose(failed)).toBe(true);
+    await ReactTestRenderer.act(() => failed.unmount());
   });
 
   test('a remount is a fresh gate: the return from a thread paints nothing either', async () => {
@@ -267,7 +273,7 @@ describe('the chat list before its first answer', () => {
     await ReactTestRenderer.act(() => first.unmount());
 
     const again = await mount();
-    expect(texts(again)).not.toContain('Nobody else is here yet');
+    expect(texts(again)).not.toContain('No chats yet');
     await answer([chatRow(SAM)]);
     expect(has(again, `chat-${SAM}`)).toBe(true);
 

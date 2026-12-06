@@ -1,26 +1,46 @@
 /**
- * A ROOM WEARS THE SAME FOREST AS A PERSON (2026-10-05).
+ * A GROUP IS THE SAME CIRCLE AS A PERSON, WITH THE PEOPLE ICON.
  *
- * The room mark adopts the colour the person disc adopts: solid forest,
- * #0E6B45, with white letters, in light AND in dark. It supersedes the
- * earlier neutral mark (gray walls, an empty floor, charcoal letters); every
- * colour assertion below fails against that look.
- *
- * The FORM is the signal: a person is a circle, a room is the Quiet Room's
- * square with a doorway in its top wall. On the solid face the doorway is a
- * real notch with depth (a 1pt gap in a 1pt wall read as a nick on
- * screen, not a door), so the row's own ground shows through the threshold
- * at every size the mark is drawn.
+ * The mark is the circle a person with no photo gets, in the pair the
+ * group's ID picks from the theme of the appearance showing, with the
+ * `people` icon in that pair's ink and no letters. Tests use both the
+ * shipped colours and a set that differs across IDs and appearances.
  */
 
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import { StyleSheet, Text } from 'react-native';
 import { RoomMark } from '../src/ui/RoomMark';
-import { ThemeProvider, themeTokens } from '../src/theme';
+import { Avatar, circleColours } from '../src/ui/Avatar';
+import { Icon } from '../src/ui/Icon';
+import { ThemeProvider, themeTokens, type Theme } from '../src/theme';
+import { generateDecoyData } from '../src/decoy';
+import { session } from '../src/session';
 
-const FOREST = '#0E6B45';
-const WHITE = '#FFFFFF';
+/** Six pairs that all differ, per appearance; off (null) unless a test sets
+ * them, and the live theme is otherwise passed through untouched. */
+let mockCircles: Record<'light' | 'dark', Partial<Theme['color']>> | null = null;
+jest.mock('../src/theme', () => {
+  const actual = jest.requireActual('../src/theme') as typeof import('../src/theme');
+  return {
+    ...actual,
+    useTheme: () => {
+      const live = actual.useTheme();
+      const circles = mockCircles?.[live.scheme];
+      return circles ? { ...live, color: { ...live.color, ...circles } } : live;
+    },
+  };
+});
+
+function testCircles(mode: 'light' | 'dark'): Partial<Theme['color']> {
+  const pairs: Record<string, string> = {};
+  for (let n = 1; n <= 6; n++) {
+    pairs[`circle${n}Fill`] = mode === 'light' ? `#F${n}E${n}D${n}` : `#2${n}1${n}0${n}`;
+    pairs[`circle${n}Ink`] = mode === 'light' ? `#3${n}2${n}1${n}` : `#E${n}D${n}C${n}`;
+  }
+  return pairs as Partial<Theme['color']>;
+}
+
 const ROOM = '01HQRRRR00000000000000000K';
 const SIZE = 48;
 const MODES = ['light', 'dark'] as const;
@@ -34,117 +54,177 @@ afterEach(() => {
   });
 });
 
-function render(
-  mode: 'light' | 'dark',
-  props: Partial<React.ComponentProps<typeof RoomMark>> = {},
-): ReactTestRenderer.ReactTestRenderer {
+function mount(mode: 'light' | 'dark', element: React.ReactElement): ReactTestRenderer.ReactTestRenderer {
   let tree!: ReactTestRenderer.ReactTestRenderer;
   ReactTestRenderer.act(() => {
-    tree = ReactTestRenderer.create(
-      <ThemeProvider mode={mode}>
-        <RoomMark roomId={ROOM} name="Book Club" size={SIZE} testID="mark" {...props} />
-      </ThemeProvider>,
-    );
+    tree = ReactTestRenderer.create(<ThemeProvider mode={mode}>{element}</ThemeProvider>);
   });
   mounted.push(tree);
   return tree;
 }
 
-/** Every absolutely placed piece of the mark: the two walls with their jambs
- * and the floor under the doorway. (The letters are laid out by the centred
- * box, never placed absolutely.) */
-function pieces(tree: ReactTestRenderer.ReactTestRenderer): Style[] {
-  return tree.root
-    .findAll(n => typeof n.type === 'string')
-    .map(n => StyleSheet.flatten(n.props.style) as Style | undefined)
-    .filter((s): s is Style => s?.position === 'absolute');
+function render(
+  mode: 'light' | 'dark',
+  props: Partial<React.ComponentProps<typeof RoomMark>> = {},
+): ReactTestRenderer.ReactTestRenderer {
+  return mount(
+    mode,
+    <RoomMark roomId={ROOM} name="Book Club" size={SIZE} testID="mark" {...props} />,
+  );
 }
 
-/** Which whole points of a size × size mark the pieces paint, read off each
- * piece's own placement (a piece anchored right or bottom is mapped back). */
-function coverage(all: Style[], size: number): boolean[][] {
-  const grid = Array.from({ length: size }, () => Array<boolean>(size).fill(false));
-  for (const s of all) {
-    const width = Number(s.width);
-    const height = Number(s.height);
-    const x0 = s.left !== undefined ? Number(s.left) : size - Number(s.right) - width;
-    const y0 = s.top !== undefined ? Number(s.top) : size - Number(s.bottom) - height;
-    for (let y = y0; y < y0 + height; y++) {
-      for (let x = x0; x < x0 + width; x++) {
-        if (y >= 0 && y < size && x >= 0 && x < size) grid[y]![x] = true;
-      }
-    }
-  }
-  return grid;
+/** The circle: the one host node drawn at the mark's size. */
+function circle(tree: ReactTestRenderer.ReactTestRenderer, size = SIZE): Style {
+  const hits = tree.root.findAll(n => {
+    if (typeof n.type !== 'string') return false;
+    const s = StyleSheet.flatten(n.props.style) as Style | undefined;
+    return s?.width === size && s?.height === size;
+  });
+  expect(hits).toHaveLength(1);
+  return StyleSheet.flatten(hits[0]!.props.style) as Style;
 }
 
-function letters(tree: ReactTestRenderer.ReactTestRenderer, body: string) {
-  const node = tree.root.findAll(
-    n => n.type === Text && [n.props.children].flat().join('') === body,
-  )[0]!;
-  expect(node).toBeDefined();
-  return { node, style: StyleSheet.flatten(node.props.style) as Style };
+/** The icon the mark carries. */
+function icon(tree: ReactTestRenderer.ReactTestRenderer) {
+  const icons = tree.root.findAllByType(Icon);
+  expect(icons).toHaveLength(1);
+  return icons[0]!.props as React.ComponentProps<typeof Icon>;
+}
+
+/** Fill and ink of a mark. */
+function colours(tree: ReactTestRenderer.ReactTestRenderer, size = SIZE) {
+  return { fill: circle(tree, size).backgroundColor, ink: icon(tree).color };
 }
 
 describe.each(MODES)('the %s appearance', mode => {
   const t = themeTokens(mode);
 
-  it('is the square in solid forest — walls, jambs and floor one colour — with white letters', () => {
+  it('is a circle in the group’s pair, the people icon in its ink, and no letters', () => {
     const tree = render(mode);
-    const all = pieces(tree);
-    // The two walls with their jambs, and the floor under the doorway.
-    expect(all).toHaveLength(3);
-    expect(all.map(s => s.backgroundColor)).toEqual(Array(3).fill(FOREST));
-    expect(letters(tree, 'BC').style.color).toBe(WHITE);
-    // The superseded neutral mark, named so a revert reads as what it is.
-    expect(all.map(s => s.backgroundColor)).not.toContain(t.color.lineStrong);
-    expect(all.map(s => s.backgroundColor)).not.toContain('transparent');
-    expect(letters(tree, 'BC').style.color).not.toBe(t.color.inkBody);
+    const shape = circle(tree);
+    expect(shape.borderRadius).toBe(t.radius.circle);
+    expect(shape.backgroundColor).toBe(circleColours(t, ROOM).fill);
+    // No ring of another colour: the edge is the fill.
+    expect(shape.borderWidth ? shape.borderColor : circleColours(t, ROOM).fill).toBe(circleColours(t, ROOM).fill);
+    expect(icon(tree).name).toBe('people');
+    expect(icon(tree).color).toBe(circleColours(t, ROOM).ink);
+    // A group shows no letters, whatever its name.
+    expect(tree.root.findAllByType(Text)).toHaveLength(0);
+    // One shape: nothing in the mark is placed absolutely.
+    const placed = tree.root
+      .findAll(n => typeof n.type === 'string')
+      .map(n => StyleSheet.flatten(n.props.style) as Style | undefined)
+      .filter(s => s?.position === 'absolute');
+    expect(placed).toEqual([]);
   });
 
-  // Each size the app draws (thread header 36, list row 48, the group hero
-  // 104): the door's width keeps the Quiet Room's proportion (a 64pt opening
-  // in its 176pt top wall), and its depth is an eighth of the mark or so.
-  it.each([
-    [36, 12, 4],
-    [48, 16, 6],
-    [104, 38, 12],
-  ])(
-    'at %ipt the doorway is a real notch, %ipt wide and %ipt deep, and every other point is forest',
-    (size, doorWidth, doorDepth) => {
-      const all = pieces(render(mode, { size }));
-      const covered = coverage(all, size);
-      const doorLeft = (size - doorWidth) / 2;
-      for (let y = 0; y < size; y++) {
-        for (let x = 0; x < size; x++) {
-          const inDoor = y < doorDepth && x >= doorLeft && x < doorLeft + doorWidth;
-          if (covered[y]![x] === inDoor) {
-            throw new Error(
-              `${size}pt mark, point (${x}, ${y}): ${inDoor ? 'the doorway is filled' : 'a hole outside the doorway'}`,
-            );
-          }
-        }
-      }
-      // The defect this replaces: a 1pt notch that read as a rendering nick.
-      expect(doorDepth).toBeGreaterThanOrEqual(4);
-    },
-  );
+  it('is the same circle a person with the same ID gets', () => {
+    const group = circle(render(mode));
+    const person = circle(mount(mode, <Avatar peerId={ROOM} displayName="Book Club" size={SIZE} />));
+    for (const key of ['width', 'height', 'borderRadius', 'borderWidth', 'borderColor', 'backgroundColor']) {
+      expect([key, group[key]]).toEqual([key, person[key]]);
+    }
+  });
 
-  it('letters an unnamed room "?" in the same white (the create preview has no id yet)', () => {
+  it('shows the people icon for a group with no name or ID yet (the create preview)', () => {
     const tree = render(mode, { roomId: '', name: '' });
-    expect(letters(tree, '?').style.color).toBe(WHITE);
-    expect(pieces(tree).map(s => s.backgroundColor)).toEqual(Array(3).fill(FOREST));
+    expect(icon(tree).name).toBe('people');
+    expect(tree.root.findAllByType(Text)).toHaveLength(0);
+    expect(circle(tree).backgroundColor).toBe(circleColours(t, '').fill);
   });
 });
 
-describe('the letters are geometry', () => {
-  it('never scale with Dynamic Type, and follow the hero size when one is given', () => {
-    const row = letters(render('light'), 'BC');
-    expect(row.node.props.allowFontScaling).toBe(false);
-    expect(row.style.fontSize).toBe(Math.round(SIZE * 0.34));
+describe('the icon is half the circle wide, and does not scale', () => {
+  it.each([
+    [36, 18],
+    [48, 24],
+    [104, 52],
+  ])('at %ipt the icon is %ipt, inside a circle of that size', (size, expected) => {
+    const tree = render('light', { size });
+    expect(circle(tree, size).borderRadius).toBe(themeTokens('light').radius.circle);
+    expect(icon(tree).size).toBe(expected);
+    expect(icon(tree).size).toBe(Math.round(size * 0.5));
+    expect(icon(tree).allowFontScaling).toBe(false);
+  });
+});
 
-    const hero = letters(render('light', { size: 104, monogramSize: 20 }), 'BC');
-    expect(hero.node.props.allowFontScaling).toBe(false);
-    expect(hero.style.fontSize).toBe(20);
+describe('a group keeps one colour, picked by its ID', () => {
+  // tintIndex: …A picks the second pair, …D the fifth.
+  const SECOND = '01HQAAAA00000000000000000A';
+  const FIFTH = '01HQAAAA00000000000000000D';
+
+  beforeEach(() => {
+    mockCircles = { light: testCircles('light'), dark: testCircles('dark') };
+  });
+  afterEach(() => {
+    mockCircles = null;
+  });
+
+  it('gives two IDs with different indexes their own pairs from the table', () => {
+    const light = testCircles('light');
+    expect(colours(render('light', { roomId: SECOND }))).toEqual({
+      fill: light.circle2Fill,
+      ink: light.circle2Ink,
+    });
+    expect(colours(render('light', { roomId: FIFTH }))).toEqual({
+      fill: light.circle5Fill,
+      ink: light.circle5Ink,
+    });
+  });
+
+  it('takes the pair from the appearance that is showing', () => {
+    const dark = testCircles('dark');
+    expect(colours(render('dark', { roomId: FIFTH }))).toEqual({
+      fill: dark.circle5Fill,
+      ink: dark.circle5Ink,
+    });
+  });
+
+  it('depends on the ID alone, not on the name', () => {
+    const expected = colours(render('light', { roomId: FIFTH }));
+    expect(colours(render('light', { roomId: FIFTH, name: 'Kitchen' }))).toEqual(expected);
+    expect(colours(render('light', { roomId: FIFTH, name: null }))).toEqual(expected);
+  });
+
+  it('draws a decoy group and a real group with the same ID in the same circle', () => {
+    let seed = 11;
+    const rng = () => {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    };
+    const room = generateDecoyData(rng, 1_700_000_000_000).rooms[0]!;
+
+    session.setMode('duress');
+    let decoy: { fill: unknown; ink: unknown };
+    try {
+      decoy = colours(render('light', { roomId: room.groupId, name: room.name }));
+    } finally {
+      session.setMode('real');
+    }
+    const real = colours(render('light', { roomId: room.groupId, name: 'Kitchen' }));
+    expect(decoy).toEqual(real);
+  });
+});
+
+describe('the screen reader', () => {
+  it('skips the mark beside the name, and hears it where it is the whole element', () => {
+    const quiet = render('light');
+    expect(quiet.root.findAll(n => n.props.accessibilityElementsHidden === true).length).toBeGreaterThan(0);
+    expect(quiet.root.findAll(n => n.props.accessible === true)).toHaveLength(0);
+
+    const whole = render('light', { accessibilityLabel: 'Book Club, group' });
+    const labelled = whole.root.findAll(
+      n => typeof n.type === 'string' && n.props.accessibilityLabel === 'Book Club, group',
+    );
+    expect(labelled).toHaveLength(1);
+    expect(labelled[0]!.props.accessible).toBe(true);
+  });
+
+  it('keeps the testID on the circle', () => {
+    const host = render('light').root.findAll(
+      n => n.props.testID === 'mark' && typeof n.type === 'string',
+    );
+    expect(host).toHaveLength(1);
+    expect((StyleSheet.flatten(host[0]!.props.style) as Style).width).toBe(SIZE);
   });
 });

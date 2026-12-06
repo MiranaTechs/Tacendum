@@ -36,18 +36,17 @@ function makeStyles(t: Theme) {
     peerControl: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: space.s5,
+      gap: space.s4,
       minHeight: layout.touchTarget,
-      flex: 1,
+      alignSelf: 'stretch',
     },
-    peerText: { flex: 1 },
+    peerText: { flex: 1, minWidth: 0 },
+    safetySubtitle: { flexDirection: 'row', alignItems: 'center', gap: space.s2 },
+    safetySubtitleText: { flexShrink: 1 },
+    headerActions: { flexDirection: 'row', alignItems: 'center' },
     safetyControl: {
-      width: 60,
-      // 48 rather than the 44pt floor: the glyphs grew to 24, and a control
-      // sized exactly at the minimum leaves a larger mark crowding its own
-      // edges. Still a floor, not a fixed height, so Dynamic Type can push it
-      // taller without clipping.
-      minHeight: 48,
+      width: layout.touchTarget,
+      minHeight: layout.touchTarget,
       alignItems: 'center',
       justifyContent: 'center',
     },
@@ -93,8 +92,47 @@ function makeStyles(t: Theme) {
       paddingHorizontal: space.s4,
       marginHorizontal: -space.s4,
     },
+    list: { backgroundColor: t.color.chatBackground },
     listContent: { paddingHorizontal: layout.gutter, paddingBottom: space.s7 },
-    /** The AI tag's explanation, under the encryption rule. */
+    dayChip: {
+      alignSelf: 'center',
+      maxWidth: '100%',
+      textAlign: 'center',
+      marginTop: space.s6,
+      marginBottom: space.s4,
+      paddingHorizontal: space.s4,
+      paddingVertical: space.s2,
+      borderRadius: t.radius.dayChip,
+      backgroundColor: t.color.bubbleIn,
+    },
+    encryptionNotice: {
+      alignSelf: 'center',
+      maxWidth: '80%',
+      flexDirection: 'row',
+      alignItems: 'flex-start',
+      gap: space.s3,
+      marginTop: space.s4,
+      marginBottom: space.s5,
+      paddingVertical: space.s3,
+      paddingHorizontal: space.s4,
+      borderRadius: t.radius.note,
+      backgroundColor: t.color.bubbleIn,
+    },
+    encryptionText: { textAlign: 'center', flexShrink: 1 },
+    unreadLine: { marginVertical: space.s4, paddingVertical: space.s3 },
+    eventLine: {
+      marginVertical: space.s3,
+      paddingHorizontal: space.s5,
+      alignItems: 'center',
+    },
+    noticeTarget: {
+      alignSelf: 'stretch',
+      minHeight: layout.touchTarget,
+      paddingVertical: space.s4,
+      justifyContent: 'center',
+    },
+    eventText: { ...t.type.compactBody, textAlign: 'center', color: t.color.inkMuted },
+    /** The AI tag's explanation, under the encryption notice. */
     aiTagInfo: { marginBottom: space.s5 },
     emptyThread: {
       alignItems: 'center',
@@ -103,55 +141,36 @@ function makeStyles(t: Theme) {
     },
     emptyTitle: { marginTop: space.s7, textAlign: 'center' },
     emptyBody: { marginTop: space.s4, textAlign: 'center', maxWidth: 280 },
-    bubble: {
-      borderWidth: 1,
+    bubble: { borderWidth: 1, borderRadius: t.radius.bubble },
+    messageMeta: {
+      alignSelf: 'flex-end',
+      maxWidth: '100%',
       flexDirection: 'row',
-      alignItems: 'flex-end',
-      justifyContent: 'center',
-      gap: space.s3,
+      alignItems: 'center',
+      gap: space.s2,
+    },
+    metaClock: { flexShrink: 1, textAlign: 'right' },
+    inlineMeta: { position: 'absolute', end: 0, bottom: 0 },
+    mediaMeta: {
+      position: 'absolute',
+      end: space.s3,
+      bottom: space.s3,
+      maxWidth: '90%',
+      paddingHorizontal: space.s3,
+      paddingVertical: space.s1,
+      borderRadius: t.radius.button,
+      backgroundColor: t.color.mediaHud,
     },
     messageText: { flexShrink: 1 },
     /** A web address inside a bubble: underlined as well as inked, so the
      * affordance never rests on colour alone. */
     linkSpan: { textDecorationLine: 'underline' },
-    /** An inbound content row: the bubble and its reply arrow on one line.
-     * `alignItems: 'flex-end'` seats the arrow by the bubble's tail corner,
-     * where the eye already reads "this message ends here". */
-    replyRow: { flexDirection: 'row', alignItems: 'flex-end' },
-    /** The bubble yields, the arrow never does: Yoga's flexShrink defaults to
-     * 0, so without this a maximal bubble would push the fixed arrow box
-     * toward the edge instead of letting its own text reflow. */
-    bubbleShrink: { flexShrink: 1 },
-    /** The reply arrow's disc. White on the white thread, so a hairline ring
-     * is its edge; the colour is set where it is drawn. */
-    replyArrow: {
-      width: 28,
-      height: 28,
-      marginLeft: space.s3,
-      marginBottom: 1,
-      borderWidth: StyleSheet.hairlineWidth,
-      alignItems: 'center',
-      justifyContent: 'center',
-      flexShrink: 0,
-    },
-    /** The bubble is a row so the delivery tick sits beside the last line; a
-     * quote, its answer and the edited mark stack inside this column. */
-    bubbleBody: { flexShrink: 1 },
     quote: {
       borderLeftWidth: 2,
       paddingHorizontal: space.s4,
       paddingVertical: space.s2,
       marginBottom: space.s4,
     },
-    /** Secondary text at FULL alpha: the palette owns the colour (inkMuted on
-     * white, onBubbleOutMuted on forest) and the type role owns the emphasis.
-     * The 0.75 opacity these carried put the inbound quote at ≈3.1:1 and the
-     * edited mark at ≈3.7:1, under the 4.5:1 AA floor. */
-    quoteText: {},
-    /** The quoted author's name over their words. */
-    quoteAuthor: { marginBottom: 0 },
-    messageClock: { fontSize: 11, lineHeight: 15, fontVariant: ['tabular-nums'] },
-    editedMark: { marginTop: space.s1 },
     chip: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -171,18 +190,15 @@ function makeStyles(t: Theme) {
     chipBody: { flex: 1, flexShrink: 1 },
     chipText: { marginTop: 1 },
     chipCancel: {
-      width: 44,
-      height: 44,
+      width: layout.touchTarget,
+      height: layout.touchTarget,
       alignItems: 'center',
       justifyContent: 'center',
     },
     tombstone: {
       borderWidth: StyleSheet.hairlineWidth,
       paddingHorizontal: space.s5,
-      // 9, not a step: the bubble's own vertical padding, set inline where
-      // the bubble is drawn — a tombstone stands in a bubble's place and
-      // must be its height.
-      paddingVertical: 9,
+      paddingVertical: space.s4,
     },
     tombstoneText: { flexShrink: 1, fontStyle: 'italic' },
     /** The group gap — the same step a bubble opens a run with. */
@@ -193,17 +209,6 @@ function makeStyles(t: Theme) {
       justifyContent: 'flex-end',
       alignItems: 'center',
       gap: space.s6,
-    },
-    statusGlyph: { marginBottom: 1 },
-    photoStatus: {
-      alignSelf: 'flex-end',
-      marginTop: space.s2,
-      marginRight: space.s2,
-    },
-    metaLeft: {
-      alignSelf: 'flex-start',
-      marginTop: space.s2,
-      marginLeft: space.s2,
     },
     metaRight: {
       alignSelf: 'flex-end',
@@ -219,8 +224,8 @@ function makeStyles(t: Theme) {
     },
     reactionRow: { flexDirection: 'row', flexWrap: 'wrap', gap: space.s2, marginTop: space.s3 },
     reactionChip: {
-      minHeight: 44,
-      minWidth: 44,
+      minHeight: layout.touchTarget,
+      minWidth: layout.touchTarget,
       flexDirection: 'row',
       gap: space.s2,
       borderWidth: 1,
@@ -230,10 +235,15 @@ function makeStyles(t: Theme) {
     },
     rail: {
       marginTop: space.s3,
+      maxWidth: '100%',
       flexDirection: 'row',
+      flexWrap: 'wrap',
       alignItems: 'center',
-      paddingHorizontal: space.s5,
-      borderTopWidth: StyleSheet.hairlineWidth,
+      justifyContent: 'center',
+      paddingHorizontal: space.s2,
+      borderTopWidth: t.hairline,
+      borderTopLeftRadius: t.radius.drawer,
+      borderTopRightRadius: t.radius.drawer,
     },
     railChoice: {
       width: layout.touchTarget,
@@ -242,36 +252,31 @@ function makeStyles(t: Theme) {
       justifyContent: 'center',
     },
     actionStrip: {
-      minHeight: 40,
+      minHeight: layout.touchTarget,
+      maxWidth: '100%',
       flexDirection: 'row',
       flexWrap: 'wrap',
       alignItems: 'center',
       justifyContent: 'space-between',
       paddingHorizontal: space.s5,
-      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomWidth: t.hairline,
+      borderBottomLeftRadius: t.radius.drawer,
+      borderBottomRightRadius: t.radius.drawer,
     },
     actionDetail: { flexShrink: 1, marginRight: space.s4 },
     actionButtons: {
       flexDirection: 'row',
       alignItems: 'center',
       flexWrap: 'wrap',
-      gap: space.s6,
+      gap: space.s3,
+      maxWidth: '100%',
     },
-    /** One strip action: a 44pt minimum target with the word centred in it.
-     * An 18pt line with 8pt of slop totals only 34pt and is too small. */
-    actionButton: { minHeight: layout.touchTarget, justifyContent: 'center' },
-    corruptRow: {
-      marginVertical: space.s3,
-      paddingHorizontal: space.s5,
-      paddingVertical: space.s4,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      borderBottomWidth: StyleSheet.hairlineWidth,
+    actionButton: {
+      minHeight: layout.touchTarget,
+      minWidth: layout.touchTarget,
+      justifyContent: 'center',
       alignItems: 'center',
     },
-    corruptAction: { alignSelf: 'flex-end' },
-    /** The event-row delivery notice: a breath under the event
-     * sentence, centered with it by the corruptRow container. */
-    eventNotice: { marginTop: space.s2 },
     /** The provenance line above a relayed row. Indented to the bubble it
      * annotates, so it reads as belonging to that message and not as a
      * standalone system notice. */
@@ -367,10 +372,16 @@ function makeStyles(t: Theme) {
       justifyContent: 'center',
     },
     composerWrap: {
-      paddingTop: space.s4,
-      paddingHorizontal: space.s5,
-      paddingBottom: space.s4,
-      borderTopWidth: StyleSheet.hairlineWidth,
+      backgroundColor: t.color.chatBackground,
+      paddingHorizontal: layout.gutter,
+      paddingVertical: space.s4,
+    },
+    /** The bottom inset under a tray, in the tray's ground (TrayInsetGround). */
+    trayInsetGround: {
+      position: 'absolute',
+      left: 0,
+      right: 0,
+      backgroundColor: t.color.chatBackground,
     },
     counter: { textAlign: 'right', marginBottom: space.s2, marginRight: space.s2 },
     drawer: {
@@ -380,19 +391,21 @@ function makeStyles(t: Theme) {
       paddingTop: space.s6,
       paddingBottom: space.s5,
     },
-    drawerSeam: { width: StyleSheet.hairlineWidth, height: '100%' },
-    drawerGrid: { flexDirection: 'row', paddingHorizontal: space.s4 },
+    attachDrawer: { borderRadius: t.radius.drawer, paddingBottom: space.s3 },
+    drawerGrid: { flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: 0 },
     drawerAction: {
-      flex: 1,
+      flexBasis: '50%',
+      minHeight: layout.rowHeight,
       alignItems: 'center',
-      paddingVertical: space.s1,
-      gap: space.s3,
+      justifyContent: 'center',
+      paddingVertical: space.s3,
+      paddingHorizontal: space.s2,
+      gap: space.s2,
     },
     drawerDisc: {
-      width: 46,
-      height: 46,
-      borderRadius: 23,
-      borderWidth: StyleSheet.hairlineWidth,
+      width: layout.actionDisc,
+      height: layout.actionDisc,
+      borderRadius: t.radius.circle,
       alignItems: 'center',
       justifyContent: 'center',
     },
@@ -403,18 +416,26 @@ function makeStyles(t: Theme) {
       flexDirection: 'row',
       alignItems: 'center',
       gap: space.s5,
-      paddingHorizontal: space.s5,
       paddingBottom: space.s3,
     },
     voiceLevelTrack: { flex: 1, height: 4, borderRadius: 2, overflow: 'hidden' },
+    /** A voice message's progress line over its duration and label, beside
+     * the play control. It takes the width of what it holds, at least 132,
+     * and never a share of the row: a zero basis that grows is measured at
+     * one width and laid out at another, and the row then stands shorter
+     * than the lines it holds. */
+    voiceBody: { flexShrink: 1, minWidth: 132, gap: space.s2 },
     voiceTrack: { height: 3, borderRadius: 2, overflow: 'hidden' },
     voiceTrackFill: { height: 3, borderRadius: 2 },
     voiceMetaRow: {
       flexDirection: 'row',
+      flexWrap: 'wrap',
       alignItems: 'baseline',
       justifyContent: 'space-between',
       gap: space.s4,
     },
+    /** The label beside the duration wraps within the width left to it. */
+    voiceLabel: { flexShrink: 1 },
     voiceLevelFill: { height: 4, borderRadius: 2 },
     emojiRow: { paddingHorizontal: space.s4, alignItems: 'center' },
     emojiChoice: {
@@ -447,23 +468,22 @@ function makeStyles(t: Theme) {
       alignItems: 'center',
       borderWidth: 1,
       paddingLeft: space.s5,
-      minHeight: 32,
+      minHeight: layout.touchTarget,
+      maxWidth: '100%',
     },
     mentionChipCancel: {
-      minWidth: 32,
-      minHeight: 32,
+      minWidth: layout.touchTarget,
+      minHeight: layout.touchTarget,
       alignItems: 'center',
       justifyContent: 'center',
     },
     /** A mention in a bubble: weight beside the '@' glyph — the ink is the
      * theme's, applied inline, and never the only signal. */
-    mentionSpan: { fontWeight: '600' },
+    mentionSpan: { fontWeight: t.type.bodyStrong.fontWeight },
     composer: {
       flexDirection: 'row',
       alignItems: 'flex-end',
-      borderWidth: 1,
-      minHeight: layout.buttonHeight,
-      paddingHorizontal: space.s2,
+      columnGap: space.s1,
     },
     composerIcon: {
       width: layout.touchTarget,
@@ -471,15 +491,26 @@ function makeStyles(t: Theme) {
       alignItems: 'center',
       justifyContent: 'center',
     },
+    composerAttach: {
+      width: layout.composerDisc,
+      height: layout.composerDisc,
+      borderRadius: t.radius.circle,
+      backgroundColor: t.color.accentTint,
+    },
     composerInput: {
       flex: 1,
-      minHeight: layout.touchTarget,
-      maxHeight: 110,
-      // 11: tuned with the input's 21pt line to meet the 44pt floor exactly
-      // — sizing, not spacing.
-      paddingVertical: 11,
+      minWidth: 0,
+      minHeight: layout.composerHeight,
+      maxHeight: layout.composerMaxHeight,
+      borderRadius: t.radius.composer,
+      marginBottom: Math.max(0, (layout.sendDisc - layout.composerHeight) / 2),
+      paddingVertical: space.s3,
+      paddingHorizontal: space.s5,
     },
     sendDisc: {
+      width: layout.sendDisc,
+      height: layout.sendDisc,
+      borderRadius: t.radius.circle,
       borderWidth: 1,
       alignItems: 'center',
       justifyContent: 'center',

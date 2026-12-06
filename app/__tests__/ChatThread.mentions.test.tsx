@@ -31,6 +31,8 @@ import * as db from '../src/db';
 import { MENTION_MARK } from '../src/envelope';
 import { messaging } from '../src/messaging';
 import { ChatThreadScreen } from '../src/screens/ChatThreadScreen';
+import { themeTokens } from '../src/theme';
+import { Avatar } from '../src/ui/Avatar';
 
 interface FakeDb {
   name: string;
@@ -488,7 +490,7 @@ test('a 1:1 composer never opens the picker — @ there is prose', async () => {
   expect(has(tree, 'mention-picker')).toBe(false);
 });
 
-test('Dynamic Type cannot clip the picker: rows are floors, names ellipsize, and VoiceOver hears "Mention Ana"', async () => {
+test('Dynamic Type cannot clip the picker: rows are floors, names fit one line, and VoiceOver hears "Mention Ana"', async () => {
   const tree = await renderThread();
   await type(tree, '@');
 
@@ -501,14 +503,16 @@ test('Dynamic Type cannot clip the picker: rows are floors, names ellipsize, and
       pressed: false,
     }) as Parameters<typeof StyleSheet.flatten>[0],
   ) as Record<string, number | string | undefined>;
-  expect(style.minHeight).toBe(44);
+  const t = themeTokens();
+  expect(style.minHeight).toBe(t.layout.rowHeight);
+  expect(pick.findByType(Avatar).props.size).toBe(t.layout.avatar.person);
   expect(style.height).toBeUndefined();
-  // The name ellipsizes on its one line rather than clipping, and SCALES —
-  // pinning the letters still would defeat the point of a name list.
+  // The name can shrink to keep its line and still follows system text size.
   const name = pick
     .findAllByType(Text)
     .find(n => n.props.children === 'Ana')!;
-  expect(name.props.numberOfLines).toBe(1);
+  expect(name.props).toMatchObject({ numberOfLines: 1, adjustsFontSizeToFit: true, minimumFontScale: 0.7 });
+  expect(StyleSheet.flatten(name.props.style)).toMatchObject(t.type.body);
   expect(name.props.allowFontScaling).not.toBe(false);
 });
 

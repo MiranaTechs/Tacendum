@@ -29,7 +29,7 @@ import { Platform } from 'react-native';
  *    notifications").
  *  - THE RESTORE SENTENCE IS EXACT, INCLUDING WHERE IT DOES NOT HOLD. Off
  *    puts back the settings that were in force when Field Mode was turned
- *    on — and because the chip is DERIVED, it can read On for somebody who
+ *    on — and because the switch is DERIVED, it can read On for somebody who
  *    set those four values by hand and never tapped it, with no snapshot
  *    anywhere. `fieldMode.clearFieldMode` then lands on the shipped defaults,
  *    which for that person means undoing two settings they chose
@@ -43,8 +43,9 @@ import { Platform } from 'react-native';
  *    out otherwise from a banner lighting up in front of somebody.
  *
  * The screenshot line is INFORMATIONAL and platform-branched: both platforms
- * are always-on and unsettable, in opposite directions, and Field Mode turned
- * on neither. Saying so is the only honest thing a Field Mode row can do with
+ * are unsettable, in opposite directions, and Field Mode turned on neither.
+ * Android refuses every capture; iOS sends a notice where it can, which is
+ * not to a blocked person and not when the send fails. Saying so is the only honest thing a Field Mode row can do with
  * the subject. Both arms are exported so the copy tests can walk the one that
  * did not compile into this process's deck.
  */
@@ -56,17 +57,17 @@ import { Platform } from 'react-native';
  */
 export const FIELD_MODE_SCREENSHOT_LINES = {
   ios:
-    'Screenshots cannot be blocked. When one is taken in a room, ' +
-    'the room says so — on both sides. That is always true, with ' +
-    'Field Mode on or off.',
+    'Screenshots cannot be blocked. When you take one in a chat, Tacendum ' +
+    'sends that chat a notice that says so, unless you have blocked someone ' +
+    'in it or the notice can’t be sent. Field Mode does not change this.',
   android:
     'Screenshots and screen recordings are refused by the system, so ' +
-    'nothing is announced in a room — there is nothing to ' +
+    'nothing is announced in a chat — there is nothing to ' +
     'announce. That is always true, with Field Mode on or off.',
 } as const;
 
 export const FIELD_MODE_COPY = {
-  sectionLabel: 'FIELD MODE',
+  sectionLabel: 'Field Mode',
   label: 'Field Mode',
   /**
    * The home surface's line. Field Mode was visible only to
@@ -80,12 +81,15 @@ export const FIELD_MODE_COPY = {
    */
   homeLabel: 'Field Mode on',
   homeAction: 'Field Mode is on. Open Settings.',
-  options: [
-    { label: 'On', value: true },
-    { label: 'Off', value: false },
-  ],
-  /** The consent-grade one-liner that stays VISIBLE under the chips: what
-   * the one tap does, and that Off undoes it. */
+  /** The one short line under the switch while App Lock is on: what the
+   * switch changes. */
+  caption:
+    'Changes notification, call, screen sharing and Auto-lock settings at once.',
+  /** The line under the switch while App Lock is off: the condition to know
+   * before switching. `needsLock`, in full, is behind the row's ⓘ. */
+  needsLockCaption: 'Auto-lock is not part of this while App Lock is off.',
+  /** What the one tap does, and that Off undoes it: the first line behind
+   * the row's ⓘ. */
   consent:
     'On: notifications say only “New message”, every call goes through ' +
     'the relay, calls from people you have never messaged stay silent, and ' +
@@ -94,15 +98,15 @@ export const FIELD_MODE_COPY = {
   /** Appended to the line above only while App Lock is on, because only then
    * does Field Mode touch auto-lock. */
   consentAutolock: 'With App Lock on, it also sets Auto-lock to Right away.',
-  /** The unactionable status under the row when App Lock is off. Not a link
-   * and not a chip: turning App Lock on needs the code ceremony, which a
-   * switch cannot honestly stand in for. */
+  /** The status when App Lock is off, behind the ⓘ under `consent`. Not a
+   * link and not a control: turning App Lock on needs the code ceremony,
+   * which a switch cannot honestly stand in for. */
   needsLock:
     'Auto-lock is not part of this while App Lock is off — there is nothing ' +
     'to lock. Turning Field Mode on still does everything else.',
   infoLines: [
     'Field Mode is not a separate mode. It is one tap that moves settings ' +
-      'that already exist on this screen, and Off puts each of them back the ' +
+      'that already exist in Settings, and Off puts each of them back the ' +
       'way it was when you turned it on.',
     'On sets four of them: notifications say only “New message” — not the ' +
       'sender’s name, not a word of the message; every call goes through the ' +

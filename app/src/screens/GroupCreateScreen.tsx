@@ -13,10 +13,13 @@ import * as db from '../db';
 import { encodeEnvelope } from '../envelope';
 import { messaging, type RoomMemberRefusedError } from '../messaging';
 import { nextMsgId } from '../msgid';
-import { personName, sanitizeDisplayName } from '../person';
+import { personName } from '../person';
+import { session } from '../session';
 import { useTheme } from '../theme';
+import { Icon } from '../ui/Icon';
 import { Avatar } from '../ui/Avatar';
 import { InlineError, PrimaryButton, ScreenHeader, TextAction } from '../ui/primitives';
+import * as recipes from '../ui/recipes';
 import { RoomMark } from '../ui/RoomMark';
 import { useCoalescedSubscribe } from '../ui/useCoalescedSubscribe';
 
@@ -30,7 +33,7 @@ interface Props {
 const COPY = {
   title: 'New group',
   intro:
-    'A group is one room for the people you choose. Everyone in it sees everything said in it.',
+    'A group is a shared chat for the people you choose. Members can see messages sent while they’re in the group.',
 
   nameLabel: 'Group name',
   namePlaceholder: 'What to call it',
@@ -40,9 +43,9 @@ const COPY = {
    * says so rather than letting 11 read as a full room of 11. */
   seatCount: (taken: number) =>
     `${taken} of ${GROUP_MAX_MEMBERS}, including you`,
-  capReached: `A group holds ${GROUP_MAX_MEMBERS} people, including you.`,
+  capReached: `A group can have up to ${GROUP_MAX_MEMBERS} members, including you.`,
   identityChanged:
-    'Safety number changed — review it in your room with them before adding them.',
+    'Their safety number changed. Review it in your chat with them before adding them.',
   /** The group the identity-changed rows sit under, at the bottom of the
    * list: a seat that cannot be taken yet is not shuffled in among the
    * ones that can. */
@@ -53,7 +56,7 @@ const COPY = {
   /** The chip's VoiceOver name: the chip IS the un-pick. */
   removePick: (name: string) => `Remove ${name}`,
   noContacts:
-    'A group is made from people you already talk to. Open a room with someone first — the + in Rooms.',
+    'You can only add people you already have a chat with. Tap New chat in Chats to start one.',
 
   create: 'Create group',
   creating: 'Creating…',
@@ -61,17 +64,16 @@ const COPY = {
   aboutToggle: 'About groups',
   // What the UI says must be exactly what the
   // design does. Two facts, behind the ⓘ, in the vault tone.
+  // The person reading this screen is the one creating the group, and the
+  // role does not pass to anyone else.
   aboutAuthority:
-    'Only you will ever be able to add or remove people here — a group stays ' +
-    'with its maker. Anyone can leave whenever they like.',
+    'Only you will be able to add or remove members: a group stays with its creator. Anyone can leave whenever they like.',
   // The framing, which must not be softened: the room — name, roster,
   // contents — is hidden from the server; the fan-out is not, and an
   // operator who wants the member list gets it. Never claim more or less.
   aboutServer:
-    'A group hides its name, its member list and everything said in it from ' +
-    'Tacendum’s server — each message travels encrypted, one copy to each ' +
-    'member. It does not hide the sending itself: the server sees who each ' +
-    'copy goes to, so a server operator who wants the member list gets it.',
+    'Tacendum encrypts the group name, member list and messages. Each member gets an encrypted ' +
+    'copy. The server still sees where each copy goes, so someone who runs it can work out who’s in the group.',
 
   nameNeeded: 'Give the group a name first.',
   memberNeeded: 'Pick at least one person.',
@@ -94,6 +96,10 @@ const COPY = {
    * is offered on a guess. */
   listUnchecked: 'Tacendum couldn’t check who can join a group. Try again later.',
 } as const;
+
+/** A pick's checkbox: its outline, and its tick as a share of its side. */
+const CHECKBOX_EDGE = 1.5;
+const TICK_SHARE = 0.75;
 
 /** One picked-or-pickable person, resolved once at load. */
 interface Candidate {
@@ -149,6 +155,16 @@ export async function createRoom(
   name: string,
   memberIds: string[],
 ): Promise<RoomCreateResult> {
+  // Bound to the session and workspace it starts in. A relock or an unlock
+  // during any wait below ends it before its next read or write, so nothing
+  // of this group reaches whichever workspace is open by then.
+  const sameSession = session.captureIdentity();
+  const workspace = db.activeWorkspace();
+  const assertCurrent = (): void => {
+    if (!sameSession() || db.activeWorkspace() !== workspace) {
+      throw new Error(COPY.createFailed);
+    }
+  };
   const nm = name.trim();
   const members = [...new Set(memberIds)].filter(id => id !== selfId);
   if (nm === '') throw new Error(COPY.nameNeeded);
@@ -160,6 +176,7 @@ export async function createRoom(
     throw new Error(COPY.capReached);
   }
   for (const memberId of members) {
+    assertCurrent();
     if ((await db.getBlockedAt(memberId)) !== null) {
       // Same refusal class as fanOut's gate 2: a room containing
       // someone you blocked is read-only from birth, so it is never made.
@@ -170,9 +187,12 @@ export async function createRoom(
   // a linked device's machine list, a Disconnect or a room message can make
   // someone an AI agent in between. Throws RoomMemberRefusedError with
   // nothing minted, reserved, written or sent.
+  assertCurrent();
   await messaging.checkNewRoomMembers(null, members);
 
+  assertCurrent();
   const groupId = await nextMsgId();
+  assertCurrent();
   const roster = [selfId, ...members];
   // A new room classes nobody as an AI agent (no `ic`): the check above lets
   // none join, and the picker below never offers one.
@@ -182,6 +202,7 @@ export async function createRoom(
   encodeEnvelope({ tcm: 'grp.new', g: groupId, nm, ms: roster, n: 1 });
 
   const seq = await db.reserveGroupSeq(groupId, 'writer');
+  assertCurrent();
 
   // One room-scoped fan-out: the seam runs its gates, then the apply below
   // (anchor + roster + presence through the receiver's own apply path), then
@@ -197,7 +218,9 @@ export async function createRoom(
     { tcm: 'grp.new', g: groupId, nm, ms: roster, n: seq },
     {
       apply: async () => {
+        assertCurrent();
         const store = await db.loadGroupStore(groupId);
+        assertCurrent();
         store.anchorName = nm;
         applyGroupNew(
           store,
@@ -237,8 +260,11 @@ function CandidateSeparator(): React.JSX.Element {
   const t = useTheme();
   return (
     <View
+      testID="room-separator"
       style={{
-        marginLeft: t.layout.separatorInset - t.layout.gutter,
+        // From the name's left edge: past the person's circle and the space
+        // after it.
+        marginLeft: t.layout.avatar.person + t.space.s5,
         height: t.hairline,
         backgroundColor: t.color.lineSoft,
       }}
@@ -415,8 +441,49 @@ export function GroupCreateScreen({ profile, onBack, onOpenRoom }: Props) {
   const header = useMemo(
     () => (
       <View>
+        {/* The room's mark: the circle with the people icon that every
+            room row and the room profile draw, at hero size, whatever the
+            name field holds. There is no id yet (it is minted at create),
+            so the preview takes the colour pair an empty id picks. Visual
+            only: the field beneath it carries the words. */}
+        <View style={styles.preview}>
+          <RoomMark
+            roomId=""
+            name={name}
+            size={t.layout.avatar.hero}
+            testID="room-preview-mark"
+          />
+        </View>
+        <View style={styles.labelled}>
+          <Text style={[t.type.secondary, { color: t.color.inkMuted }]}>
+            {COPY.nameLabel}
+          </Text>
+          <TextInput
+            value={name}
+            onChangeText={next => {
+              setName(next);
+              setError(current => (current === null ? current : null));
+            }}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
+            placeholder={COPY.namePlaceholder}
+            placeholderTextColor={recipes.placeholderColor(t)}
+            keyboardAppearance={t.scheme}
+            selectionColor={t.color.pine}
+            cursorColor={t.color.pine}
+            accessibilityLabel={COPY.nameLabel}
+            autoCorrect={false}
+            // The wire bound (group-envelope's name schema), enforced where
+            // the typing happens rather than discovered at encode time.
+            maxLength={80}
+            returnKeyType="done"
+            testID="room-name-input"
+            style={[recipes.field(t), focused && recipes.fieldFocused(t)]}
+          />
+        </View>
+
         <Text
-          style={[t.type.compactBody, { color: t.color.inkBody }]}
+          style={[t.type.secondary, styles.intro, { color: t.color.inkMuted }]}
         >
           {COPY.intro}
         </Text>
@@ -445,7 +512,7 @@ export function GroupCreateScreen({ profile, onBack, onOpenRoom }: Props) {
               <Text
                 key={line}
                 style={[
-                  t.type.compactBody,
+                  t.type.secondary,
                   styles.aboutLine,
                   { color: t.color.inkMuted },
                 ]}
@@ -456,71 +523,16 @@ export function GroupCreateScreen({ profile, onBack, onOpenRoom }: Props) {
           </View>
         ) : null}
 
-        {/* The room as it will appear: the
-            walled square every room row and the room profile draw, at hero
-            size, its monogram following the name as it is typed — the
-            NamingScreen's live preview, for a room. There is no id yet (it
-            is minted at create), so an unnamed room shows the mark's own
-            "?" until the first letter lands. Visual only: the field beneath
-            it carries the words. */}
-        <View style={styles.preview}>
-          <RoomMark
-            roomId=""
-            name={name}
-            size={t.layout.avatar.hero}
-            monogramSize={t.type.screenTitle.fontSize}
-            testID="room-preview-mark"
-          />
-        </View>
-        <Text
-          style={[
-            t.type.utilityLabel,
-            styles.nameLabel,
-            { color: t.color.inkMuted },
-          ]}
-        >
-          {COPY.nameLabel}
-        </Text>
-        <TextInput
-          value={name}
-          onChangeText={next => {
-            setName(next);
-            setError(current => (current === null ? current : null));
-          }}
-          onFocus={() => setFocused(true)}
-          onBlur={() => setFocused(false)}
-          placeholder={COPY.namePlaceholder}
-          placeholderTextColor={t.color.inkMuted}
-          keyboardAppearance={t.scheme}
-          selectionColor={t.color.pine}
-          cursorColor={t.color.pine}
-          accessibilityLabel={COPY.nameLabel}
-          autoCorrect={false}
-          // The wire bound (group-envelope's name schema), enforced where
-          // the typing happens rather than discovered at encode time.
-          maxLength={80}
-          returnKeyType="done"
-          testID="room-name-input"
-          style={[
-            t.type.input,
-            styles.nameInput,
-            {
-              minHeight: t.layout.buttonHeight,
-              borderRadius: t.radius.button,
-              backgroundColor: t.color.paperSheet,
-              color: t.color.inkStrong,
-              borderWidth: focused ? 2 : 1,
-              borderColor: focused ? t.color.pine : t.color.lineField,
-            },
-          ]}
-        />
-
+        {/* The heading over the people, the count of seats at its end. */}
         <View style={styles.membersRow}>
-          <Text style={[t.type.utilityLabel, { color: t.color.inkMuted }]}>
+          <Text
+            testID="room-members-heading"
+            style={[recipes.groupedHeading(t), styles.flushHeading]}
+          >
             {COPY.membersLabel}
           </Text>
           <Text
-            style={[t.type.counter, { color: full ? t.color.pine : t.color.inkMuted }]}
+            style={[t.type.rowMeta, { color: full ? t.color.pine : t.color.inkMuted }]}
             testID="room-seat-count"
           >
             {COPY.seatCount(seatsTaken)}
@@ -579,16 +591,9 @@ export function GroupCreateScreen({ profile, onBack, onOpenRoom }: Props) {
                 >
                   {chip.name}
                 </Text>
-                <Text
-                  allowFontScaling={false}
-                  style={[
-                    t.type.buttonCompact,
-                    styles.chipMark,
-                    { color: t.color.inkMuted },
-                  ]}
-                >
-                  ×
-                </Text>
+                <View style={styles.chipMark}>
+                  <Icon name="close" size={15} color={t.color.inkMuted} />
+                </View>
               </Pressable>
             ))}
           </View>
@@ -663,9 +668,9 @@ export function GroupCreateScreen({ profile, onBack, onOpenRoom }: Props) {
                 <Text
                   accessibilityRole="header"
                   style={[
-                    t.type.utilityLabel,
+                    recipes.groupedHeading(t),
+                    styles.flushHeading,
                     styles.reviewLabel,
-                    { color: t.color.inkMuted },
                   ]}
                   testID="room-needs-review"
                 >
@@ -697,19 +702,15 @@ export function GroupCreateScreen({ profile, onBack, onOpenRoom }: Props) {
                   peerId={item.chat.peerId}
                   displayName={item.chat.localName ?? item.chat.displayName}
                   photoB64={item.chat.avatarB64}
-                  size={t.layout.avatar.header}
+                  size={t.layout.avatar.person}
                 />
                 <Text
                   numberOfLines={1}
                   style={[
-                    // Agrees with the personName label below it: a
-                    // card that sanitizes away is set in the id face.
-                    sanitizeDisplayName(item.chat.localName) ||
-                    sanitizeDisplayName(item.chat.displayName)
-                      ? t.type.rowTitle
-                      : t.type.utilityData,
+                    t.type.body,
                     styles.candidateName,
                     {
+                      marginLeft: t.space.s5,
                       color: closed && !selected
                         ? t.color.inkMuted
                         : t.color.inkStrong,
@@ -722,17 +723,17 @@ export function GroupCreateScreen({ profile, onBack, onOpenRoom }: Props) {
                     item.chat.localName,
                   )}
                 </Text>
-                {/* Selection mark in the Quiet Room's own vocabulary: an
-                    outlined place, filled with a pine dot once taken. */}
+                {/* The checkbox at the row's end: the field edge while the
+                    seat is open, pine with an onPine tick once taken. */}
                 <View
                   style={[
                     styles.seat,
                     {
-                      borderRadius: t.radius.circle,
-                      borderColor: selected
-                        ? t.color.pine
-                        : t.color.lineStrong,
-                      backgroundColor: 'transparent',
+                      width: t.layout.checkbox,
+                      height: t.layout.checkbox,
+                      borderRadius: t.radius.checkbox,
+                      borderColor: selected ? t.color.pine : t.color.lineField,
+                      backgroundColor: selected ? t.color.pine : 'transparent',
                     },
                   ]}
                   {...(selected
@@ -740,11 +741,10 @@ export function GroupCreateScreen({ profile, onBack, onOpenRoom }: Props) {
                     : {})}
                 >
                   {selected ? (
-                    <View
-                      style={[
-                        styles.seatDot,
-                        { backgroundColor: t.color.pine },
-                      ]}
+                    <Icon
+                      name="checkmark"
+                      size={Math.round(t.layout.checkbox * TICK_SHARE)}
+                      color={t.color.onPine}
                     />
                   ) : null}
                 </View>
@@ -754,7 +754,11 @@ export function GroupCreateScreen({ profile, onBack, onOpenRoom }: Props) {
                   style={[
                     t.type.compactBody,
                     styles.identityNote,
-                    { color: t.color.warningInk },
+                    {
+                      // Under the name, from its left edge.
+                      marginLeft: t.layout.avatar.person + t.space.s5,
+                      color: t.color.warningInk,
+                    },
                   ]}
                 >
                   {COPY.identityChanged}
@@ -818,10 +822,12 @@ const styles = StyleSheet.create({
     marginLeft: -8,
   },
   aboutLine: { marginBottom: 8 },
-  /** The live RoomMark, centred like the NamingScreen's hero. */
-  preview: { marginTop: 20, alignItems: 'center' },
-  nameLabel: { marginTop: 12 },
-  nameInput: { marginTop: 6, paddingHorizontal: 14 },
+  /** The live RoomMark, centred above the name field. */
+  preview: { marginTop: 8, alignItems: 'center' },
+  /** The name's label close over its field. */
+  labelled: { marginTop: 20, gap: 6 },
+  /** What a group is, as the line under the field. */
+  intro: { marginTop: 8 },
   membersRow: {
     marginTop: 20,
     marginBottom: 8,
@@ -829,6 +835,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
+  // The list already stands at the gutter, and the row spaces itself.
+  flushHeading: { marginHorizontal: 0, marginBottom: 0 },
   capNote: { marginBottom: 8 },
   blockedNote: { marginBottom: 8 },
   /** The chip strip: wraps, never scrolls. */
@@ -844,17 +852,14 @@ const styles = StyleSheet.create({
   /** Heads the identity-changed group at the list's tail. */
   reviewLabel: { marginTop: 16, marginBottom: 8 },
   candidate: { flexDirection: 'row', alignItems: 'center' },
-  candidateName: { flex: 1, marginLeft: 12 },
+  candidateName: { flex: 1 },
   seat: {
-    width: 24,
-    height: 24,
-    borderWidth: 1,
+    borderWidth: CHECKBOX_EDGE,
     alignItems: 'center',
     justifyContent: 'center',
     marginLeft: 8,
   },
-  seatDot: { width: 10, height: 10, borderRadius: 5 },
-  identityNote: { marginBottom: 8, marginLeft: 48 },
+  identityNote: { marginBottom: 8 },
   noContacts: { marginTop: 12 },
   footer: { paddingTop: 8, paddingBottom: 12 },
   createButton: { marginTop: 8 },

@@ -113,6 +113,21 @@ describe('Settings → ABOUT', () => {
     expect(openURL).not.toHaveBeenCalled();
   });
 
+  it('lists the bundled Ionicons artwork with its upstream copyright line, verbatim', async () => {
+    const tree = await render();
+    await enterAbout(tree);
+    await press(tree, 'settings-licenses');
+
+    const body = tree.root.findByProps({ testID: 'settings-licenses-body' })
+      .props.children as string;
+
+    // The icons are drawn from path data carried in the app's own source,
+    // so their notice travels with the binary like every other entry here.
+    expect(body).toContain(
+      '• Ionicons — Copyright (c) 2015-present Ionic (http://ionic.io/) (MIT)',
+    );
+  });
+
   it('returns to the About category from the licence screen', async () => {
     const tree = await render();
     await enterAbout(tree);

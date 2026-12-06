@@ -11,6 +11,7 @@ import {
   type Rng,
 } from '../src/decoy';
 import { EMOJI, SYLLABLES } from '../src/decoy-corpus';
+import * as db from '../src/db';
 import type { ProfileRow } from '../src/db';
 
 interface FakeDb {
@@ -95,6 +96,23 @@ describe('generateDecoyData', () => {
     expect(names.every(n => n.trim().length > 0)).toBe(true);
   });
 
+  test('generated IDs use the issued range for the first symbol', () => {
+    for (const seed of [1, 7, 11, 42, 999]) {
+      const data = generateDecoyData(seededRng(seed), NOW);
+      const ids = [
+        ...data.chats.flatMap(chat => [chat.peerId, ...chat.vault.map(item => item.id)]),
+        ...data.rooms.flatMap(room => [
+          room.groupId,
+          ...room.founders.filter(id => id !== 'me'),
+          ...room.events.map(event => event.msgId),
+          ...room.messages.map(message => message.id),
+        ]),
+      ];
+      expect(ids.length).toBeGreaterThan(data.chats.length);
+      for (const id of ids) expect(id).toMatch(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
+    }
+  });
+
   test('is deterministic for the same randomness', () => {
     expect(generateDecoyData(seededRng(11), NOW)).toEqual(
       generateDecoyData(seededRng(11), NOW),
@@ -133,6 +151,51 @@ describe('writeDecoy — the leak gate', () => {
     avatarB64: '',
     profileVersion: 3,
   };
+
+  test('opening a saved decoy keeps its people, IDs and messages', async () => {
+    const { DatabaseSync } = require('node:sqlite');
+    const engine = new DatabaseSync(':memory:');
+    const file = db.openDecoyConnection();
+    sqlite.instances.get('tacendum-decoy.sqlite')!.execute.mockImplementation(
+      async (sql: string, params: unknown[] = []) => ({
+        rows: engine.prepare(sql).all(...params),
+        rowsAffected: engine.prepare('SELECT changes() AS n').get().n,
+      }),
+    );
+    file.close();
+
+    const people = [
+      { peerId: 'Y1ME0000000000000000000000', displayName: 'Nell', body: 'Aporin.' },
+      { peerId: '91ME0000000000000000000000', displayName: 'Ivo', body: 'Eranum.' },
+    ];
+    const ts = NOW - 24 * 60 * 60_000;
+    try {
+      await writeDecoy({
+        chats: people.map(({ peerId, displayName, body }) => ({
+          peerId, displayName, messages: [{ body, direction: 'in', ts }], reactions: [], vault: [],
+        })),
+        rooms: [],
+      }, me);
+      await db.close();
+      db.setWorkspace('decoy');
+      await refreshDecoyTimestamps(NOW);
+      await db.initDb();
+
+      expect(await db.loadProfile()).toEqual(me);
+      expect((await db.listChats()).map(({ peerId, displayName }) => ({ peerId, displayName })))
+        .toEqual(people.map(({ peerId, displayName }) => ({ peerId, displayName })).reverse());
+      for (const { peerId, body } of people) {
+        const messages = await db.listMessages(peerId);
+        expect(messages).toEqual([expect.objectContaining({ peerId, body, direction: 'in' })]);
+        expect(messages[0]!.ts).toBeGreaterThan(ts);
+      }
+      expect(sqlite.opened.every(name => name === 'tacendum-decoy.sqlite')).toBe(true);
+    } finally {
+      await db.close();
+      db.setWorkspace('real');
+      engine.close();
+    }
+  });
 
   test('writes only to the decoy file and clears it first', async () => {
     await writeDecoy(generateDecoyData(seededRng(1), NOW), me);

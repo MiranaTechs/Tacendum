@@ -15,6 +15,7 @@
  */
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
+import { Text } from 'react-native';
 import * as lock from '../src/lock';
 import {
   AUTOLOCK_INFO_LINES,
@@ -103,6 +104,104 @@ describe('"One code, two doors", re-readable without changing your code', () => 
     expect(inCategory).toContain(
       'There is no way to recover a forgotten code.',
     );
+  });
+});
+
+/* While App Lock is off, the section explains what a lock code adds, where
+ * the code is set up, in the same ⓘ form as the section's other lines. */
+const CODE_INFO_LABEL = 'What a lock code does';
+const CODE_INFO_LINES = [
+  'With App Lock on, Tacendum asks for its own code when it opens and after it has been in the background for the Auto-lock time — on top of the iPhone’s passcode.',
+  'The code never leaves this iPhone. Forgetting it means setting the app up again, so pick one you will remember.',
+];
+
+/** Every Text on screen, in order, as a person reads them. */
+const texts = (): string[] =>
+  tree.root
+    .findAllByType(Text)
+    .map(n => React.Children.toArray(n.props.children).join(''));
+
+/** The ⓘ's own control as drawn, and the sentences it opens, in order. */
+function codeInfoAsDrawn(): { control: string; lines: string[] } {
+  type Node = { props?: Record<string, unknown>; children?: unknown[] } | null;
+  const find = (node: unknown): Node => {
+    if (node === null || typeof node !== 'object') return null;
+    const n = node as { props?: Record<string, unknown>; children?: unknown[] };
+    if (n.props?.testID === 'settings-lock-code-info') return n;
+    for (const child of n.children ?? []) {
+      const hit = find(child);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const control = find(tree.toJSON());
+  if (!control) throw new Error('no drawn settings-lock-code-info');
+  const shown = texts();
+  const at = shown.lastIndexOf(CODE_INFO_LABEL);
+  return {
+    control: JSON.stringify(control),
+    lines: shown.slice(at + 1, at + 1 + CODE_INFO_LINES.length),
+  };
+}
+
+describe('"What a lock code does", where the lock code is set up', () => {
+  it('sits in Privacy and security while App Lock is off — closed, then the two sentences word for word', async () => {
+    await render();
+    await press('settings-category-privacy');
+
+    expect(has('settings-lock-enable')).toBe(true);
+    expect(has('settings-lock-code-info')).toBe(true);
+    expect(propOf('settings-lock-code-info', 'accessibilityLabel')).toBe(CODE_INFO_LABEL);
+    expect(propOf('settings-lock-code-info', 'accessibilityState')).toEqual({ expanded: false });
+    for (const line of CODE_INFO_LINES) expect(texts()).not.toContain(line);
+
+    await press('settings-lock-code-info');
+    expect(propOf('settings-lock-code-info', 'accessibilityState')).toEqual({ expanded: true });
+    expect(codeInfoAsDrawn().lines).toEqual(CODE_INFO_LINES);
+
+    await press('settings-lock-code-info');
+    for (const line of CODE_INFO_LINES) expect(texts()).not.toContain(line);
+  });
+
+  it('is not shown while App Lock is on, where "One code, two doors" explains the code instead', async () => {
+    await lock.setup('123456');
+    await render();
+    await press('settings-category-privacy');
+    expect(has('settings-lock-change')).toBe(true);
+    expect(has('settings-lock-code-info')).toBe(false);
+    expect(texts()).not.toContain(CODE_INFO_LABEL);
+    expect(has('settings-lock-info')).toBe(true);
+  });
+
+  it('reads the same in a duress session, and follows the session’s own App Lock answer there', async () => {
+    await render();
+    await press('settings-category-privacy');
+    await press('settings-lock-code-info');
+    const real = codeInfoAsDrawn();
+    await ReactTestRenderer.act(async () => {
+      tree.unmount();
+    });
+
+    // The decoy opens only with App Lock on; a coerced Off is the session's
+    // answer, and the section then reads exactly as a real Off does.
+    await lock.setup('123456');
+    session.setMode('duress');
+    session.setLockUi({ enabled: false });
+    await render();
+    await press('settings-category-privacy');
+    await press('settings-lock-code-info');
+    expect(codeInfoAsDrawn()).toEqual(real);
+    expect(real.lines).toEqual(CODE_INFO_LINES);
+    await ReactTestRenderer.act(async () => {
+      tree.unmount();
+    });
+
+    // With App Lock on in the decoy, it is absent, as in the real workspace.
+    session.setMode('duress');
+    await render();
+    await press('settings-category-privacy');
+    expect(has('settings-lock-change')).toBe(true);
+    expect(has('settings-lock-code-info')).toBe(false);
   });
 });
 

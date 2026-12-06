@@ -1,20 +1,5 @@
-/**
- * The visible reply arrow beside inbound bubbles — the WhatsApp affordance.
- *
- * The rules these pin, each named where it is asserted:
- *  - the arrow rides every inbound CONTENT kind — text, photo, file, voice
- *    note, location, and a reply itself — because a photo is a message too;
- *  - it never appears on my own sends ("each message that comes to you");
- *  - it never appears on rows that are not messages: screenshot, timer and
- *    vault notices, room events, the outsider row, tombstones, error rows;
- *  - it calls the SAME `startReply` the rail's Reply calls, proven by
- *    comparing the composer chip both routes produce;
- *  - it is withdrawn with everything else when the peer is blocked;
- *  - it speaks what it replies to, and its touch target reaches 44pt.
- *
- * 1:1 harness follows ChatThread.revise.test.tsx; the room harness follows
- * ChatThread.room.test.tsx.
- */
+/** Messages offer Reply through the menu and accessibility actions without
+ * putting a separate button next to each bubble. */
 
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
@@ -234,118 +219,121 @@ async function press(
   });
 }
 
-test('every inbound content kind carries the reply arrow — a photo is a message too', async () => {
-  const tree = await renderThread();
-  for (const id of [
-    '01INTEXT',
-    '01INPHOTO',
-    '01INFILE',
-    '01INVOICE',
-    '01INLOC',
-    '01INREPLY',
-  ]) {
-    expect(byId(tree, `reply-arrow-${id}`).length).toBeGreaterThan(0);
-  }
-  await ReactTestRenderer.act(() => tree.unmount());
-});
+function replyAction(message: ReactTestRenderer.ReactTestInstance) {
+  return message.findAll(n =>
+    n.props.accessible !== false &&
+    n.props.accessibilityActions?.some((action: { name: string }) => action.name === 'reply'),
+  )[0];
+}
 
-test('my own sends never grow the arrow', async () => {
-  const tree = await renderThread();
-  // The bubbles themselves are in the tree — absence is not vacuous.
-  expect(byId(tree, 'msg-01OUTTEXT').length).toBeGreaterThan(0);
-  expect(byId(tree, 'msg-01OUTPHOTO').length).toBeGreaterThan(0);
-  expect(byId(tree, 'reply-arrow-01OUTTEXT').length).toBe(0);
-  expect(byId(tree, 'reply-arrow-01OUTPHOTO').length).toBe(0);
-  await ReactTestRenderer.act(() => tree.unmount());
-});
-
-test('rows that are not messages never grow the arrow', async () => {
-  const tree = await renderThread();
-  // Each system row is proven present under its own testID first, so the
-  // arrow's absence cannot be the row simply not rendering.
-  const systems: Array<[string, string]> = [
-    ['shot-01INSHOT', 'reply-arrow-01INSHOT'],
-    ['timer-01INTIMER', 'reply-arrow-01INTIMER'],
-    ['vault-01INVAULT', 'reply-arrow-01INVAULT'],
-    ['tombstone-01INGONE', 'reply-arrow-01INGONE'],
-    ['error-01INERROR', 'reply-arrow-01INERROR'],
-  ];
-  for (const [present, absent] of systems) {
-    expect(byId(tree, present).length).toBeGreaterThan(0);
-    expect(byId(tree, absent).length).toBe(0);
-  }
-  await ReactTestRenderer.act(() => tree.unmount());
-});
-
-test('the arrow arms exactly the composer state the rail Reply arms', async () => {
-  const tree = await renderThread();
-
-  // Route one: the long-press rail.
+async function replyByAccessibility(message: ReactTestRenderer.ReactTestInstance) {
   await ReactTestRenderer.act(async () => {
-    byId(tree, 'msg-01INTEXT')[0].props.onLongPress();
+    replyAction(message)!.props.onAccessibilityAction({ nativeEvent: { actionName: 'reply' } });
   });
+}
+
+const arrow = (tree: ReactTestRenderer.ReactTestRenderer, id: string) =>
+  byId(tree, `reply-arrow-${id}`);
+
+test('every inbound message offers an accessibility reply action without an arrow', async () => {
+  const tree = await renderThread();
+  for (const id of ['01INTEXT', '01INPHOTO', '01INFILE', '01INVOICE', '01INLOC', '01INREPLY']) {
+    expect(arrow(tree, id)).toHaveLength(0);
+    expect(replyAction(byId(tree, `msg-${id}`)[0]!)).toBeDefined();
+  }
+  await ReactTestRenderer.act(() => tree.unmount());
+});
+
+test('my own sends also offer Reply without an arrow', async () => {
+  const tree = await renderThread();
+  for (const id of ['01OUTTEXT', '01OUTPHOTO']) {
+    expect(arrow(tree, id)).toHaveLength(0);
+    expect(replyAction(byId(tree, `msg-${id}`)[0]!)).toBeDefined();
+  }
+  await ReactTestRenderer.act(() => tree.unmount());
+});
+
+test('events and messages that can no longer be answered have no reply action', async () => {
+  const tree = await renderThread();
+  for (const [present, id] of [
+    ['shot-01INSHOT', '01INSHOT'],
+    ['timer-01INTIMER', '01INTIMER'],
+    ['vault-01INVAULT', '01INVAULT'],
+    ['tombstone-01INGONE', '01INGONE'],
+    ['error-01INERROR', '01INERROR'],
+  ]) {
+    const message = byId(tree, present)[0]!;
+    expect(message).toBeDefined();
+    expect(arrow(tree, id)).toHaveLength(0);
+    expect(replyAction(message)).toBeUndefined();
+  }
+  await ReactTestRenderer.act(() => tree.unmount());
+});
+
+test('menu Reply and the accessibility action quote the same message', async () => {
+  const tree = await renderThread();
+  const message = () => byId(tree, 'msg-01INTEXT')[0]!;
+
+  await ReactTestRenderer.act(async () => message().props.onLongPress());
   await press(tree, 'reply-01INTEXT');
   const viaRail = chipTexts(tree);
+  expect(viaRail).toContain('dinner at eight?');
   await press(tree, 'composer-chip-cancel');
-  expect(byId(tree, 'composer-chip').length).toBe(0);
+  expect(byId(tree, 'composer-chip')).toHaveLength(0);
 
-  // Route two: the arrow. Same chip, word for word — one startReply.
-  await press(tree, 'reply-arrow-01INTEXT');
+  await replyByAccessibility(message());
   expect(chipTexts(tree)).toEqual(viaRail);
-  // Replying borrows the composer without touching the draft.
   expect(byId(tree, 'composer-input')[0].props.value).toBe('');
-
   await ReactTestRenderer.act(() => tree.unmount());
 });
 
-test('the arrow names what it replies to, for words and for things', async () => {
+test('the reply action names its message, for words and attachments', async () => {
   const tree = await renderThread();
   const label = (id: string) =>
-    byId(tree, `reply-arrow-${id}`)[0].props.accessibilityLabel as string;
-  // This peer has no name, so personRef falls back to the pronoun 'them'.
+    replyAction(byId(tree, `msg-${id}`)[0]!)!.props.accessibilityActions
+      .find((action: { name: string }) => action.name === 'reply').label;
   expect(label('01INTEXT')).toBe('Reply to them: dinner at eight?');
   expect(label('01INPHOTO')).toBe('Reply to them: Photo');
   expect(label('01INFILE')).toBe('Reply to them: Document');
   expect(label('01INVOICE')).toBe('Reply to them: Voice message');
   expect(label('01INLOC')).toBe('Reply to them: Location');
-  expect(byId(tree, 'reply-arrow-01INTEXT')[0].props.accessibilityRole).toBe(
-    'button',
-  );
+  await replyByAccessibility(byId(tree, 'msg-01INPHOTO')[0]!);
+  expect(chipTexts(tree)).toContain('Photo');
   await ReactTestRenderer.act(() => tree.unmount());
 });
 
-test('the touch target reaches 44pt even though the glyph is smaller', async () => {
+test('holding an attachment card opens the menu for that attachment', async () => {
   const tree = await renderThread();
-  const arrow = byId(tree, 'reply-arrow-01INTEXT')[0];
-  const style = StyleSheet.flatten(
-    typeof arrow.props.style === 'function'
-      ? arrow.props.style({ pressed: false })
-      : arrow.props.style,
-  );
-  const slop = arrow.props.hitSlop as {
-    top: number;
-    bottom: number;
-    left: number;
-    right: number;
-  };
-  expect(style.width! + slop.left + slop.right).toBeGreaterThanOrEqual(44);
-  expect(style.height! + slop.top + slop.bottom).toBeGreaterThanOrEqual(44);
+  const location = byId(tree, 'msg-01INLOC')[0]!;
+  const card = location.findAll(n =>
+    n.props.accessibilityRole === 'button' && n.props.accessibilityLabel?.includes('Shared location'),
+  )[0]!;
+  await ReactTestRenderer.act(async () => card.props.onLongPress());
+  await press(tree, 'reply-01INLOC');
+  expect(chipTexts(tree)).toContain('Location');
   await ReactTestRenderer.act(() => tree.unmount());
 });
 
-test('a block withdraws the arrow with everything else', async () => {
+test('the Reply button in the message menu keeps a 44 point touch target', async () => {
+  const tree = await renderThread();
+  await ReactTestRenderer.act(async () => byId(tree, 'msg-01INTEXT')[0].props.onLongPress());
+  const reply = byId(tree, 'reply-01INTEXT')[0];
+  expect(reply.props.accessibilityRole).toBe('button');
+  expect(StyleSheet.flatten(reply.props.style).minHeight).toBeGreaterThanOrEqual(44);
+  await ReactTestRenderer.act(() => tree.unmount());
+});
+
+test('a block withdraws both ways to reply', async () => {
   blockedAt.at = T0 + 900_000;
   jest.spyOn(messaging, 'isPeerBlocked').mockReturnValue(true);
   const tree = await renderThread();
-  expect(byId(tree, 'msg-01INTEXT').length).toBeGreaterThan(0);
-  expect(byId(tree, 'reply-arrow-01INTEXT').length).toBe(0);
+  const message = byId(tree, 'msg-01INTEXT')[0]!;
+  expect(message).toBeDefined();
+  expect(message.props.onLongPress).toBeUndefined();
+  expect(replyAction(message)).toBeUndefined();
+  expect(arrow(tree, '01INTEXT')).toHaveLength(0);
   await ReactTestRenderer.act(() => tree.unmount());
 });
-
-// ---------------------------------------------------------------------------
-// The room: same arrow, same absence rules, subject from the authenticated
-// author. Harness follows ChatThread.room.test.tsx.
-// ---------------------------------------------------------------------------
 
 /** Valid Crockford ULIDs (no I, L, O, U), 26 chars, distinct tails. */
 const ulid = (tag: string) => (tag + '0'.repeat(26)).slice(0, 26);
@@ -454,40 +442,34 @@ function installRoomDb(messageRows: Row[]) {
   );
 }
 
-test('in a room the arrow rides member bubbles only — never events, the outsider row, or my sends', async () => {
+test('group reply actions appear on messages but never on events or the outsider notice', async () => {
   installRoomDb(ROOM_ROWS);
   const tree = await renderThread({ peerId: ROOM });
 
-  // Member content, words and a photo alike.
-  expect(byId(tree, `reply-arrow-${BEN}.M1`).length).toBeGreaterThan(0);
-  expect(byId(tree, `reply-arrow-${BEN}.P1`).length).toBeGreaterThan(0);
-
-  // Events, the outsider's framed row, and my own bubble: present, arrowless.
-  expect(byId(tree, 'room-event-W1').length).toBeGreaterThan(0);
-  expect(byId(tree, 'room-event-W2').length).toBeGreaterThan(0);
-  expect(byId(tree, `outsider-${DAN}.M1`).length).toBeGreaterThan(0);
-  expect(byId(tree, 'msg-MINE.M1').length).toBeGreaterThan(0);
-  expect(byId(tree, 'reply-arrow-W1').length).toBe(0);
-  expect(byId(tree, 'reply-arrow-W2').length).toBe(0);
-  expect(byId(tree, `reply-arrow-${DAN}.M1`).length).toBe(0);
-  expect(byId(tree, 'reply-arrow-MINE.M1').length).toBe(0);
-
+  for (const id of [`${BEN}.M1`, `${BEN}.P1`, 'MINE.M1']) {
+    expect(replyAction(byId(tree, `msg-${id}`)[0]!)).toBeDefined();
+    expect(arrow(tree, id)).toHaveLength(0);
+  }
+  for (const [id, prefix] of [['W1', 'room-event'], ['W2', 'room-event'], [`${DAN}.M1`, 'outsider']]) {
+    const message = byId(tree, `${prefix}-${id}`)[0]!;
+    expect(message).toBeDefined();
+    expect(replyAction(message)).toBeUndefined();
+    expect(arrow(tree, id)).toHaveLength(0);
+  }
   await ReactTestRenderer.act(() => tree.unmount());
 });
 
-test('in a room the arrow arms the composer against the authenticated author', async () => {
+test('the group reply action quotes the authenticated author and their message', async () => {
   installRoomDb(ROOM_ROWS);
   const tree = await renderThread({ peerId: ROOM });
-
-  // The label speaks the author the roster authenticated, never the room.
+  const message = byId(tree, `msg-${BEN}.M1`)[0]!;
   expect(
-    byId(tree, `reply-arrow-${BEN}.M1`)[0].props.accessibilityLabel,
+    replyAction(message)!.props.accessibilityActions.find((action: { name: string }) => action.name === 'reply').label,
   ).toBe('Reply to Ben: hello there');
 
-  await press(tree, `reply-arrow-${BEN}.M1`);
-  const chip = chipTexts(tree);
-  expect(chip.some(s => s === 'Replying to Ben')).toBe(true);
-  expect(chip.some(s => s === 'hello there')).toBe(true);
+  await replyByAccessibility(message);
+  expect(chipTexts(tree)).toContain('Replying to Ben');
+  expect(chipTexts(tree)).toContain('hello there');
 
   await ReactTestRenderer.act(() => tree.unmount());
 });

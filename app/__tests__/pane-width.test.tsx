@@ -168,9 +168,9 @@ describe('the thread lays out against its pane', () => {
 
 describe('QrPanel sizes its square against its pane', () => {
   test('a narrow pane inside a wide window shrinks the square to the pane, floored at scannable', async () => {
-    // The panel's own formula: min(QR_SIDE, max(QR_SIDE_MIN, width - 80)).
-    // At a 180pt pane that is the 120pt floor; the WINDOW answer would be
-    // the full 176pt square.
+    // The panel takes the pane's width less both gutters and both sides of
+    // the card padding. This pane reaches the scannable floor; the full
+    // window would leave room for the largest square.
     setWindow(1280, 800);
     const tree = await render(
       <PaneWidthProvider width={180}>

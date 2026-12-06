@@ -4,7 +4,6 @@ import ReactTestRenderer from 'react-test-renderer';
 import {
   CallLogRow,
   callDuration,
-  callGlyph,
   callLabel,
   type CallLogRowData,
 } from '../src/components/CallLogRow';
@@ -150,17 +149,38 @@ describe('duration', () => {
 });
 
 describe('the row does not rely on colour alone', () => {
-  it('marks missed with a distinct glyph, not just a red tint', () => {
+  it('tells missed apart by its words, not just a red tint', () => {
     // Someone who cannot distinguish the colours must still be able to see
-    // that a call was missed.
-    expect(callGlyph(row({ missed: true }))).not.toBe(
-      callGlyph(row({ missed: false })),
+    // that a call was missed: the label says so.
+    const t = themeTokens('light');
+    const { tree } = mount(
+      <CallLogRow
+        row={row({ missed: true, connectedAt: null })}
+        onRedial={jest.fn()}
+      />,
     );
+    const label = tree.root.findAll(
+      n => n.type === Text && n.props.children === 'Missed audio call',
+    )[0]!;
+    expect(label).toBeTruthy();
+    expect(StyleSheet.flatten(label.props.style).color).toBe(t.color.danger);
   });
 
-  it('points the arrow the way the call went', () => {
-    expect(callGlyph(row({ direction: 'out' }))).toBe('↗');
-    expect(callGlyph(row({ direction: 'in' }))).toBe('↙');
+  it('says the direction in words, with no arrow characters', () => {
+    expect(callLabel(row({ direction: 'out' }))).toBe('Outgoing audio call');
+    expect(callLabel(row({ direction: 'in' }))).toBe('Incoming audio call');
+    for (const over of [
+      { direction: 'out' as const },
+      { direction: 'in' as const },
+      { missed: true, connectedAt: null },
+    ]) {
+      const { tree } = mount(<CallLogRow row={row(over)} onRedial={jest.fn()} />);
+      const shown = tree.root
+        .findAllByType(Text)
+        .map(n => String(n.props.children ?? ''))
+        .join(' ');
+      expect(shown).not.toMatch(/[↗↙⤫]/);
+    }
   });
 
   it('announces the duration and the redial affordance together', () => {
@@ -179,15 +199,105 @@ describe('the row does not rely on colour alone', () => {
     expect(onRedial).toHaveBeenCalledWith('video');
   });
 
-  it('is a pill with a hairline edge: on the white thread its edge is all it has', () => {
-    const t = themeTokens('light');
-    const { tree } = mount(<CallLogRow row={row()} onRedial={jest.fn()} />);
-    const press = tree.root.findAll(n => typeof n.props.style === 'function')[0]!;
-    expect(StyleSheet.flatten(press.props.style({ pressed: false }))).toMatchObject({
-      backgroundColor: t.color.paperLayer,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: t.color.lineSoft,
-    });
+  it('keeps every word and spoken label, and the plain record when it cannot call back', () => {
+    const missed = mount(
+      <CallLogRow row={row({ missed: true, connectedAt: null })} onRedial={jest.fn()} />,
+    );
+    expect(missed.byLabel('Missed audio call. Call back.')).toBeTruthy();
+    const plain = mount(<CallLogRow row={row()} />);
+    const record = plain.byLabel('Incoming audio call, 1:05.');
+    expect(record).toBeTruthy();
+    expect(record.props.accessible).toBe(true);
+    expect(record.props.onPress).toBeUndefined();
+    expect(
+      plain.tree.root.findAllByType(Text).map(n => String(n.props.children)),
+    ).toEqual(['Incoming audio call', '1:05']);
+  });
+});
+
+describe('the record is one of the conversation’s chips', () => {
+  type Style = Record<string, unknown>;
+  const chipOf = (tree: ReactTestRenderer.ReactTestRenderer) =>
+    tree.root.find(n => n.props.testID === 'call-log-chip' && typeof n.type === 'string');
+  const textOf = (tree: ReactTestRenderer.ReactTestRenderer, words: string) =>
+    StyleSheet.flatten(
+      tree.root.findAll(n => n.type === Text && n.props.children === words)[0]!.props.style,
+    ) as Style;
+  function expectRole(style: Style, role: Style) {
+    for (const [key, value] of Object.entries(role)) {
+      expect([key, style[key]]).toEqual([key, value]);
+    }
+  }
+
+  const palettes = [['light', 'blue'], ['dark', 'blue'], ['light', 'green'], ['dark', 'green']] as const;
+
+  it.each(palettes)(
+    'in %s %s, the incoming fill with the day chip’s corner and no outline, its words in the compact body type',
+    (mode, look) => {
+      const t = themeTokens(mode, look);
+      const { tree } = mount(
+        <ThemeProvider mode={mode} look={look}>
+          <CallLogRow row={row()} onRedial={jest.fn()} />
+        </ThemeProvider>,
+      );
+      const chip = StyleSheet.flatten(chipOf(tree).props.style) as Style;
+      expect(chip.backgroundColor).toBe(t.color.bubbleIn);
+      expect(chip.borderRadius).toBe(t.radius.dayChip);
+      expect(chip.borderWidth).toBeUndefined();
+      expect(chip.borderColor).toBeUndefined();
+
+      const label = textOf(tree, 'Incoming audio call');
+      expectRole(label, t.type.compactBody);
+      expect(label.color).toBe(t.color.bubbleInMeta);
+      const duration = textOf(tree, '1:05');
+      expectRole(duration, t.type.compactBody);
+      expect(duration.color).toBe(t.color.bubbleInMeta);
+      expect(duration.fontVariant).toEqual(['tabular-nums']);
+    },
+  );
+
+  it.each(palettes)('in %s %s, draws a missed call’s words in danger', (mode, look) => {
+    const t = themeTokens(mode, look);
+    const { tree } = mount(
+      <ThemeProvider mode={mode} look={look}>
+        <CallLogRow row={row({ missed: true, connectedAt: null })} onRedial={jest.fn()} />
+      </ThemeProvider>,
+    );
+    const label = textOf(tree, 'Missed audio call');
+    expectRole(label, t.type.compactBody);
+    expect(label.color).toBe(t.color.danger);
+  });
+
+  it.each(palettes)('in %s %s, keeps a full target and shows a press on the chip', (mode, look) => {
+    const t = themeTokens(mode, look);
+    const { tree, byLabel } = mount(
+      <ThemeProvider mode={mode} look={look}>
+        <CallLogRow row={row()} onRedial={jest.fn()} />
+      </ThemeProvider>,
+    );
+    const press = byLabel('Incoming audio call, 1:05. Call back.');
+    const frame = StyleSheet.flatten(press.props.style) as Style;
+    expect(frame.minHeight).toBe(t.layout.touchTarget);
+    expect(frame.alignSelf).toBe('center');
+    expect((StyleSheet.flatten(chipOf(tree).props.style) as Style).minHeight).toBeUndefined();
+    // Pressed, the chip takes the pressed fill.
+    const pressed = press.props.children({ pressed: true }) as React.ReactElement<{
+      style: unknown;
+    }>;
+    expect((StyleSheet.flatten(pressed.props.style as never) as Style).backgroundColor).toBe(
+      t.color.paperInset,
+    );
+  });
+
+  it('lets a long label wrap inside the chip rather than cutting it', () => {
+    const { tree } = mount(
+      <CallLogRow row={row({ reason: 'failed_media', kind: 'video' })} onRedial={jest.fn()} />,
+    );
+    const label = tree.root.findAll(
+      n => n.type === Text && n.props.children === 'Video call failed to connect',
+    )[0]!;
+    expect(label.props.numberOfLines).toBeUndefined();
+    expect((StyleSheet.flatten(label.props.style) as Style).flexShrink).toBe(1);
   });
 });
 
@@ -393,10 +503,10 @@ describe('the incoming-call screen is drawn on the app ground', () => {
         .map(n => StyleSheet.flatten(n.props.style) as Record<string, unknown> | undefined)
         .filter(s => s?.width === 120 && s?.height === 120);
       expect(discs).toHaveLength(1);
-      expect(discs[0]!.backgroundColor).toBe('#0E6B45');
-      expect(discs[0]!.borderWidth ? discs[0]!.borderColor : '#0E6B45').toBe('#0E6B45');
+      expect(discs[0]!.backgroundColor).toBe(t.color.circle2Fill);
+      expect(discs[0]!.borderWidth ? discs[0]!.borderColor : t.color.circle2Fill).toBe(t.color.circle2Fill);
       expect(discs[0]!.borderColor).not.toBe(t.color.lineStrong);
-      expect(textColour(tree, 'DA')).toBe('#FFFFFF');
+      expect(textColour(tree, 'D')).toBe(t.color.circle2Ink);
     }
 
     const unnamed = mount(
@@ -411,7 +521,7 @@ describe('the incoming-call screen is drawn on the app ground', () => {
         />
       </ThemeProvider>,
     );
-    expect(textColour(unnamed.tree, '?')).toBe('#FFFFFF');
+    expect(textColour(unnamed.tree, '?')).toBe(themeTokens('dark').color.circle2Ink);
     expect(
       unnamed.tree.root.findAll(
         n => n.type === Text && [n.props.children].flat().join('') === '0A',

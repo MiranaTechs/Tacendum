@@ -18,8 +18,9 @@
 
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
-import { FlatList } from 'react-native';
+import { FlatList, StyleSheet, Text } from 'react-native';
 import * as db from '../src/db';
+import { themeTokens } from '../src/theme';
 import { messaging } from '../src/messaging';
 import { ChatThreadScreen } from '../src/screens/ChatThreadScreen';
 
@@ -114,6 +115,15 @@ beforeEach(async () => {
   const base = instance.execute.getMockImplementation()!;
   instance.execute.mockImplementation(async (sql: string, params?: unknown) => {
     const s = String(sql).replace(/\s+/g, ' ');
+    // The chat list's unread count, answered by its own rule from these rows:
+    // inbound rows that arrived after the stored stamp.
+    if (s.includes('COUNT(*) AS n')) {
+      const since = lastOpenedAt ?? 0;
+      const n = rows.filter(
+        r => r.direction === 'in' && typeof r.arrivedAt === 'number' && r.arrivedAt > since,
+      ).length;
+      return { rows: n > 0 ? [{ peerId: 'peer-1', n }] : [] };
+    }
     if (s.includes('FROM messages')) return { rows };
     if (s.includes('FROM chats')) {
       return {
@@ -431,5 +441,22 @@ test.each(['latest', 'drag', 'deleted'])('a delayed first-new retry cannot overr
   }
   await ReactTestRenderer.act(async () => jest.advanceTimersByTime(120));
   expect(scrollToIndex).not.toHaveBeenCalled();
+  await unmount(tree);
+});
+
+test('the unread line is centered muted text and keeps its spoken heading', async () => {
+  const t = themeTokens();
+  const tree = await renderThread();
+  const line = tree.root.findByProps({ testID: 'unread-divider' });
+  expect(line.props).toMatchObject({ accessible: true, accessibilityRole: 'header', accessibilityLabel: '2 new messages' });
+  expect(StyleSheet.flatten(line.findByType(Text).props.style)).toMatchObject({
+    ...t.type.compactBody, color: t.color.inkMuted, textAlign: 'center',
+  });
+  for (const node of line.findAll(n => n.props.style != null)) {
+    const style = StyleSheet.flatten(node.props.style);
+    expect(style).not.toHaveProperty('borderWidth');
+    expect(style).not.toHaveProperty('borderTopWidth');
+    expect(style).not.toHaveProperty('borderBottomWidth');
+  }
   await unmount(tree);
 });

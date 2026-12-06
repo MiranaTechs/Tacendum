@@ -65,7 +65,8 @@ import { PrimaryButton, TextAction } from './src/ui/primitives';
 import { BrandMark } from './src/ui/BrandMark';
 import { CallPicker } from './src/ui/CallPicker';
 import { EmptyDetail } from './src/ui/EmptyDetail';
-import { TabBar } from './src/ui/TabBar';
+import { TabBar, type HomeTab } from './src/ui/TabBar';
+import { useCoalescedSubscribe } from './src/ui/useCoalescedSubscribe';
 import { CallScreen } from './src/screens/CallScreen';
 import { CallOverlay } from './src/screens/CallOverlay';
 import { GroupCallScreen } from './src/screens/GroupCallScreen';
@@ -84,7 +85,6 @@ import { LinkDeviceScreen } from './src/screens/LinkDeviceScreen';
 import { LinkedDevicesScreen } from './src/screens/LinkedDevicesScreen';
 import { RecoveryScreen } from './src/screens/RecoveryScreen';
 import { LockScreen } from './src/screens/LockScreen';
-import { NamingScreen } from './src/screens/NamingScreen';
 import { GroupProfileScreen } from './src/screens/GroupProfileScreen';
 import { PeerProfileScreen } from './src/screens/PeerProfileScreen';
 import { PhotoViewerScreen } from './src/screens/PhotoViewerScreen';
@@ -95,7 +95,10 @@ import { SettingsScreen, type SettingsSection } from './src/screens/SettingsScre
 import { StartChatScreen } from './src/screens/StartChatScreen';
 import {
   appearanceChoice,
+  lookChoice,
+  resolveAppearance,
   subscribeAppearance,
+  subscribeLook,
 } from './src/appearance';
 import {
   acceptIncomingCall,
@@ -124,6 +127,7 @@ import {
   restoreVideoQuality,
   setSelfAccountId,
   startCalling,
+  type LaunchLock,
   startGroupCall,
   switchToVoice,
   toggleGroupMute,
@@ -153,7 +157,7 @@ import { personName } from './src/person';
 import type { PipCorner } from './src/ui/pipDrag';
 import { retractSelfId } from './src/nse';
 import { dismissPreviewWithRetry, removeAllMessageAndMissedCallNotices, removePrivateNotices } from './src/notificationCleanup';
-import { consumePendingNav } from './src/pushnav';
+import { consumePendingNav, discardPendingNav } from './src/pushnav';
 import {
   armPreviews,
   disarmPreviews,
@@ -200,12 +204,12 @@ const COPY_COVER = {
  * it never promises to restore the deleted account or its conversations.
  */
 const COPY_GONE = {
-  title: 'This device can no longer sign in',
+  title: 'This device’s key is no longer accepted',
   // The device is named in the
   // platform's own words via the token.
   line:
-    `The identity on this ${DEVICE_NOUN} cannot sign in to its saved account. ` +
-    'It may have been deleted, revoked, or belong to different credentials. ' +
+    `Our server no longer accepts this ${DEVICE_NOUN}’s key for the account saved here. ` +
+    'The account may have been deleted, the key may have been disabled, or the key may belong to a different account. ' +
     'What is already on this device stays on it until you choose to erase it.',
 };
 
@@ -218,7 +222,7 @@ const COPY_DELETION = {
   /** A stored deletion that names no account, on a device with no bearer the
    * server accepts: trying again cannot finish it. */
   stranded:
-    'This device doesn’t know which account it was deleting, so it can’t sign in to finish. ' +
+    'This device doesn’t know which account it was deleting, so it can’t connect to finish. ' +
     'Trying again won’t help. You can erase this device instead; the account may still exist on the server.',
   /** After a rate limit: the server's wait, then the person tries again. */
   wait: (seconds: number) => `Wait ${seconds} s before trying again.`,
@@ -229,12 +233,14 @@ const COPY_DELETION = {
   refusalTitle: 'Your account wasn’t deleted',
   refusalLine:
     'The server refused because this account still has machines. ' +
-    'This device couldn’t save that answer, so your rooms stay closed until it can. Try again.',
+    'This device couldn’t save that answer, so your chats stay closed until it can. Try again.',
   /** What "Keep my account" does, and what it cannot do. */
   keepNote:
     'Keeping your account stops this device from retrying the deletion. ' +
     'It can’t undo a deletion the server already accepted.',
   keepUnchecked: 'Couldn’t check that your account still exists. Try again when you’re online.',
+  /** While a delete confirmed in Settings › Account is running. */
+  running: 'Deleting your account…',
 };
 
 /**
@@ -323,17 +329,20 @@ export type Route =
   // someone from the chat list into a Profile screen they never asked for.
   // A FIELD on an existing name, never a new name: `visibleSurface.ts`
   // classifies by route name and its 23-cell matrix must not move.
-  | { name: 'profile'; from?: 'chats' | 'calls' }
+  // The profile is the card at the top of Settings; `from: 'settings'`
+  // brings Back to the Settings root. The two home lists may still open it.
+  | { name: 'profile'; from?: 'chats' | 'calls' | 'settings' }
+  // Settings is the third home tab. Its root has no Back, so its `from` no
+  // longer decides where Back goes: it records the door Settings was opened
+  // through, and rides through the surfaces below so each pop rebuilds the
+  // same Settings route it left.
   | { name: 'settings'; from?: 'chats' | 'profile'; section?: SettingsSection }
   // Device linking: the roster, the scan side, and the
   // new-device confirm surface. Joined THROUGH the visible-surface module
   //  — ordinary workspace surfaces to all four consumers.
   // THE SETTINGS ORIGIN RIDES THROUGH. Every surface below is
   // entered from Settings, and each carries the origin SETTINGS itself was
-  // entered with. Without it the first Back was right and the second was
-  // wrong — chat list, App Lock nudge, Settings, Linked devices, Back, Back
-  // and a person is on a Profile screen they never asked for, which is the
-  // sentence the `settings` case exists to prevent, one level down.
+  // entered with, so Back returns to the Settings route it came from.
   | { name: 'linkedDevices'; from?: 'chats' | 'profile' }
   | { name: 'linkDevice'; from?: 'chats' | 'profile' }
   | { name: 'linkConfirm'; from?: 'chats' | 'calls' }
@@ -404,6 +413,11 @@ export type Route =
  *     requires.
  *   - calls were never routes at all: both call surfaces stay full-window
  *     ROUTER SIBLINGS on every width, mounted below the capture cover.
+ *
+ * `settings` is here as a home tab: on a wide window its root stands in the
+ * LIST pane, as the Chats and Calls lists do, with the rail at its foot, and
+ * an open section stands in the detail pane beside it, as do the profile and
+ * the screens Settings opens (`SETTINGS_PAGES`).
  */
 const PANE_PROJECTED: ReadonlySet<Route['name']> = new Set<Route['name']>([
   'chats',
@@ -415,6 +429,21 @@ const PANE_PROJECTED: ReadonlySet<Route['name']> = new Set<Route['name']>([
   'settings',
   'peerProfile',
   'groupProfile',
+  'linkedDevices',
+  'linkDevice',
+  'accountEmail',
+  'accountPhone',
+  'accountUsername',
+]);
+
+/** The screens Settings opens. A wide window shows each beside the Settings
+ * root, where its row is; on a phone each takes the window, as before. */
+const SETTINGS_PAGES: ReadonlySet<Route['name']> = new Set<Route['name']>([
+  'linkedDevices',
+  'linkDevice',
+  'accountEmail',
+  'accountPhone',
+  'accountUsername',
 ]);
 
 /**
@@ -505,27 +534,61 @@ export function callSurfaceOwnsGlass(now: {
   return !windowed;
 }
 
+/** How long a return to the foreground waits for the lock status. A read
+ * that has not answered by then counts as a failed one and ends at the lock
+ * screen. A healthy read of its two values takes a few milliseconds. It is
+ * long on purpose: the cover is up while the read is out, so waiting shows
+ * nothing, while a relock that was not due, on a key store slow for a moment,
+ * ends a live or ringing call. */
+export const LOCK_STATUS_DEADLINE_MS = 10_000;
+
+/** `lock.status()`, rejected once the deadline passes without an answer. */
+function lockStatusWithinDeadline(): Promise<lock.LockStatus> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error('lock status did not answer')),
+      LOCK_STATUS_DEADLINE_MS,
+    );
+    // Never what holds a test process open; a plain number on the device.
+    (timer as unknown as { unref?: () => void }).unref?.();
+    lock.status().then(
+      status => {
+        clearTimeout(timer);
+        resolve(status);
+      },
+      error => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 let startedAttachmentSweep = false;
 
 function App() {
   const [choice, setChoice] = useState(appearanceChoice);
   useEffect(() => subscribeAppearance(setChoice), []);
+  // The colour theme, blue or green, held the same way: a change redraws
+  // every screen at once, with no restart.
+  const [look, setLook] = useState(lookChoice);
+  useEffect(() => subscribeLook(setLook), []);
   // useColorScheme is only consulted when the person chose "system", but the
-  // hook must run unconditionally.
+  // hook must run unconditionally. Under "system" the app sets no override,
+  // so the hook answers the phone's setting (appearance.ts).
   const system = useColorScheme();
-  const mode =
-    choice === 'system' ? (system === 'dark' ? 'dark' : 'light') : choice;
+  const mode = resolveAppearance(choice, system);
   return (
     // Initial metrics on iOS, so the content (and the call handling it starts
     // when it mounts) does not wait for a window: see rootSafeArea.ts.
     <SafeAreaProvider initialMetrics={rootSafeAreaMetrics()}>
-      <ThemeProvider mode={mode}>
+      <ThemeProvider mode={mode} look={look}>
         {/* The white ground wants dark ink in the bar; the charcoal ground,
             light. On Android the bar also takes the ground's colour, so it
             follows the in-app choice rather than the system's. */}
         <StatusBar
           barStyle={mode === 'dark' ? 'light-content' : 'dark-content'}
-          backgroundColor={themeTokens(mode).color.paperGround}
+          backgroundColor={themeTokens(mode, look).color.paperGround}
         />
         {/* The window-class shell:
             mounted ONCE, at the shell root, never per screen. It
@@ -869,6 +932,12 @@ function AppContent() {
   const [freshStartConfirm, setFreshStartConfirm] = useState(false);
   const [deletionBusy, setDeletionBusy] = useState(false);
   const deletionActionRunning = useRef(false);
+  /** A delete confirmed in Settings › Account is running: the opening it
+   * belongs to, or null. While it runs no way off the screen does anything
+   * and a cover over both panes says so, so the deletion finishes where it
+   * was asked for. A relock moves the opening on, which lifts both. */
+  const [deletionHold, setDeletionHold] = useState<number | null>(null);
+  const deletionHoldRef = useRef<number | null>(null);
   /** The server refused a stored deletion because the account still has
    * machines. Nothing was deleted and the intent is gone, so the account
    * opened as usual; the Rooms list says why and leads to the machines. */
@@ -880,27 +949,24 @@ function AppContent() {
   /** "Keep my account" could not learn whether the server still has the
    * account, so nothing was kept; the cover says so until the next try. */
   const [keepUnchecked, setKeepUnchecked] = useState(false);
-  // The naming moment: armed by a registration that just
-  // succeeded, spent by the step's own Continue or Not now. In memory on
-  // purpose — a process that dies in between leaves the account nameless
-  // and unsettled, which is exactly what the chat list's one-time nudge is
-  // for. NOT a route: it is the home surface's first-run state, so every
-  // fact the visible-surface module states for 'chats' holds for it
-  // unchanged (covered during capture, workspace open, no conversation
-  // content) and no fifth consumer of the facts was added. A named account
-  // (a recovery that restored one) is never asked.
-  const [namingPending, setNamingPending] = useState(false);
-  const namingStep =
-    namingPending && profile !== null && profile.displayName === '';
   const [appActive, setAppActive] = useState(
     () =>
       AppState.currentState !== 'background' &&
       AppState.currentState !== 'inactive',
   );
+  /** The return to the foreground whose cover is still up, while its lock
+   * decision is outstanding or being carried out; null when none is. */
+  const [foregroundHold, setForegroundHold] = useState<number | null>(null);
+  const foregroundCheck = useRef(0);
   const reduceMotion = useReduceMotion();
   const routeRef = useRef(route);
   routeRef.current = route;
   const settingsBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const linkedDevicesBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const linkConfirmBackHandlerRef = useRef<(() => boolean) | null>(null);
+  /** Set-up is making an account: true from the press on Create account
+   * until that attempt ends (`RegisterScreen`'s `attemptPendingRef`). */
+  const registerAttemptPendingRef = useRef(false);
 
   // --- the wide projection's derived facts ---------
   //
@@ -911,11 +977,17 @@ function AppContent() {
 
   /** Which home tab the LIST pane shows in wide: the open surface's own
    * origin, the same `from` its Back control reads — so the list beside a
-   * Calls-origin thread is the Calls list its chevron would pop to. */
-  const listTab: 'chats' | 'calls' =
-    route.name === 'calls' || ('from' in route && route.from === 'calls')
-      ? 'calls'
-      : 'chats';
+   * Calls-origin thread is the Calls list its chevron would pop to. The
+   * Settings root stands in the list pane itself, beside an open section,
+   * the profile its card opens, or a screen it opens (New chat's way to the
+   * Email screen keeps the chat list). */
+  const listTab: HomeTab =
+    route.name === 'settings' || (route.name === 'profile' && route.from === 'settings') ||
+    (SETTINGS_PAGES.has(route.name) && !(route.name === 'accountEmail' && route.via === 'newChat'))
+      ? 'settings'
+      : route.name === 'calls' || ('from' in route && route.from === 'calls')
+        ? 'calls'
+        : 'chats';
   /** The conversation the open detail surface is ABOUT — the list pane's
    * highlight (`selectedPeerId`). A room's conversation row IS its ULID, so groupProfile highlights through groupId. In
    * compact this is only ever read while the list itself is the route,
@@ -936,9 +1008,12 @@ function AppContent() {
     windowClass === 'expanded' &&
     profile !== null &&
     PANE_PROJECTED.has(route.name);
-  /** In the projection the two home routes mean "list beside the empty
-   * detail"; every other projected route is an open detail surface. */
-  const detailOpen = route.name !== 'chats' && route.name !== 'calls';
+  /** In the projection a home tab's root means "list beside the empty
+   * detail"; every other projected route, a Settings section included, is
+   * an open detail surface. */
+  const detailOpen = homeTabOf(route) === null;
+  /** The tab whose root is on glass, if any: the compact rail shows there. */
+  const rootTab = homeTabOf(route);
   /** A third of the pane area — the window minus its horizontal insets
    * — held to the token bounds (the
    * list pane is 320–360pt). */
@@ -988,13 +1063,25 @@ function AppContent() {
   // "fix" a leak here by moving or delaying this effect; the verdict is async,
   // so reordering does not remove the window, and delaying it is a denial of
   // ring.
+  //
+  // Told whether App Lock is set up by the boot's own read of it, below, so
+  // that a locked launch asks the key store nothing before the verdict, and
+  // on the first launch after an install the reinstall check's answer too,
+  // so that launch asks it once.
+  const [launchLock] = useState(() => {
+    let tell!: (answer: LaunchLock) => void;
+    const read = new Promise<LaunchLock>(resolve => {
+      tell = resolve;
+    });
+    return { read, tell };
+  });
   useEffect(() => {
     let teardown: (() => void) | undefined;
-    void startCalling().then(fn => {
+    void startCalling(launchLock.read).then(fn => {
       teardown = fn;
     });
     return () => teardown?.();
-  }, []);
+  }, [launchLock]);
   /** Read by refreshProfile, which must stay identity-stable so the messaging
    * subscription is not torn down and re-armed on every profile change. */
   const profileRef = useRef(profile);
@@ -1041,6 +1128,56 @@ function AppContent() {
    * behind a button that looked untouched — so a slow link read as a dead
    * door and invited a second press. */
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  /**
+   * THE ONE WAY INTO REGISTRATION, from Welcome and from recovery alike.
+   *
+   * CHECK POINT 1: before registration BEGINS, not after. A build the server
+   * will not talk to must not create an account it cannot then use, and this
+   * is the one check point that runs with no profile on the phone at all. A
+   * failed check still opens set-up: no answer allows, and a stored block
+   * still blocks (both decided inside the gate).
+   *
+   * AND IT NAVIGATES ONLY IF THE SCREEN IT WAS PRESSED ON IS STILL THERE.
+   * This continuation can resolve seconds later, and a relock in that window
+   * leaves the app on the lock screen: an unguarded `setRoute` then dismissed
+   * the lock without any unlock. The generation is the same fence the
+   * foreground branch uses; the route check catches the ordinary case of
+   * someone navigating away meanwhile.
+   *
+   * The recovery door marks the registration as a recovery's only once set-up
+   * really opens, so a blocked build's wall leaves no intent behind to send a
+   * later ordinary registration back to the recovery screen. The busy flag is
+   * cleared in a `finally`: every early return is a case where the pressed
+   * screen STAYS, and a flag left set there is a permanently dead door.
+   */
+  const enterRegistration = useCallback(
+    (from: 'landing' | 'recover') => {
+      const generation = openingGeneration.current;
+      // The visit that was pressed on: leaving and coming back makes a new
+      // route object, and an answer for the old visit moves nothing.
+      const visit = routeRef.current;
+      setCheckingUpdate(true);
+      void (async () => {
+        try {
+          const gate = await checkForUpdate('getStarted');
+          if (openingGeneration.current !== generation) return;
+          if (routeRef.current !== visit || visit.name !== from) return;
+          if (gate === 'blocked') {
+            setUpdateRecheck('idle');
+            setRoute({ name: 'updateRequired' });
+            return;
+          }
+          // Set by the door every time, so an ordinary set-up after a
+          // recovery that was left is ordinary.
+          setRecoveryIntent(from === 'recover');
+          setRoute({ name: 'register' });
+        } finally {
+          setCheckingUpdate(false);
+        }
+      })();
+    },
+    [checkForUpdate],
+  );
 
   /**
    * TAKE THE WORKSPACE DOWN BEHIND THE WALL.
@@ -1586,7 +1723,7 @@ function AppContent() {
       // teleport a later real unlock into a conversation the tap stopped
       // being about. Fire-and-forget, like everything cosmetic on this arm:
       // nothing about navigation may gate the decoy opening.
-      void consumePendingNav();
+      void discardPendingNav();
       void syncBadge();
     } catch {
       if (!openingIsCurrent(generation)) return;
@@ -1624,7 +1761,7 @@ function AppContent() {
 
   /** Relock: quiesce in order — end any live call, stop messaging, close the
    * db — so the next verdict can switch workspaces safely. */
-  const relock = useCallback(async () => {
+  const relockNow = useCallback(async () => {
     session.advanceEpoch();
     messaging.revokeConnectionStarts();
     abortBlobTransfers?.();
@@ -1705,6 +1842,30 @@ function AppContent() {
     setRoute({ name: 'locked' });
   }, [openingIsCurrent]);
 
+  /** The relock started last. Every relock goes through `relock`, so the
+   * cover over a return to the foreground can wait for one still running. */
+  const runningRelock = useRef<Promise<void> | null>(null);
+  const relock = useCallback(() => {
+    const task = relockNow();
+    runningRelock.current = task;
+    return task;
+  }, [relockNow]);
+
+  /** Takes down the cover the return `check` put up, once no relock is still
+   * running: over a workspace no lock was due for, or over the lock screen. A
+   * later return's cover is left for that return to take down. */
+  const liftForegroundCover = useCallback((check: number | null) => {
+    if (check === null) return;
+    void (async () => {
+      let running = runningRelock.current;
+      while (running) {
+        await running.catch(() => undefined);
+        running = runningRelock.current === running ? null : runningRelock.current;
+      }
+      setForegroundHold(held => (held === check ? null : held));
+    })();
+  }, []);
+
   /** A status read has no safe fallback. Relock immediately, then — when an
    * opening was already inside an uncancellable dependency — wait for that
    * invalidated task and relock once more so a late transport start cannot be
@@ -1744,7 +1905,11 @@ function AppContent() {
           try {
             // Keychain only: no workspace byte is touched before this verdict.
             status = await lock.status();
+            // The first launch after an install tells it after its reinstall
+            // check, below, with that check's answer.
+            if (!isFirstRunAfterInstall()) launchLock.tell({ enabled: status.enabled });
           } catch {
+            launchLock.tell({ enabled: null });
             // The retired AI keys below are deleted on this launch too: one
             // unreadable lock value must not spare three values that can
             // each be deleted on their own. The purge begins no delete once
@@ -1774,6 +1939,7 @@ function AppContent() {
             let identityPresent: boolean;
             try { identityPresent = await clearStaleInstallationCredentials(); }
             catch { await relock(); return; }
+            launchLock.tell({ enabled: status.enabled, identityPresent });
             // A retained App Group can still hold identity and plaintext
             // inbox data. A fresh defaults marker alone must not unlock it.
             if (status.enabled && !identityPresent) await lock.clearAll();
@@ -1793,6 +1959,12 @@ function AppContent() {
         }
         if (outcome === 'lock-status-rejected') await relock();
       })();
+      // A first launch that ended before its reinstall check answered still
+      // tells call start-up something: as a lock read that failed.
+      if (kind === 'boot') {
+        const untold = () => launchLock.tell({ enabled: null });
+        void task.then(untold, untold);
+      }
       const opening = { generation, task };
       activeOpening.current = opening;
       const clear = () => {
@@ -1805,6 +1977,7 @@ function AppContent() {
     [
       enterDecoyWorkspace,
       enterRealWorkspace,
+      launchLock,
       openingIsCurrent,
       relock,
     ],
@@ -2006,6 +2179,14 @@ function AppContent() {
   const freshStartOffered =
     deletionPending && deletionReason !== 'refusalUnsaved' &&
     (gone || identityMissing || deletionStranded) && !freshStartConfirm;
+  // The account-gone cover's words. With the private key missing nothing was
+  // refused by the server, so the cover says that state's own title and line,
+  // on glass and to a screen reader alike.
+  const goneTitle = identityMissing
+    ? 'This device has lost its private key' : COPY_GONE.title;
+  const goneLine = identityMissing
+    ? 'The private key is no longer on this device, so these credentials cannot restore it. You can start fresh, then recover a linked account if one is available.'
+    : COPY_GONE.line;
 
   // Screen security: blank every surface while the screen is captured, and
   // disclose a screenshot to the conversation it was taken in (the route is
@@ -2162,6 +2343,21 @@ function AppContent() {
             ? null
             : Date.now() - backgroundedAt.current;
         backgroundedAt.current = null;
+        // THE COVER STAYS UP UNTIL THIS RETURN'S DECISION IS CARRIED OUT. The
+        // app-switcher cover would come down with the line at the top of this
+        // listener, over whatever was open, while the status read below and
+        // a relock's teardown are still outstanding. From a background edge
+        // onto an open surface it is held instead, set in the same update as
+        // the line above so no frame goes uncovered, and taken down by this
+        // return's own decision: when no lock is due, or over the lock screen.
+        // An inactive edge, the lock screen and the loading frame owe no
+        // decision, and keep today's timing.
+        const returningTo = routeRef.current.name;
+        const check =
+          away != null && returningTo !== 'locked' && returningTo !== 'loading'
+            ? ++foregroundCheck.current
+            : null;
+        if (check !== null) setForegroundHold(check);
         void (async () => {
           const checkedGeneration = openingGeneration.current;
           // FAIL CLOSED. The status read is the verdict this whole branch
@@ -2175,18 +2371,35 @@ function AppContent() {
           // lock-screen tap once the Keychain answers again — the lock
           // screen's own verify re-reads it. Handled, not thrown, so the
           // task still runs to a decision instead of aborting mid-branch.
+          // A read that does not answer is a failed read, so it ends the same
+          // way and the cover never waits on it for good.
           let status: lock.LockStatus;
           try {
-            status = await lock.status();
+            status = await lockStatusWithinDeadline();
           } catch {
             await failClosedAfterStatusRejection();
+            liftForegroundCover(check);
             return;
           }
           // A relock or a new opening won while the Keychain read was in
           // flight. This answer belongs to the old generation and may neither
           // resume its transport nor navigate for it.
-          if (openingGeneration.current !== checkedGeneration) return;
+          if (openingGeneration.current !== checkedGeneration) {
+            liftForegroundCover(check);
+            return;
+          }
           const current = routeRef.current.name;
+          // AN OPEN DECOY KEEPS ITS OWN STORY. Its lock changes are never
+          // stored, so Settings keeps them in the session's copy for the rest
+          // of the session; the decision here reads that copy wherever it has
+          // a value (false and zero are values) and the stored status
+          // otherwise. Read only after the stored read above succeeded and
+          // its generation still holds, so neither the fail-closed rule nor
+          // the stale-callback rule changes, and a real session never reads
+          // the copy at all.
+          const decoyLock = session.mode === 'duress' ? session.lockUi : {};
+          const lockEnabled = decoyLock.enabled ?? status.enabled;
+          const autolockSec = decoyLock.autolockSec ?? status.autolockSec;
           // FAIL CLOSED on the clock: `away` is wall-clock arithmetic, and
           // a clock moved backwards while backgrounded makes it negative —
           // which must relock, never resume. `away == null` stays a resume
@@ -2196,15 +2409,17 @@ function AppContent() {
           // lock the app on every such edge under the default "Right away"
           // autolock.
           const mustRelock =
-            status.enabled &&
+            lockEnabled &&
             current !== 'locked' &&
             current !== 'loading' &&
             away != null &&
-            (away < 0 || away >= status.autolockSec * 1000);
+            (away < 0 || away >= autolockSec * 1000);
           if (mustRelock) {
             await relock();
+            liftForegroundCover(check);
             return;
           }
+          liftForegroundCover(check);
           // Not relocking: reopen the socket the background pause closed.
           // After the relock decision on purpose — resuming first would dial
           // a connection the relock tears down a beat later — and never for a
@@ -2254,7 +2469,7 @@ function AppContent() {
       }
     });
     return () => subscription.remove();
-  }, [failClosedAfterStatusRejection, relock]);
+  }, [failClosedAfterStatusRejection, liftForegroundCover, relock]);
 
   useEffect(() => {
     // Dev-only: lets scripts/app-verify.sh drive navigation (the same
@@ -2295,7 +2510,9 @@ function AppContent() {
 
   useEffect(() => {
     // A pending link offer landed: surface
-    // the confirm screen — but only over a HOME surface. Mid-thread,
+    // the confirm screen — but only over the Chats or Calls list, never over
+    // the Settings tab, where a person may be in the middle of a setting
+    // that a sudden confirm screen would interrupt. Mid-thread,
     // mid-call, or pre-verdict, the offer stays durably stored
     // (link_pending_offer) and the person reaches it the next time a home
     // surface is on glass (the effect below); navigation is never stolen
@@ -2354,20 +2571,27 @@ function AppContent() {
     // must not wait for a visit to Settings. Cancelled/completed notices
     // navigate nowhere — they are settled loudness, rendered where the
     // person next looks.
+    // The Settings root counts as a home surface here; a Settings section
+    // does not, because the person is working in it.
     return onRecoveryNotice(() => {
-      const name = routeRef.current.name;
-      if (name !== 'chats' && name !== 'calls') return;
+      if (homeTabOf(routeRef.current) === null) return;
+      // The read answers for the workspace that was open when the notice
+      // landed. After a relock or another opening it is dropped: a later
+      // workspace, the decoy included, never moves on another's notice.
+      const sameSession = session.captureIdentity();
+      const generation = openingGeneration.current;
       void db
         .loadRecoveryNotice()
         .then(notice => {
+          if (!sameSession() || openingGeneration.current !== generation) return;
           if (
             notice?.kind === 'requested' &&
             profileRef.current &&
-            (routeRef.current.name === 'chats' || routeRef.current.name === 'calls')
+            homeTabOf(routeRef.current) !== null
           ) {
             // UNMARKED on purpose: this roster opened ITSELF over a home
             // surface, so there is no Settings visit behind it to return
-            // to. Back goes where it always did — Settings, then Profile.
+            // to. Back goes to Settings, which is where its row lives.
             setRoute({ name: 'linkedDevices' });
           }
         })
@@ -2376,9 +2600,15 @@ function AppContent() {
   }, []);
 
   const refreshProfile = useCallback(() => {
+    // The card read belongs to the session and the workspace that started
+    // it. After a relock or another opening it describes a closed workspace,
+    // and it is dropped rather than shown on the open one's Settings card.
+    const sameSession = session.captureIdentity();
+    const generation = openingGeneration.current;
     void db
       .loadProfile()
       .then(p => {
+        if (!sameSession() || openingGeneration.current !== generation) return;
         // loadProfile builds a fresh object every call, so setting it
         // unconditionally gives the router a new profile identity on every
         // receipt and re-renders every screen. A card is written maybe once a
@@ -2390,6 +2620,13 @@ function AppContent() {
       })
       .catch(() => undefined); // db closed behind the lock screen — ignore
   }, []);
+
+  /** Set-up is on glass and making an account. Read at the moment of a Back
+   * or a swipe: the attempt starts and ends without a render here. */
+  const setUpHoldsBack = useCallback(
+    () => routeRef.current.name === 'register' && registerAttemptPendingRef.current,
+    [],
+  );
 
   /** Pop to wherever the current surface's own Back control goes, so the edge
    * swipe can never disagree with the chevron. Reports whether it navigated:
@@ -2432,6 +2669,14 @@ function AppContent() {
     ) {
       return true;
     }
+    // A confirmed delete is running: Back does nothing until it ends.
+    // Android's press is consumed rather than sent to the system, and a
+    // swipe settles back.
+    if (deletionHoldRef.current === openingGeneration.current) return !fromSwipe;
+    // Set-up is making an account: Back does nothing until that attempt
+    // ends, so the account is never made behind Welcome. Android's press is
+    // consumed and a swipe settles back.
+    if (setUpHoldsBack()) return !fromSwipe;
     if (fromSwipe && routeRef.current.name === 'settings' &&
         settingsBackHandlerRef.current?.()) {
       // Settings consumed the gesture locally (or blocked it during a write).
@@ -2439,11 +2684,24 @@ function AppContent() {
       // the still-mounted page translated off-screen.
       return false;
     }
+    // Linked devices answers the swipe the same way: a device's detail
+    // closes to the roster, and nothing moves while an unlink or a key
+    // disabling runs.
+    if (fromSwipe && routeRef.current.name === 'linkedDevices' &&
+        linkedDevicesBackHandlerRef.current?.()) {
+      return false;
+    }
+    // So does the link confirmation: while an accept or a decline runs, the
+    // swipe settles back and nothing moves.
+    if (fromSwipe && routeRef.current.name === 'linkConfirm' &&
+        linkConfirmBackHandlerRef.current?.()) {
+      return false;
+    }
     const destination = backDestination(routeRef.current);
     if (!destination) return false;
     setRoute(destination);
     return true;
-  }, []);
+  }, [setUpHoldsBack]);
 
   /**
    * A screen's own Back chevron, popped through the ONE table.
@@ -2460,6 +2718,12 @@ function AppContent() {
     const destination = backDestination(from);
     if (destination) setRoute(destination);
   }, []);
+
+  /** A tab press opens that tab at its root, except while a confirmed delete
+   * holds the screen. */
+  const selectTab = (tab: HomeTab) => {
+    if (deletionHoldRef.current !== openingGeneration.current) setRoute(homeRoute(tab));
+  };
 
   useEffect(() => {
     // ANDROID SYSTEM BACK: the hand-rolled router
@@ -2483,6 +2747,17 @@ function AppContent() {
   // deletion finishing after relock must not route around the new cover.
   const surfaceOpeningGeneration = openingGeneration.current;
   const surfaceSessionMode = session.mode;
+
+  /** Leaves `from` for `next`, for a screen's answer that can land late: only
+   * while `from` is still the route on glass, in the opening and the session
+   * that rendered it. After Back, another screen, a relock or another
+   * opening it moves nothing. The route is compared inside the update, so a
+   * change already on its way is the one that stands. */
+  const leaveIfStillShown = (from: Route, next: Route | null) => {
+    if (!next || !openingIsCurrent(surfaceOpeningGeneration) ||
+        session.mode !== surfaceSessionMode) return;
+    setRoute(current => (current === from ? next : current));
+  };
 
   const waitForLocalCallRefusal = async (current: () => boolean) => {
     await new Promise<void>(resolve => setTimeout(resolve, LOCAL_CALL_REFUSAL_DELAY_MS));
@@ -2537,54 +2812,36 @@ function AppContent() {
   // routes; wide mounts them in the list pane beside an open detail. One
   // element, one set of props — the pane's list cannot drift from the
   // phone's.
-  const chatListSurface =
-    profile &&
-    (namingStep ? (
-      // The naming moment stands where the list will: the same slot
-      // in both projections, so a wide window asks in the list pane.
-      <NamingScreen
-        profile={profile}
-        onDone={saved => {
-          if (saved) setProfile(saved);
-          setNamingPending(false);
-        }}
-      />
-    ) : (
-      <ChatListScreen
-        profile={profile}
-        selectedPeerId={selectedPeerId}
-        onOpenChat={peerId => setRoute({ name: 'thread', peerId })}
-        onOpenProfile={() => setRoute({ name: 'profile', from: 'chats' })}
-        onStartChat={() => setRoute({ name: 'newChat' })}
-        onStartRoom={() => setRoute({ name: 'newRoom' })}
-        // The App Lock nudge's "Open Settings": the lock
-        // lives on the Settings surface, so that is where the door goes —
-        // and `from` is what brings the person back HERE afterwards.
-        onOpenAppLock={() => setRoute({ name: 'settings', from: 'chats', section: 'privacy' })}
-        // The Field Mode line under the title, and the seventh
-        // push site. A setting somebody turned on before walking somewhere
-        // and then cannot find is a setting they are carrying blind, so the
-        // line that names it is also the way back to it. Same destination
-        // and same `from` as the nudge above — one screen, two doors, one
-        // way out — and the line renders its words either way: absent this
-        // prop the screen deliberately offers no control, which is the
-        // LockNudge's rule that nothing may promise a route it was not given.
-        onOpenSettings={() => setRoute({ name: 'settings', from: 'chats' })}
-        // The one-time notice about what earlier versions left with AI
-        // agents opens the Settings section that undoes it.
-        onOpenLegacyAgents={() =>
-          setRoute({ name: 'settings', from: 'chats', section: 'agents' })
-        }
-        deletionRefusedForMachines={deletionRefusedForMachines}
-      />
-    ));
+  const chatListSurface = profile && (
+    <ChatListScreen
+      profile={profile}
+      selectedPeerId={selectedPeerId}
+      onOpenChat={peerId => setRoute({ name: 'thread', peerId })}
+      onOpenProfile={() => setRoute({ name: 'profile', from: 'chats' })}
+      onStartChat={() => setRoute({ name: 'newChat' })}
+      // The App Lock nudge's "Open Settings": the lock
+      // lives on the Settings surface, so that is where the door goes —
+      // and `from` is what brings the person back HERE afterwards.
+      onOpenAppLock={() => setRoute({ name: 'settings', from: 'chats', section: 'privacy' })}
+      // The Field Mode line under the title, and the seventh
+      // push site. A setting somebody turned on before walking somewhere
+      // and then cannot find is a setting they are carrying blind, so the
+      // line that names it is also the way back to it. Same destination
+      // and same `from` as the nudge above — one screen, two doors, one
+      // way out — and the line renders its words either way: absent this
+      // prop the screen deliberately offers no control, which is the
+      // LockNudge's rule that nothing may promise a route it was not given.
+      onOpenSettings={() => setRoute({ name: 'settings', from: 'chats' })}
+      // The one-time notice about what earlier versions left with AI
+      // agents opens the Settings section that undoes it.
+      onOpenLegacyAgents={() =>
+        setRoute({ name: 'settings', from: 'chats', section: 'agents' })
+      }
+      deletionRefusedForMachines={deletionRefusedForMachines}
+    />
+  );
   const callsSurface = profile && (
     <CallsScreen
-      // The shared home header's profile door: the same disc, in the same
-      // corner, as the Chats tab above — the screen renders it only when
-      // BOTH are given, and nothing gave them.
-      profile={profile}
-      onOpenProfile={() => setRoute({ name: 'profile', from: 'calls' })}
       onOpenChat={peerId => setRoute({ name: 'thread', peerId, from: 'calls' })}
       onCall={async (peerId, kind) => {
         const ownsAttempt = captureOutgoingCallAttempt();
@@ -2613,6 +2870,111 @@ function AppContent() {
     />
   );
 
+  // The Settings tab, built once like the two lists above: compact renders
+  // it as the settings route; wide renders its root in the list pane and an
+  // open section in the detail pane. It has no Back of its own at the root —
+  // it is a tab — and each section's Back returns to that root.
+  const settingsRoute = route.name === 'settings' ? route : null;
+  /** A Settings row's way to another screen, refused while a confirmed
+   * delete holds the screen. */
+  const settingsGo = (next: React.SetStateAction<Route>) => {
+    if (deletionHoldRef.current !== openingGeneration.current) setRoute(next);
+  };
+  /** Lift the hold a confirmed delete put on the screen, if it is that
+   * delete's: it ended, one way or the other. */
+  const releaseDeletionHold = (generation: number) => {
+    if (deletionHoldRef.current !== generation) return;
+    deletionHoldRef.current = null;
+    setDeletionHold(null);
+  };
+  const settingsSurface = (
+    <SettingsScreen
+      backHandlerRef={settingsBackHandlerRef}
+      initialSection={settingsRoute?.section}
+      onSectionChange={section => settingsGo(current =>
+        current.name === 'settings'
+          ? { ...current, section: section ?? undefined }
+          // On a wide window the Settings root stays in the list pane beside
+          // the profile or a screen it opened: choosing a section there opens
+          // the section in its place, so the route and the visible section
+          // never disagree.
+          : section && ((current.name === 'profile' && current.from === 'settings') ||
+              SETTINGS_PAGES.has(current.name))
+            ? { name: 'settings', section }
+            : current,
+      )}
+      // The card at the top of the root: the person's own profile, read
+      // from the visible workspace like everything else on this screen.
+      profile={profile}
+      onOpenProfile={() => settingsGo({ name: 'profile', from: 'settings' })}
+      // Each row hands the sub-screen the origin THIS surface was
+      // entered with, so the way out is the way in however deep it goes.
+      onOpenLinkedDevices={() =>
+        settingsGo({ name: 'linkedDevices', from: settingsRoute?.from })
+      }
+      onOpenAccountEmail={() =>
+        settingsGo({ name: 'accountEmail', from: settingsRoute?.from })
+      }
+      onOpenAccountUsername={() =>
+        settingsGo({ name: 'accountUsername', from: settingsRoute?.from })
+      }
+      // DELETE ACCOUNT, the last row of Account. From the moment its request
+      // goes out the screen is held, in either session alike: no Back, tab
+      // or row moves it until the request ends.
+      onDeletionRunning={running => {
+        if (!running) {
+          releaseDeletionHold(surfaceOpeningGeneration);
+        } else if (openingIsCurrent(surfaceOpeningGeneration) &&
+            session.mode === surfaceSessionMode) {
+          deletionHoldRef.current = surfaceOpeningGeneration;
+          setDeletionHold(surfaceOpeningGeneration);
+        }
+      }}
+      // Its completion is accepted in the opening and the session that
+      // rendered it, wherever the route is by then, and ends on Welcome. A
+      // delete finishing after a relock or an unlock must not route around
+      // whatever stands there now.
+      onSignedOut={() => {
+        releaseDeletionHold(surfaceOpeningGeneration);
+        if (!openingIsCurrent(surfaceOpeningGeneration) ||
+            session.mode !== surfaceSessionMode) return;
+        session.advanceEpoch();
+        setRecoveryIntent(false);
+        setDeletionCover(null);
+        setProfile(null);
+        setRoute({ name: 'landing' });
+      }}
+      // Wherever the person is by then: a stored request must not stay
+      // armed behind an open session.
+      onDeletionPending={cause => {
+        releaseDeletionHold(surfaceOpeningGeneration);
+        if (!openingIsCurrent(surfaceOpeningGeneration) ||
+            session.mode !== surfaceSessionMode || session.mode !== 'real') return;
+        void holdDeletionCover(deletionCoverAfter(cause), surfaceOpeningGeneration);
+      }}
+      // LOCK NOW. The row is `relock()` and nothing else:
+      // the same teardown a background auto-lock takes — the call
+      // ended through its own terminal funnel, messaging stopped, the
+      // db closed, the workspace pointer put back — so this door adds
+      // no second state machine and no new native call, and a coerced
+      // tap locks the decoy exactly as a real one locks the real
+      // workspace. Voided rather than awaited because the row is a
+      // verb, not a form: `relock` swallows what it can and ends at
+      // `setRoute({ name: 'locked' })` regardless, and there is no
+      // failure a person on the way out could act on.
+      onLockNow={() => void relock()}
+    />
+  );
+  // The same Settings for the wide list pane, showing its root only: a
+  // section chosen there opens in the detail pane beside it, through the
+  // route, as the element above. It neither follows the open section nor
+  // answers the swipe, which the detail pane's Settings does.
+  const settingsRootSurface = React.cloneElement(settingsSurface, {
+    rootOnly: true,
+    initialSection: undefined,
+    backHandlerRef: undefined,
+  });
+
   // The routed surface, one switch shared by BOTH projections: compact
   // renders it as the whole window; wide renders it as the detail pane. The
   // blocks below are the original compact tree, byte for byte — extracting
@@ -2630,10 +2992,10 @@ function AppContent() {
           <View style={styles.loading}>
             {/* This frame owns the whole of initDb + loadProfile +
                 messaging.start on a cold launch. The launch storyboard is a
-                bare paper field, so the mark ARRIVES here — solid bar, a
-                beat, the reply — rather than blinking out and back. Never a
-                spinner; Reduce Motion renders it settled. The wrapper gives
-                VoiceOver the name the mark only shapes. */}
+                bare paper field, so the mark ARRIVES here — the outlined
+                bubble, a beat, the filled reply — rather than blinking out
+                and back. Never a spinner; Reduce Motion renders it settled.
+                The wrapper gives VoiceOver the name the mark only shapes. */}
             <View
               accessible
               accessibilityRole="header"
@@ -2689,44 +3051,11 @@ function AppContent() {
 
         {route.name === 'landing' && (
           <LandingScreen
-            // CHECK POINT 1: before registration BEGINS, not after.
-            // A build the server will not talk to must not create an
-            // account it cannot then use — and this is the one check point
-            // that runs with no profile on the phone at all. The route
-            // still changes on a failed check: unknown allows.
-            //
-            // AND IT NAVIGATES ONLY IF THE SCREEN IT WAS PRESSED ON IS
-            // STILL THERE. This continuation can resolve seconds later, and
-            // a relock in that window leaves the app on the lock screen:
-            // an unguarded `setRoute` then dismissed the lock without any
-            // unlock, which is the fail-closed invariant the foreground
-            // branch pins for itself a few hundred lines up. The generation
-            // is the same fence that branch uses; the route check catches
-            // the ordinary case of someone navigating away meanwhile.
-            // A check in flight, said on the button itself. The busy state is
-            // cleared in a `finally` rather than on the navigating arm: every
-            // early return above is a case where this screen STAYS, and a flag
-            // left set there is a permanently dead door.
+            // CHECK POINT 1, through the one guarded way into registration
+            // (`enterRegistration`). A check in flight is said on the button
+            // itself.
             checkingUpdate={checkingUpdate}
-            onGetStarted={() => {
-              const generation = openingGeneration.current;
-              setCheckingUpdate(true);
-              void (async () => {
-                try {
-                  const gate = await checkForUpdate('getStarted');
-                  if (openingGeneration.current !== generation) return;
-                  if (routeRef.current.name !== 'landing') return;
-                  if (gate === 'blocked') setUpdateRecheck('idle');
-                  setRoute(
-                    gate === 'blocked'
-                      ? { name: 'updateRequired' }
-                      : { name: 'register' },
-                  );
-                } finally {
-                  setCheckingUpdate(false);
-                }
-              })();
-            }}
+            onGetStarted={() => enterRegistration('landing')}
             // Recovery has its own entry and screen so registration
             // stays identifier-free, structurally.
             onRecover={() => setRoute({ name: 'recover', from: 'landing' })}
@@ -2736,13 +3065,32 @@ function AppContent() {
         {route.name === 'register' && (
           <RegisterScreen
             onBack={() => setRoute({ name: 'landing' })}
-            onRegistered={p => {
+            // Read by Back and the edge swipe, which do nothing while it is
+            // true, as the screen's own chevron does.
+            attemptPendingRef={registerAttemptPendingRef}
+            // The same check again at the moment of creation, for this visit
+            // only: a floor raised while set-up was open creates nothing.
+            checkForUpdate={async () => {
+              const generation = openingGeneration.current;
+              const visit = routeRef.current;
+              const gate = await checkForUpdate('getStarted');
+              if (gate !== 'blocked') return true;
+              if (openingGeneration.current === generation && routeRef.current === visit) {
+                setUpdateRecheck('idle');
+                setRoute({ name: 'updateRequired' });
+              }
+              return false;
+            }}
+            // Called the moment the account exists, before its name and
+            // photo are saved: calls get ready now, and Chats opens once
+            // `settled` hands back the profile as the set-up step left it.
+            onRegistered={(p, settled) => {
               if (!openingIsCurrent(surfaceOpeningGeneration) ||
                   session.mode !== surfaceSessionMode || routeRef.current.name !== 'register') return;
+              // This visit of the set-up screen: a later visit is a new route
+              // object, so a completion can tell it from its own.
+              const visit = routeRef.current;
               setProfile(p);
-              // Arm the naming moment: the chat list asks "What should
-              // people call you?" before it shows anything else.
-              setNamingPending(true);
               // The auth token exists only now. `startCalling` already tried
               // to register this device's push tokens and gave up because
               // there was nothing to authenticate with — and it runs once per
@@ -2776,13 +3124,19 @@ function AppContent() {
                   // A registration entered THROUGH the recovery door: return there — the identity is
                   // made, and the email step was deliberately never part
                   // of registration itself.
-                  .finally(() =>
+                  .finally(async () => {
+                    const saved = await settled;
+                    // Only into the screen that asked: a relock, another
+                    // workspace or a later visit owns whatever is shown now.
+                    if (!openingIsCurrent(surfaceOpeningGeneration) ||
+                        session.mode !== surfaceSessionMode || routeRef.current !== visit) return;
+                    setProfile(saved);
                     setRoute(
                       recoveryIntent()
                         ? { name: 'recover', from: 'chats' }
                         : { name: 'chats' },
-                    ),
-                  );
+                    );
+                  });
               })().catch(() => undefined);
             }}
           />
@@ -2797,7 +3151,11 @@ function AppContent() {
           <StartChatScreen
             profile={profile}
             onBack={() => setRoute({ name: 'chats' })}
-            onOpenChat={peerId => setRoute({ name: 'thread', peerId })}
+            // Its reads can answer late. The screen drops an answer once it
+            // has gone; this drops one that lands after Back, a later visit
+            // or a relock has been asked for but before the screen has gone.
+            onOpenChat={peerId => leaveIfStillShown(route, { name: 'thread', peerId })}
+            onStartRoom={() => setRoute({ name: 'newRoom' })}
             onOpenAccountEmail={draft =>
               setRoute({ name: 'accountEmail', via: 'newChat', draft })
             }
@@ -2814,18 +3172,23 @@ function AppContent() {
           <DiscoveryScreen
             onOpenAccountEmail={() => setRoute({ name: 'accountEmail', from: 'chats' })}
             onBack={() => setRoute({ name: 'newChat' })}
-            onOpenChat={chatId => setRoute({ name: 'thread', peerId: chatId })}
+            // Only for the visit that asked: its write can answer after Back,
+            // another screen or a relock.
+            onOpenChat={chatId => leaveIfStillShown(route, { name: 'thread', peerId: chatId })}
           />
         )}
 
         {route.name === 'newRoom' && profile && (
           <GroupCreateScreen
             profile={profile}
-            onBack={() => setRoute({ name: 'chats' })}
+            // New chat's row opens it, so its Back returns there: the same
+            // table the edge swipe and Android's Back read.
+            onBack={() => popRoute(route)}
             // A room's conversation is a chats row whose peerId is the room
             // ULID, so the thread route carries it as any
-            // peerId.
-            onOpenRoom={groupId => setRoute({ name: 'thread', peerId: groupId })}
+            // peerId. Opened only for the visit that created it: a create
+            // can answer after Back, another screen or a relock.
+            onOpenRoom={groupId => leaveIfStillShown(route, { name: 'thread', peerId: groupId })}
           />
         )}
 
@@ -2878,62 +3241,17 @@ function AppContent() {
             // hardware back read: a hard-coded destination here is
             // how the three of them came to disagree.
             onBack={() => popRoute(route)}
-            onProfileChanged={p => setProfile(p)}
-            onOpenSettings={() => setRoute({ name: 'settings', from: 'profile' })}
-            onSignedOut={() => {
-              if (!openingIsCurrent(surfaceOpeningGeneration) ||
-                  session.mode !== surfaceSessionMode || routeRef.current.name !== 'profile') return;
-              session.advanceEpoch();
-              setRecoveryIntent(false);
-              setDeletionCover(null);
-              setProfile(null);
-              setRoute({ name: 'landing' });
-            }}
-            // Wherever the person is by then: a stored request must not stay
-            // armed behind an open session.
-            onDeletionPending={cause => {
-              if (!openingIsCurrent(surfaceOpeningGeneration) ||
-                  session.mode !== surfaceSessionMode || session.mode !== 'real') return;
-              void holdDeletionCover(deletionCoverAfter(cause), surfaceOpeningGeneration);
+            // A save answers late. It is taken only in the opening and the
+            // session that rendered it: after a relock it is another
+            // workspace's card.
+            onProfileChanged={p => {
+              if (openingIsCurrent(surfaceOpeningGeneration) &&
+                  session.mode === surfaceSessionMode) setProfile(p);
             }}
           />
         )}
 
-        {route.name === 'settings' && (
-          <SettingsScreen
-            backHandlerRef={settingsBackHandlerRef}
-            initialSection={route.section}
-            onSectionChange={section => setRoute(current =>
-              current.name === 'settings'
-                ? { ...current, section: section ?? undefined }
-                : current,
-            )}
-            // Same table, same reason: Settings is reached from two doors.
-            onBack={() => popRoute(route)}
-            // Each row hands the sub-screen the origin THIS surface was
-            // entered with, so the way out is the way in however deep it goes.
-            onOpenLinkedDevices={() =>
-              setRoute({ name: 'linkedDevices', from: route.from })
-            }
-            onOpenAccountEmail={() =>
-              setRoute({ name: 'accountEmail', from: route.from })
-            }
-            onOpenAccountUsername={() =>
-              setRoute({ name: 'accountUsername', from: route.from })
-            }
-            // LOCK NOW. The row is `relock()` and nothing else:
-            // the same teardown a background auto-lock takes — the call
-            // ended through its own terminal funnel, messaging stopped, the
-            // db closed, the workspace pointer put back — so this door adds
-            // no second state machine and no new native call, and a coerced
-            // tap locks the decoy exactly as a real one locks the real
-            // workspace. Voided rather than awaited because the row is a
-            // verb, not a form: `relock` swallows what it can and ends at
-            // `setRoute({ name: 'locked' })` regardless, and there is no
-            // failure a person on the way out could act on.
-            onLockNow={() => void relock()}
-          />
-        )}
+        {route.name === 'settings' && settingsSurface}
 
         {/* Device linking. The routes, screens, and back mapping were
             already in place, so the Settings entry above is exactly the one
@@ -2942,6 +3260,7 @@ function AppContent() {
         {route.name === 'linkedDevices' && profile && (
           <LinkedDevicesScreen
             profile={profile}
+            backHandlerRef={linkedDevicesBackHandlerRef}
             onBack={() => popRoute(route)}
             onLinkNew={() => setRoute({ name: 'linkDevice', from: route.from })}
           />
@@ -2958,7 +3277,11 @@ function AppContent() {
         {route.name === 'linkConfirm' && profile && (
           <LinkConfirmScreen
             profile={profile}
-            onClose={() => setRoute({ name: 'chats' })}
+            backHandlerRef={linkConfirmBackHandlerRef}
+            // Closes to the home tab it arrived over, as Back does, and only
+            // while this confirmation is still on glass: "They don't match"
+            // closes when its decline answers, which can be after a relock.
+            onClose={() => leaveIfStillShown(route, backDestination(route))}
           />
         )}
 
@@ -2998,17 +3321,18 @@ function AppContent() {
         {route.name === 'recover' && (
           <RecoveryScreen
             profile={profile}
-            onBack={() =>
+            onBack={() => {
+              // Leaving recovery ends it: a later set-up is an ordinary one.
+              setRecoveryIntent(false);
               setRoute(
                 route.from === 'chats' && profile
                   ? { name: 'chats' }
                   : { name: 'landing' },
-              )
-            }
-            onCreateIdentity={() => {
-              setRecoveryIntent(true);
-              setRoute({ name: 'register' });
+              );
             }}
+            // Through the same update check as Welcome's "Get started".
+            onCreateIdentity={() => enterRegistration('recover')}
+            checkingUpdate={checkingUpdate}
             onDone={() => {
               setRecoveryIntent(false);
               setRoute({ name: 'chats' });
@@ -3051,9 +3375,11 @@ function AppContent() {
                 via: { name: 'groupProfile', groupId: route.groupId },
               })
             }
-            // Both deletes land here: the thread behind this screen is gone,
-            // so back must not walk into it.
-            onRoomGone={() => setRoute({ name: 'chats' })}
+            // Both deletes and the leave land here: the thread behind this
+            // screen is gone, so back must not walk into it. They answer late,
+            // so only while this profile is still the one shown: after Back,
+            // another screen or a relock they move nothing.
+            onRoomGone={() => leaveIfStillShown(route, { name: 'chats' })}
           />
         )}
 
@@ -3091,6 +3417,27 @@ function AppContent() {
           : ['top', 'bottom', 'left', 'right']
       }
     >
+      {/* The tab bar's ground goes on under it to the screen's bottom edge:
+          the bottom inset beneath the rail is the bar's, not the page's.
+          Placed first, in the safe area's own padding, so everything else
+          draws over it; across the window in compact, under the list pane
+          in the wide projection. */}
+      {(projected || (rootTab && profile)) && rootInsets.bottom > 0 ? (
+        <View
+          testID="tab-bar-ground"
+          pointerEvents="none"
+          style={{
+            position: 'absolute',
+            left: 0,
+            bottom: 0,
+            height: rootInsets.bottom,
+            backgroundColor: t.color.barGround,
+            ...(projected
+              ? { width: rootInsets.left + listPaneWidth }
+              : { right: 0 }),
+          }}
+        />
+      ) : null}
       {projected ? (
         /* THE WIDE PROJECTION: list pane beside
            detail pane — the same route state a phone renders as one
@@ -3098,7 +3445,8 @@ function AppContent() {
            sheet) is full-WINDOW on every projection: a call or a cover
            over half a window would be a lie about what is on glass. */
         <View style={styles.panes}>
-          {/* The LIST pane: the chats/calls list with the TabBar as its own
+          {/* The LIST pane: the chats or calls list, or the Settings tab,
+              with the TabBar as its own
               rail — pane chrome now, not window chrome — sized to the
               designed bounds and claimed as a pane so its screens size
               against the pane, never the window. */}
@@ -3114,18 +3462,24 @@ function AppContent() {
             ]}
           >
             <PaneWidthProvider width={listPaneWidth}>
-              {listTab === 'calls' ? callsSurface : chatListSurface}
-              <TabBar
-                active={listTab}
-                onSelect={tab => setRoute(tab === 'calls' ? { name: 'calls' } : { name: 'chats' })}
+              {listTab === 'calls'
+                ? callsSurface
+                : listTab === 'settings'
+                  ? settingsRootSurface
+                  : chatListSurface}
+              <HomeTabs
+                tab={listTab}
+                onTab={selectTab}
               />
             </PaneWidthProvider>
           </View>
           {/* The DETAIL pane: the routed surface, or the QuietRoom-seeded
               empty detail when the route IS a home list. Back state is
               untouched — backDestination/DEPTH survive and are re-read as
-              "which pane pops": a destination of chats/calls closes this
-              pane to empty; anything deeper moves within it. */}
+              "which pane pops": a destination of a home tab closes this
+              pane to empty; anything deeper moves within it. Beside the
+              Settings root with no section open the empty detail is plain
+              ground: its sentence is about choosing a chat. */}
           <View testID="detail-pane" style={styles.detailPane}>
             <PaneWidthProvider
               width={Math.max(0, paneAreaWidth - listPaneWidth)}
@@ -3144,7 +3498,19 @@ function AppContent() {
                 onGoBack={() => goBack(true)}
                 reduceMotion={reduceMotion}
               >
-                {detailOpen ? routeSurface : <EmptyDetail profile={profile} />}
+                {detailOpen ? (
+                  routeSurface
+                ) : listTab === 'settings' ? (
+                  <View
+                    testID="settings-empty-detail"
+                    style={[
+                      styles.container,
+                      { backgroundColor: t.color.paperGround },
+                    ]}
+                  />
+                ) : (
+                  <EmptyDetail profile={profile} />
+                )}
               </RouteTransition>
             </PaneWidthProvider>
           </View>
@@ -3158,25 +3524,54 @@ function AppContent() {
             // photoViewer pops (hardware back, its own close control) but does
             // not SWIPE: the crossfade has no horizontal movement to drag.
             canGoBack={route.name !== 'photoViewer' && backDestination(route) !== null}
+            backRefused={setUpHoldsBack}
             onGoBack={() => goBack(true)}
             reduceMotion={reduceMotion}
           >
             {routeSurface}
           </RouteTransition>
           {/* OUTSIDE the transition, deliberately: the rail is chrome shared by
-              both home surfaces, and inside it would fade and slide on every tab
-              switch as though it were content. */}
-          {(route.name === 'chats' || route.name === 'calls') &&
-            profile &&
-            // No rail under the naming moment: a first-run question with
-            // tabs beneath it reads as a place to wander off from.
-            !namingStep && (
-            <TabBar
-              active={route.name}
-              onSelect={tab => setRoute(tab === 'calls' ? { name: 'calls' } : { name: 'chats' })}
+              the home surfaces, and inside it would fade and slide on every tab
+              switch as though it were content. On the Settings tab it shows
+              at the root only: a section is a page pushed inside Settings,
+              with its own Back. */}
+          {rootTab && profile && (
+            <HomeTabs
+              tab={rootTab}
+              onTab={selectTab}
             />
           )}
         </>
+      )}
+      {/* A confirmed delete is running: one cover over both panes and the
+          rail, in either session, until its request ends, so nothing moves
+          the screen out from under it. Below the call surfaces, which stay
+          answerable, and below the capture cover and the app-switcher sheet.
+          Shown only in the opening that started it: a relock lifts it. */}
+      {deletionHold === surfaceOpeningGeneration && (
+        <View
+          testID="account-deletion-running"
+          accessible
+          accessibilityViewIsModal
+          accessibilityLabel={COPY_DELETION.running}
+          accessibilityState={{ busy: true }}
+          style={[
+            StyleSheet.absoluteFill,
+            styles.cover,
+            { backgroundColor: t.color.paperGround },
+          ]}
+        >
+          <CoverBrand />
+          <Text
+            style={[
+              t.type.compactBody,
+              styles.captureCoverLine,
+              { color: t.color.inkMuted },
+            ]}
+          >
+            {COPY_DELETION.running}
+          </Text>
+        </View>
       )}
       {/* Calls are SIBLINGS of the router, not routes: a call must survive
           navigating to another chat.
@@ -3393,7 +3788,7 @@ function AppContent() {
           testID={deletionPending ? 'account-deletion-pending' : 'account-gone'}
           accessibilityViewIsModal
           accessibilityLabel={deletionPending ? deletionTitle :
-            `Tacendum. ${COPY_GONE.title}. ${COPY_GONE.line}`}
+            `Tacendum. ${goneTitle}. ${goneLine}`}
           style={[
             StyleSheet.absoluteFill,
             styles.cover,
@@ -3409,8 +3804,7 @@ function AppContent() {
               { color: t.color.inkStrong },
             ]}
           >
-            {deletionPending ? deletionTitle : identityMissing
-              ? 'This device has lost its identity' : COPY_GONE.title}
+            {deletionPending ? deletionTitle : goneTitle}
           </Text>
           <Text
             style={[
@@ -3420,12 +3814,10 @@ function AppContent() {
             ]}
           >
             {freshStartConfirm
-              ? 'Starting fresh does not confirm server deletion. The old account may still exist. It permanently erases the rooms and credentials on this device. Your next setup gets a new Tacendum ID. Other linked devices keep their accounts.'
+              ? 'Starting fresh does not confirm server deletion. The old account may still exist. It permanently erases the chats and credentials on this device. Your next setup gets a new Tacendum ID. Other linked devices keep their accounts.'
               : deletionPending
                 ? deletionLine
-                : identityMissing
-                  ? 'The private identity key is no longer on this device, so these credentials cannot restore it. You can start fresh, then recover a linked account if one is available.'
-                  : COPY_GONE.line}
+                : goneLine}
           </Text>
           {deletionUnfinished?.waitSeconds != null && !freshStartConfirm && (
             <Text
@@ -3529,8 +3921,9 @@ function AppContent() {
         </View>
       )}
       {/* App-switcher snapshot cover: whenever the app is not active, an
-          opaque paper sheet hides every surface. */}
-      {!appActive && (
+          opaque paper sheet hides every surface. It stays up on the return
+          until the lock decision for that return has been carried out. */}
+      {(!appActive || foregroundHold !== null) && (
         <View
           testID="privacy-overlay"
           accessible
@@ -3552,6 +3945,33 @@ function AppContent() {
       )}
     </SafeAreaView>
   );
+}
+
+/** The tab whose ROOT this route is, or null. The Settings root is the
+ * settings route with no section open; a section is a page inside it. */
+function homeTabOf(route: Route): HomeTab | null {
+  switch (route.name) {
+    case 'chats':
+      return 'chats';
+    case 'calls':
+      return 'calls';
+    case 'settings':
+      return route.section ? null : 'settings';
+    default:
+      return null;
+  }
+}
+
+/** Where selecting a tab goes: each tab opens at its root. */
+function homeRoute(tab: HomeTab): Route {
+  switch (tab) {
+    case 'calls':
+      return { name: 'calls' };
+    case 'settings':
+      return { name: 'settings' };
+    default:
+      return { name: 'chats' };
+  }
 }
 
 /** Identity of the current surface — a change drives the route transition. */
@@ -3583,17 +4003,21 @@ const DEPTH: Record<Route['name'], number> = {
   chats: 1,
   // A sibling of chats, not a descent: switching tabs slides neither way.
   calls: 1,
+  // The third tab, for the same reason. Its sections are pages inside the
+  // one surface, so they do not change this number.
+  settings: 1,
   newChat: 2,
-  newRoom: 2,
+  // New group opens from New chat, so it sits below it.
+  newRoom: 3,
   thread: 2,
   profile: 2,
-  settings: 3,
   peerProfile: 3,
   groupProfile: 3,
   photoViewer: 3,
-  // Device linking: the roster sits under settings; the scan side
-  // under the roster. The confirm surface arrives OVER a home surface (a
-  // notice navigates to it), so it sits at thread depth.
+  // Device linking: the roster sits under settings (deeper than a
+  // settings section would be, so leaving it reads as a return); the scan
+  // side under the roster. The confirm surface arrives OVER a home surface
+  // (a notice navigates to it), so it sits at thread depth.
   linkedDevices: 4,
   linkDevice: 5,
   linkConfirm: 2,
@@ -3643,27 +4067,34 @@ export function backDestination(route: Route): Route | null {
     case 'newChat':
       return { name: 'chats' };
     case 'newRoom':
-      return { name: 'chats' };
+      // New group is a row of New chat, so Back returns there.
+      return { name: 'newChat' };
     case 'thread':
       // A thread respects its origin: opened from the Calls tab, its chevron
       // reads route.from and goes back to calls — back agrees.
       return route.from === 'calls' ? { name: 'calls' } : { name: 'chats' };
     case 'profile':
-      // The Calls tab has its own profile door: opened there,
-      // Back returns there. Unmarked doors are the chat list's, as they
-      // always were.
+      // Opened from the card at the top of Settings, Back returns to the
+      // Settings root. The home lists' own doors return to their list;
+      // unmarked doors are the chat list's, as they always were.
+      if (route.from === 'settings') return { name: 'settings' };
       return route.from === 'calls' ? { name: 'calls' } : { name: 'chats' };
     case 'settings':
+      // A section returns to the Settings root, however Settings was
+      // entered: the root is a tab, with the rail under it to go anywhere
+      // else. The root itself is a home tab, so it yields like Chats and
+      // Calls — Android's Back then leaves the app, as it does on those.
+      // Old AI connections is the last row of Privacy and security, so it
+      // returns there, as the screen's own Back does.
+      if (route.section === 'agents') {
+        return { name: 'settings', from: route.from, section: 'privacy' };
+      }
       if (route.section) return { name: 'settings', from: route.from };
-      // Reached through Profile, Back is Profile. Reached through the chat
-      // list's App Lock nudge, Back is the chat list — a first-run nudge
-      // must not leave a person somewhere they never asked to go.
-      return route.from === 'chats' ? { name: 'chats' } : { name: 'profile' };
+      return null;
     case 'linkedDevices':
-      // Settings' own origin rides back out with it: a roster opened from
-      // the App Lock nudge's Settings pops to a Settings that still knows
-      // it came from the chat list.
-      return { name: 'settings', from: route.from, section: 'account' };
+      // Its row is on the Settings root, so Back returns to that root, with
+      // Settings' own origin riding back out with it.
+      return { name: 'settings', from: route.from };
     case 'linkDevice':
       return { name: 'linkedDevices', from: route.from };
     case 'linkConfirm':
@@ -3742,6 +4173,7 @@ function RouteTransition({
   depth,
   crossfade,
   canGoBack,
+  backRefused,
   onGoBack,
   reduceMotion,
   children,
@@ -3750,6 +4182,9 @@ function RouteTransition({
   depth: number;
   crossfade: boolean;
   canGoBack: boolean;
+  /** Read when a swipe would start: true while the surface refuses Back for
+   * a reason that changes without a render here, so no swipe starts. */
+  backRefused?: () => boolean;
   /** Returns false if there was nothing to pop, so the drag can settle back. */
   onGoBack: () => boolean;
   reduceMotion: boolean;
@@ -3766,8 +4201,8 @@ function RouteTransition({
 
   /** The responder is built once; everything it needs to read at touch time
    * lives here so a re-render never has to rebuild it. */
-  const live = useRef({ canGoBack, onGoBack, reduceMotion, width, height });
-  live.current = { canGoBack, onGoBack, reduceMotion, width, height };
+  const live = useRef({ canGoBack, backRefused, onGoBack, reduceMotion, width, height });
+  live.current = { canGoBack, backRefused, onGoBack, reduceMotion, width, height };
 
   // A layout effect, not an effect: the reset below has to land in the same
   // commit as the new children. Run after the commit, a slow frame presents
@@ -3830,7 +4265,7 @@ function RouteTransition({
       // and every vertical scroll reaches the screen untouched.
       onMoveShouldSetPanResponder: (e, g) => {
         const s = live.current;
-        if (!s.canGoBack) return false;
+        if (!s.canGoBack || s.backRefused?.()) return false;
         // pageX - dx is where the finger landed.
         if (e.nativeEvent.pageX - g.dx > EDGE_WIDTH) return false;
         if (g.dx <= 8) return false;
@@ -3892,6 +4327,64 @@ function RouteTransition({
       )}
     </Animated.View>
   );
+}
+
+/**
+ * The home rail, with the Chats tab's count: how many chats hold unread
+ * messages in the workspace that is open.
+ *
+ * The count is read with `db.unreadCounts`, the one query the chat list's
+ * own unread marks come from (and the icon badge), against whichever
+ * workspace is open — the decoy in a duress session — on the same coalesced
+ * notify window the chat list refreshes on. It is read only while the rail
+ * is on glass: mounted with the rail, so it starts at nothing on every
+ * opening and a relock, which takes the rail away, takes the count with it.
+ * Nothing is sent anywhere, and it is the same read on the same schedule
+ * in both workspaces. A read that fails leaves the last count standing, the
+ * posture of the chat list's marks beside it, so the two cannot disagree.
+ */
+function HomeTabs({
+  tab,
+  onTab,
+}: {
+  tab: HomeTab;
+  onTab: (tab: HomeTab) => void;
+}) {
+  const [unreadChats, setUnreadChats] = useState(0);
+  /** Only the newest read may land, and none after the rail has gone. */
+  const readSeq = useRef(0);
+  useEffect(() => {
+    return () => {
+      readSeq.current += 1;
+    };
+  }, []);
+  const refresh = useCallback(() => {
+    const seq = ++readSeq.current;
+    void db.unreadCounts().then(
+      counts => {
+        if (seq !== readSeq.current) return;
+        setUnreadChats(Object.values(counts).filter(n => n > 0).length);
+      },
+      () => undefined,
+    );
+  }, []);
+  useCoalescedSubscribe(refresh);
+  // A written read mark asks for the counts again; the rail answers too, so
+  // the count follows a read with no chat list mounted (Calls or Settings in
+  // the list pane of a wide window).
+  useEffect(() => ChatListScreen.subscribeRead(refresh), [refresh]);
+  // The chat list hands over each read of the same counts as it draws them,
+  // so Mark unread and a delete move this number in the same moment; an
+  // older read of this rail's own can no longer land over it.
+  useEffect(
+    () =>
+      ChatListScreen.subscribeUnread(counts => {
+        readSeq.current += 1;
+        setUnreadChats(Object.values(counts).filter(n => n > 0).length);
+      }),
+    [],
+  );
+  return <TabBar active={tab} onSelect={onTab} unreadChats={unreadChats} />;
 }
 
 /** 80ms: long enough to coalesce a draining backlog, short enough that a card

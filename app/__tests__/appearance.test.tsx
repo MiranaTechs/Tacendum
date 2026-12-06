@@ -1,8 +1,8 @@
 /**
  * The dark option: choosing an appearance re-renders every token consumer
  * through the theme context, and the choice notifies subscribers so App can
- * flip the provider. The default without any choice or provider is light —
- * the palette the app has always had.
+ * flip the provider. With nothing stored the choice is the phone's setting;
+ * a component with no provider above it draws the light palette.
  */
 
 import React from 'react';
@@ -25,8 +25,8 @@ afterEach(() => {
   setAppearanceChoice('light');
 });
 
-test('the default is light, with and without a provider', async () => {
-  expect(appearanceChoice()).toBe('light');
+test('with nothing stored the choice is system, and without a provider the theme is light', async () => {
+  expect(appearanceChoice()).toBe('system');
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(() => {
     tree = ReactTestRenderer.create(<Ground />);

@@ -26,6 +26,7 @@ import * as db from '../src/db';
 import * as media from '../src/media';
 import { messaging } from '../src/messaging';
 import { ChatThreadScreen } from '../src/screens/ChatThreadScreen';
+import { themeTokens } from '../src/theme';
 import {
   NO_PHOTO_REVIEW,
   PHOTO_REVIEW_MAX_HEIGHT,
@@ -367,7 +368,16 @@ test('the photo draws at up to 200pt, not always at 200pt', async () => {
   // photo is letterboxed inside a permanently 200pt frame and the panel
   // cannot give the space back to the size line and the two controls —
   // which is the very reason 200 was chosen over the bubble's 320.
-  expect(style.maxHeight).toBe(PHOTO_REVIEW_MAX_HEIGHT);
+  const t = themeTokens();
+  expect(style).toMatchObject({
+    maxHeight: PHOTO_REVIEW_MAX_HEIGHT,
+    borderRadius: t.radius.photo,
+    backgroundColor: t.color.paperSheet,
+  });
+  const review = byId(tree, 'photo-review')[0]!;
+  const tray = StyleSheet.flatten(review.props.style);
+  expect(tray.backgroundColor).toBe(t.color.chatBackground);
+  expect(tray.borderTopWidth ?? t.space.s0).toBe(t.space.s0);
   expect(style.height).toBeUndefined();
   expect(style.aspectRatio).toBeCloseTo(1200 / 900);
   expect(image.props.resizeMode).toBe('contain');

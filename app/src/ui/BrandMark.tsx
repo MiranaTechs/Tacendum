@@ -1,29 +1,34 @@
 import React, { useEffect, useRef } from 'react';
 import { Animated, StyleSheet, Text, View } from 'react-native';
+import Svg, { Path } from 'react-native-svg';
 import { useTheme } from '../theme';
 import { useReduceMotion } from '../useReduceMotion';
 
 /**
- * Two turns of a conversation: the outlined incoming bar opens at upper
- * left, then the solid reply answers at lower right. This matches the
- * source brand asset and app icon (build 28 correction).
+ * Two speech bubbles, the brand's own drawing and the app icon's: an
+ * outlined bubble opens at upper left (them), then a filled bubble answers
+ * at lower right (you), each with its tail. The paths are in the drawing's
+ * units, where a bubble is 200 tall; the mark's box is 624 x 518 from
+ * (200, 300).
  */
-const R = {
-  openingWidth: 375 / 127,
-  replyWidth: 396 / 127,
-  replyHeight: 168 / 127,
-  replyStroke: 42 / 127,
-  /** Vertical space between the two bars. */
-  gap: 8 / 127,
-  /** How far the reply sits to the right of the first bar. */
-  offset: 175 / 127,
+const MARK = {
+  viewBox: '200 300 624 518',
+  width: 624 / 200,
+  height: 518 / 200,
+  /** The outlined bubble: a ring, filled even-odd, so its inside shows the ground. */
+  opening:
+    'M300 300 H600 A100 100 0 0 1 600 500 H300 A100 100 0 0 1 300 300 Z M300 344 H600 A56 56 0 0 1 600 456 H300 A56 56 0 0 1 300 344 Z',
+  openingTail: 'M292 488 L404 498 L262 574 Q242 584 246 562 Z',
+  /** The filled bubble with its tail. */
+  answer:
+    'M424 532 H724 A100 100 0 0 1 724 732 L766 808 Q772 822 758 816 L632 732 H424 A100 100 0 0 1 424 532 Z',
 } as const;
 
 /** The beat between the two turns. A conversation is the pause, not the pair. */
 const BEAT_MS = 420;
 
 interface Props {
-  /** Bar height; everything else is derived from it. */
+  /** One bubble's height; everything else is derived from it. */
   size?: number;
   /** Play the arrival once on mount. */
   animate?: boolean;
@@ -34,7 +39,7 @@ export function BrandMark({ size = 30, animate = false }: Props) {
   const reduceMotion = useReduceMotion();
   // Start visible unless we are actually going to animate, so the mark can
   // never be left invisible by a setting change or an interrupted mount.
-  // Incoming first, then your reply.
+  // The outlined bubble first, then your reply.
   const them = useRef(new Animated.Value(animate ? 0 : 1)).current;
   const you = useRef(new Animated.Value(animate ? 0 : 1)).current;
 
@@ -73,42 +78,39 @@ export function BrandMark({ size = 30, animate = false }: Props) {
     ],
   });
 
+  const width = MARK.width * size;
+  const height = MARK.height * size;
+  // Each bubble is its own layer over the whole mark, so the two can arrive
+  // one after the other; the layers share one box and one viewBox.
+  const drawing = (paths: React.ReactNode) => (
+    <Svg width={width} height={height} viewBox={MARK.viewBox}>
+      {paths}
+    </Svg>
+  );
+
   return (
     <View
-      style={{
-        width: (R.offset + R.replyWidth) * size,
-        height: (1 + R.replyHeight + R.gap) * size,
-      }}
+      style={{ width, height }}
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
     >
       <Animated.View
-        style={[
-          styles.bar,
-          rise(them),
-          {
-            width: R.openingWidth * size,
-            height: size,
-            borderRadius: size / 2,
-            borderWidth: R.replyStroke * size,
-            borderColor: t.color.pine,
-          },
-        ]}
-      />
+        testID="brand-mark-opening"
+        style={[StyleSheet.absoluteFill, rise(them)]}
+      >
+        {drawing(
+          <>
+            <Path d={MARK.opening} fill={t.color.pine} fillRule="evenodd" />
+            <Path d={MARK.openingTail} fill={t.color.pine} />
+          </>,
+        )}
+      </Animated.View>
       <Animated.View
-        style={[
-          styles.bar,
-          rise(you),
-          {
-            width: R.replyWidth * size,
-            height: R.replyHeight * size,
-            marginLeft: R.offset * size,
-            marginTop: R.gap * size,
-            borderRadius: (R.replyHeight * size) / 2,
-            backgroundColor: t.color.pine,
-          },
-        ]}
-      />
+        testID="brand-mark-answer"
+        style={[StyleSheet.absoluteFill, rise(you)]}
+      >
+        {drawing(<Path d={MARK.answer} fill={t.color.pine} />)}
+      </Animated.View>
     </View>
   );
 }
@@ -122,12 +124,12 @@ export function BrandMark({ size = 30, animate = false }: Props) {
  * a conversation does.
  */
 /**
- * In brand/tacendum-lockup.svg the mark stands about 1.4x the wordmark's cap
- * height — small enough to sit beside the name rather than tower over it.
- * Menlo's caps are ~0.58 of its point size, so the bar height that reproduces
- * that relationship is 0.36 x the wordmark size.
+ * In the brand's lockup drawing the mark stands 1.1x the wordmark's point
+ * size, its top level with the cursor's: beside the name rather than
+ * towering over it. The mark is 2.59 bubbles tall, so the bubble height that
+ * reproduces that relationship is 0.43 x the wordmark size.
  */
-const BAR_PER_POINT = 0.36;
+const BAR_PER_POINT = 0.43;
 
 export function BrandLockup({
   size = 30,
@@ -188,7 +190,6 @@ export function BrandLockup({
 }
 
 const styles = StyleSheet.create({
-  bar: { overflow: 'hidden' },
   lockup: { flexDirection: 'row', alignItems: 'center' },
   lockupWord: { flexDirection: 'row', alignItems: 'center', marginLeft: 14 },
 });

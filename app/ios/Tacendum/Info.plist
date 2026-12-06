@@ -83,22 +83,20 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>Tacendum uses your camera for video calls, to take photos, and to scan someone's QR code to open a room with them. Calls and photos are end-to-end encrypted and never leave your device unencrypted.</string>
+	<string>Tacendum uses your camera to make end-to-end encrypted video calls, take profile and chat photos, and scan QR codes to start a chat or link a device.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Your location is read once, only when you choose to share it in a room, and is sent end-to-end encrypted to the people in that room only.</string>
+	<string>Tacendum reads your location once when you choose to share it in a chat. Only the people in that chat receive it, and it is end-to-end encrypted.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Tacendum uses your microphone for calls. Audio is end-to-end encrypted and never leaves your device unencrypted.</string>
+	<string>Tacendum uses your microphone for calls and voice messages. Audio you send is end-to-end encrypted.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Choose a photo to send end-to-end encrypted in a room, or to read a Tacendum ID from a QR code.</string>
+	<string>Choose a profile photo, pick a photo to send in a chat, or read a Tacendum ID from a photo of a QR code. Photos you send are end-to-end encrypted.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>voip</string>
 		<string>audio</string>
 	</array>
 	<key>UIStatusBarStyle</key>
-	<string>UIStatusBarStyleDarkContent</string>
-	<key>UIUserInterfaceStyle</key>
-	<string>Light</string>
+	<string>UIStatusBarStyleDefault</string>
 	<key>UIViewControllerBasedStatusBarAppearance</key>
 	<false/>
 </dict>

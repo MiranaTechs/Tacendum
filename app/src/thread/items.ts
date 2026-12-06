@@ -110,12 +110,17 @@ export function dividerPlaceholderRow(first: MessageRow): MessageRow {
 }
 
 /**
- * Whether a row arrived after the thread was last open — the
- * chat list's unread rule (db.ts, `arrivedAt`), applied per row: THIS
- * phone's arrival clock, never the sender's `ts`; my own sends, relayed
- * history and retracted rows are never new. A row that predates the
- * arrivedAt column falls back to its ts in a 1:1 and to "never" in a room,
- * exactly as the count query does.
+ * Whether a row arrived inside this open's unread window: the rows the
+ * divider counts and stands above. Like the chat list's count (db.ts,
+ * `unreadCounts`), it reads THIS phone's arrival clock, `arrivedAt`, and my
+ * own sends and relayed history are never new; unlike the count, a
+ * retracted row is never new either. A row with no `arrivedAt` (one that
+ * predates the column) is never new in a room, as in the count. In a 1:1 it
+ * falls back to the message's own `ts`, which the sender chose, where the
+ * count falls back to when this device processed it (`seen.ts`), so for
+ * such a row the two can disagree. That is why the open does not rest on
+ * this rule alone: it reads the list's count first, and when the list shows
+ * the chat read, the window it hands here is empty (ChatThreadScreen).
  */
 export function isUnreadRow(row: MessageRow, window: UnreadWindow): boolean {
   if (row.direction !== 'in' || row.sharedBy || row.deletedAt) return false;

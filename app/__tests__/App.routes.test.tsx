@@ -35,7 +35,8 @@ const MSG = '01KYDBSSDJSPC9J0E5N2AWMJ5Z';
  * The ROOTS, stated explicitly rather than derived: a root is a surface the
  * system may background the app from, and that is a product decision, not a
  * property of the switch. `loading`, `locked`, `landing` and `updateRequired`
- * are pre-workspace floors; `chats` and `calls` are the two home tabs.
+ * are pre-workspace floors; `chats`, `calls` and `settings` (at its root,
+ * no section open) are the three home tabs.
  */
 const ROOTS: ReadonlySet<Route['name']> = new Set<Route['name']>([
   'loading',
@@ -44,6 +45,7 @@ const ROOTS: ReadonlySet<Route['name']> = new Set<Route['name']>([
   'updateRequired',
   'chats',
   'calls',
+  'settings',
 ]);
 
 /** One concrete, legal route per name — required fields and all. */
@@ -132,19 +134,36 @@ describe('origins: Back returns to the surface a person actually came from', () 
     });
     // No origin: the chat list, which is where every unmarked door was.
     expect(backDestination({ name: 'profile' })).toEqual({ name: 'chats' });
+    // The card at the top of Settings: Back returns to the Settings root.
+    expect(backDestination({ name: 'profile', from: 'settings' })).toEqual({
+      name: 'settings',
+    });
   });
 
-  test('Settings pops to chats when the App Lock nudge sent it there, to profile otherwise', () => {
-    // The nudge routes chats → settings. Before this, Back from it landed a
-    // person on a Profile screen they never asked for, and the transition
-    // ran backwards (depth 3 → 2) into it.
-    expect(backDestination({ name: 'settings', from: 'chats' })).toEqual({
-      name: 'chats',
+  test('the Settings root is a tab and yields whatever door opened it; a section returns to that root', () => {
+    // Settings is the third home tab: Back on its root does what it does on
+    // Chats and Calls, and hands the press to the system.
+    expect(backDestination({ name: 'settings' })).toBeNull();
+    expect(backDestination({ name: 'settings', from: 'chats' })).toBeNull();
+    expect(backDestination({ name: 'settings', from: 'profile' })).toBeNull();
+    // A section — the App Lock nudge opens Privacy straight away — returns
+    // to the Settings root, with the rail under it, never past it.
+    expect(
+      backDestination({ name: 'settings', from: 'chats', section: 'privacy' }),
+    ).toEqual({ name: 'settings', from: 'chats' });
+    expect(backDestination({ name: 'settings', section: 'account' })).toEqual({
+      name: 'settings',
     });
-    expect(backDestination({ name: 'settings', from: 'profile' })).toEqual({
-      name: 'profile',
+  });
+
+  test('Old AI connections, the last row of Privacy and security, returns to Privacy and security, keeping the origin', () => {
+    expect(
+      backDestination({ name: 'settings', from: 'chats', section: 'agents' }),
+    ).toEqual({ name: 'settings', from: 'chats', section: 'privacy' });
+    expect(backDestination({ name: 'settings', section: 'agents' })).toEqual({
+      name: 'settings',
+      section: 'privacy',
     });
-    expect(backDestination({ name: 'settings' })).toEqual({ name: 'profile' });
   });
 
   test('Account pages return to their Settings category and email verification returns to Username', () => {
@@ -175,6 +194,12 @@ describe('origins: Back returns to the surface a person actually came from', () 
     });
   });
 
+  test('New group pops to New chat, the screen whose row opens it', () => {
+    expect(backDestination({ name: 'newRoom' })).toEqual({ name: 'newChat' });
+    // And New chat itself to the chat list.
+    expect(backDestination({ name: 'newChat' })).toEqual({ name: 'chats' });
+  });
+
   test('the link-offer confirm pops to the home surface it arrived over', () => {
     expect(backDestination({ name: 'linkConfirm', from: 'calls' })).toEqual({
       name: 'calls',
@@ -186,31 +211,42 @@ describe('origins: Back returns to the surface a person actually came from', () 
   });
 
   test('Account returns through Settings home and preserves where Settings was opened', () => {
-    const devices = backDestination({ name: 'linkedDevices', from: 'chats' });
-    expect(devices).toEqual({ name: 'settings', from: 'chats', section: 'account' });
-    const settingsHome = backDestination(devices!);
+    const email = backDestination({ name: 'accountEmail', from: 'chats' });
+    expect(email).toEqual({ name: 'settings', from: 'chats', section: 'account' });
+    const settingsHome = backDestination(email!);
     expect(settingsHome).toEqual({ name: 'settings', from: 'chats' });
-    expect(backDestination(settingsHome!)).toEqual({ name: 'chats' });
+    // The Settings root is a tab: the unwinding stops there.
+    expect(backDestination(settingsHome!)).toBeNull();
 
-    // The Account category and Settings home unwind before Profile.
+    // The same from any door: the Account category, then the Settings root.
     const viaProfile = backDestination({
-      name: 'linkedDevices',
+      name: 'accountEmail',
       from: 'profile',
     });
     expect(viaProfile).toEqual({ name: 'settings', from: 'profile', section: 'account' });
-    expect(backDestination(backDestination(viaProfile!)!)).toEqual({ name: 'profile' });
+    expect(backDestination(viaProfile!)).toEqual({ name: 'settings', from: 'profile' });
+    expect(backDestination(backDestination(viaProfile!)!)).toBeNull();
 
     // An unmarked account page still returns to the Account category.
-    expect(backDestination({ name: 'linkedDevices' })).toEqual({
+    expect(backDestination({ name: 'accountEmail' })).toEqual({
       name: 'settings', section: 'account',
     });
   });
 
+  test('Linked devices returns to the Settings root, where its row is, keeping the origin', () => {
+    expect(backDestination({ name: 'linkedDevices', from: 'chats' })).toEqual({
+      name: 'settings', from: 'chats',
+    });
+    // The roster that opened itself over a home surface carries no origin.
+    expect(backDestination({ name: 'linkedDevices' })).toEqual({ name: 'settings' });
+  });
+
   test('EVERY Settings sub-screen carries the origin, not only the one that was checked', () => {
     // Four doors leave Settings, and a fix that mended one of them would
-    // leave the same defect behind three others.
+    // leave the same defect behind three others. The three Account pages
+    // return to Account; Linked devices, whose row is on the root, to the
+    // root.
     const subScreens = [
-      'linkedDevices',
       'accountEmail',
       'accountPhone',
       'accountUsername',
@@ -221,6 +257,10 @@ describe('origins: Back returns to the surface a person actually came from', () 
         { name: 'settings', from: 'chats', section: 'account' },
       ]);
     }
+    expect(backDestination({ name: 'linkedDevices', from: 'chats' })).toEqual({
+      name: 'settings',
+      from: 'chats',
+    });
     // Linking a device sits one deeper again: it pops to the roster, and the
     // roster must still know where Settings was entered from.
     expect(backDestination({ name: 'linkDevice', from: 'chats' })).toEqual({

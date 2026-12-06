@@ -173,7 +173,7 @@ test('intent is durable before DELETE and surviving cleanup failure keeps setup 
   expect(crypto.__keychain.has('authToken')).toBe(false);
   // A new setup must finish erasing the old identity before it can mint.
   crypto.resetProtocolState.mockRejectedValueOnce(new Error('still unwritable'));
-  await expect(reg.createOrRestoreAccount()).rejects.toThrow('account_cleanup_pending');
+  await expect(reg.createOrRestoreAccount({ consented: true })).rejects.toThrow('account_cleanup_pending');
   expect(crypto.generateAndStoreKeys).not.toHaveBeenCalled();
 });
 
@@ -554,7 +554,7 @@ describe('an unlock and the cover carry on only with a deletion this device stor
       return read(key);
     });
     crypto.existingKeysForUpload.mockResolvedValue({ identityKey: 'identity', registrationId: 7 });
-    await reg.createOrRestoreAccount();
+    await reg.createOrRestoreAccount({ consented: true });
     expect(markerWrites()).toEqual([]);
     expect(api.apiDeleteAccount).not.toHaveBeenCalled();
     expect(api.apiAuth).toHaveBeenCalledWith('identity', 'challenge', expect.any(String), USER_ID);
@@ -832,7 +832,7 @@ describe('setup meets a stored deletion the server refused for machines', () => 
       return erase(key);
     });
     crypto.existingKeysForUpload.mockResolvedValue({ identityKey: 'identity', registrationId: 7 });
-    const profile = await reg.createOrRestoreAccount();
+    const profile = await reg.createOrRestoreAccount({ consented: true });
     expect(profile.userId).toBe(USER_ID);
     expect(api.apiDeleteAccount).not.toHaveBeenCalled();
     expect(api.apiAuth).toHaveBeenCalledWith('identity', 'challenge', expect.any(String), USER_ID);
@@ -843,7 +843,7 @@ describe('setup meets a stored deletion the server refused for machines', () => 
     storeRequest();
     api.apiDeleteAccount.mockRejectedValue(crewRefusal(1));
     crypto.existingKeysForUpload.mockResolvedValue({ identityKey: 'identity', registrationId: 7 });
-    const profile = await reg.createOrRestoreAccount();
+    const profile = await reg.createOrRestoreAccount({ consented: true });
     expect(profile.userId).toBe(USER_ID);
     expect(api.apiDeleteAccount).toHaveBeenCalledTimes(1);
     expect(crypto.__keychain.has(MARKER)).toBe(false);
@@ -863,7 +863,7 @@ describe('setup meets a stored deletion the server refused for machines', () => 
       if (key === MARKER) throw new Error('secure storage refused');
       return write(key, value);
     });
-    await expect(reg.createOrRestoreAccount()).rejects.toMatchObject({
+    await expect(reg.createOrRestoreAccount({ consented: true })).rejects.toMatchObject({
       name: 'CrewNotEmptyError',
       disarmed: false,
     });

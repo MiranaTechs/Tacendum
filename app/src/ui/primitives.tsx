@@ -1,9 +1,10 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AccessibilityInfo,
   ActivityIndicator,
   Platform,
   Pressable,
+  StatusBar,
   StyleSheet,
   Text,
   useWindowDimensions,
@@ -11,8 +12,11 @@ import {
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
+import { useSafeAreaFrame, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../theme';
-import { Avatar } from './Avatar';
+import { useWindowClass } from '../windowClass';
+import { useGround } from './ground';
+import { Icon } from './Icon';
 
 /**
  * The small set of controls every screen shares, so a button, a header, and a
@@ -20,7 +24,123 @@ import { Avatar } from './Avatar';
  * casts a shadow or floats above the page.
  */
 
-/** Screen header: 56pt of content, a bottom hairline, centred title. */
+/** A button label grows with the system text size up to this, then stops. */
+const BUTTON_LABEL_MAX_SCALE = 1.6;
+
+/**
+ * The top inset above a header whose screen stands on the grouped ground,
+ * and the bottom inset under a pushed one.
+ *
+ * The app's root paints the safe area's top inset in the page's ground. On
+ * the grouped ground (the screen's root wrapped in a grouped GroundProvider)
+ * that would leave a band of the page's ground above the header, where the
+ * screen should be one ground to its top edge. So the header paints the
+ * inset itself, in groupedGround, two ways:
+ *
+ *  - a view drawn upward from the header over the inset, as wide as the
+ *    header. It assumes the header is the first thing on its screen, at the
+ *    top of the safe area, as every header is. In a wide window each pane's
+ *    header paints only its own part.
+ *  - the status bar's colour, for as long as the header is shown, with the
+ *    icons' tone of the mode. That is what shows where the platform draws
+ *    the status bar outside the app's window; where the app draws under the
+ *    status bar the colour is not used and the view above covers the inset.
+ *    In a wide window there is one status bar over two panes that may stand
+ *    on different grounds, so it is left as the root sets it.
+ *
+ * The root paints the bottom inset, the strip beside the home indicator, in
+ * the page's ground as well. Under a tab root the tab bar paints its own
+ * ground there to the screen's edge, so the tabs' header draws nothing at
+ * the bottom. A pushed screen has no tab bar, so its header (`pushed`) also
+ * paints that strip in groupedGround:
+ *
+ *  - a view as wide as the header, placed from the safe-area frame (the
+ *    root's): counted from the header's top, at the top of the safe area as
+ *    above, it starts where the bottom inset starts and ends at the frame's
+ *    foot. In a wide window each pane's header paints only its own part.
+ *  - it follows the frame and the insets, not the screen: a screen that
+ *    lifts its content for the keyboard leaves it under the keyboard, and
+ *    where the window itself shrinks for the keyboard the frame and the
+ *    inset follow it. The header stands above the screen's scroll view, as
+ *    every header does, so scrolling does not move it.
+ *  - with no bottom inset (no home indicator, or an Android navigation bar
+ *    outside the app's window) it draws nothing, and such a bar keeps its
+ *    own colour.
+ *
+ * Neither strip covers a side inset of a landscape window: each is as wide
+ * as its header, and the root paints the side insets.
+ *
+ * On the page's ground it draws nothing and leaves the status bar alone.
+ */
+function HeaderInsetGround({
+  pushed = false,
+}: {
+  /** The screen is pushed over the tabs, with no tab bar under it. */
+  pushed?: boolean;
+}): React.JSX.Element | null {
+  const t = useTheme();
+  const ground = useGround();
+  const { top, bottom } = useSafeAreaInsets();
+  const frame = useSafeAreaFrame();
+  const windowClass = useWindowClass();
+  if (ground !== 'grouped') return null;
+  return (
+    <>
+      {top > 0 ? (
+        <View
+          testID="header-inset-ground"
+          pointerEvents="none"
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          style={{
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            top: -top,
+            height: top,
+            backgroundColor: t.color.groupedGround,
+          }}
+        />
+      ) : null}
+      {pushed && bottom > 0 ? (
+        <View
+          testID="header-bottom-inset-ground"
+          pointerEvents="none"
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          style={{
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            top: frame.height - bottom - top,
+            height: bottom,
+            backgroundColor: t.color.groupedGround,
+          }}
+        />
+      ) : null}
+      {windowClass !== 'expanded' ? (
+        <StatusBar
+          backgroundColor={t.color.groupedGround}
+          barStyle={t.scheme === 'dark' ? 'light-content' : 'dark-content'}
+        />
+      ) : null}
+    </>
+  );
+}
+
+/** Screen header: at least layout.headerHeight, no rule under it, the title
+ * centred between the screen's edges, the arrow-back glyph in inkStrong at
+ * the header glyph size in a 44pt target at the left, an optional action at
+ * the right. On the grouped ground it paints the top inset above it and the
+ * bottom inset of its screen, which has no tab bar (HeaderInsetGround).
+ *
+ * A text title is centred between the edges, not between the two controls:
+ * both sides take the width of the wider one, so a wide action at the right
+ * does not push the title off centre. It grows with the system text size to
+ * 1.6x; a title of one word stays on one line and shrinks to fit rather than
+ * breaking inside the word, and a longer one may take two lines. A title
+ * given as a node (the conversation's name and circle) takes the space
+ * between the controls. */
 export function ScreenHeader({
   title,
   titleRole = 'screenTitle',
@@ -37,49 +157,54 @@ export function ScreenHeader({
   testIDBack?: string;
 }) {
   const t = useTheme();
+  // The natural width of each side's content, measured once laid out.
+  const [leftWidth, setLeftWidth] = useState(0);
+  const [rightWidth, setRightWidth] = useState(0);
+  const sideWidth =
+    typeof title === 'string'
+      ? Math.max(t.layout.touchTarget, leftWidth, rightWidth)
+      : t.layout.touchTarget;
+  const oneWord = typeof title === 'string' && !/\s/.test(title.trim());
   return (
-    <View
-      style={[
-        styles.header,
-        { borderBottomColor: t.color.lineSoft, borderBottomWidth: t.hairline },
-      ]}
-    >
-      <View style={styles.headerSide}>
-        {onBack ? (
-          <Pressable
-            onPress={onBack}
-            accessibilityRole="button"
-            accessibilityLabel={backLabel}
-            style={({ pressed }) => [
-              styles.iconTarget,
-              pressed && { backgroundColor: t.color.pineWash },
-            ]}
-            {...(testIDBack ? { testID: testIDBack } : {})}
-          >
-            <Text
-              style={[
-                t.type.iconGlyph,
-                styles.backGlyph,
-                { color: t.color.inkStrong },
+    <View style={[styles.header, { minHeight: t.layout.headerHeight }]}>
+      <HeaderInsetGround pushed />
+      <View style={[styles.headerSide, { minWidth: sideWidth }]}>
+        <View
+          style={styles.headerSideContent}
+          onLayout={e => setLeftWidth(e.nativeEvent.layout.width)}
+        >
+          {onBack ? (
+            <Pressable
+              onPress={onBack}
+              accessibilityRole="button"
+              accessibilityLabel={backLabel}
+              style={({ pressed }) => [
+                styles.iconTarget,
+                pressed && { backgroundColor: t.color.pineWash },
               ]}
-              // An icon, not text: its meaning is carried by
-              // accessibilityLabel, so scaling it only breaks the 44pt target.
-              allowFontScaling={false}
+              {...(testIDBack ? { testID: testIDBack } : {})}
             >
-              ‹
-            </Text>
-          </Pressable>
-        ) : null}
+              {/* An icon, not text: its meaning is carried by
+                  accessibilityLabel, and it keeps its size at every text size
+                  so the 44pt target holds. */}
+              <Icon
+                name="arrow-back"
+                size={t.layout.icon.header}
+                color={t.color.inkStrong}
+              />
+            </Pressable>
+          ) : null}
+        </View>
       </View>
       <View style={styles.headerCenter}>
         {typeof title === 'string' ? (
           <Text
             style={[t.type[titleRole], { color: t.color.inkStrong }]}
             accessibilityRole="header"
-            // Two lines and a 1.8x cap let a title grow into the header's
-            // minHeight instead of being sliced at accessibility sizes.
-            numberOfLines={2}
-            maxFontSizeMultiplier={1.8}
+            maxFontSizeMultiplier={1.6}
+            {...(oneWord
+              ? { numberOfLines: 1, adjustsFontSizeToFit: true, minimumFontScale: 0.7 }
+              : { numberOfLines: 2 })}
           >
             {title}
           </Text>
@@ -87,85 +212,76 @@ export function ScreenHeader({
           title
         )}
       </View>
-      <View style={styles.headerSide}>{right}</View>
+      <View
+        style={[
+          styles.headerSide,
+          styles.headerSideTrailing,
+          { minWidth: sideWidth },
+        ]}
+      >
+        <View
+          style={styles.headerSideContent}
+          onLayout={e => setRightWidth(e.nativeEvent.layout.width)}
+        >
+          {right}
+        </View>
+      </View>
     </View>
   );
 }
 
 /**
- * The home tabs' header — Chats and Calls share it, so switching tabs changes
- * the word and nothing else: one title role, one height, and the same profile
- * door in the same corner (the two tabs drew three different headers, and
- * Profile/Settings were unreachable from Calls). Left-aligned, unlike the
- * pushed surfaces' centred ScreenHeader, because a root has no back control
- * to balance.
+ * The tab roots' header (Chats, Calls, Settings), the top bar of the
+ * messengers people know: one bar at least layout.headerHeight high, the
+ * title at the start and the trailing actions at the end of the same line,
+ * with no rule under it, so switching tabs changes the word and nothing
+ * else. The title takes `titleRole` (largeTitle unless given; the Chats tab
+ * passes brandCompact for the product's name) in inkStrong. It stays on one
+ * line: it shrinks to fit rather than breaking a word, and grows with the
+ * system text size only to 1.3x.
  *
- * `statusLine` is the optional second line under the title (the chat list's
- * connection state); it rides inside the same minHeight rather than adding to
- * it. The profile door renders only when both the person and the handler are
- * given — a surface that omits them must offer the door elsewhere. */
+ * `statusLine` is the optional line under the bar (a connection problem, or
+ * Field Mode). `right` is the optional control at the bar's trailing end;
+ * the caller gives it its own label, its glyph and its 44pt target. The bar
+ * is there with or without it, so every root's title sits at the same
+ * height. The header draws no avatar: the profile is reached from Settings,
+ * not from a home tab. On the grouped ground (the Settings root) it paints
+ * the top inset above it (HeaderInsetGround) and leaves the bottom inset to
+ * the tab bar. */
 export function HomeHeader({
   title,
+  titleRole = 'largeTitle',
   statusLine,
-  profile,
-  onOpenProfile,
-  profileLabel = 'Open your profile',
+  right,
   testID,
 }: {
   title: string;
+  titleRole?: 'largeTitle' | 'brandCompact';
   statusLine?: React.ReactNode;
-  profile?: {
-    userId: string;
-    displayName?: string | null;
-    avatarB64?: string | null;
-  } | null;
-  onOpenProfile?: () => void;
-  profileLabel?: string;
+  right?: React.ReactNode;
   testID?: string;
 }) {
   const t = useTheme();
   return (
     <View
-      style={[
-        styles.homeHeader,
-        { minHeight: t.layout.headerHeight, paddingHorizontal: t.layout.gutter },
-      ]}
+      style={[styles.homeHeader, { paddingHorizontal: t.layout.gutter }]}
       {...(testID ? { testID } : {})}
     >
-      <View style={styles.homeHeaderTitles}>
+      <HeaderInsetGround />
+      <View style={[styles.homeHeaderBar, { minHeight: t.layout.headerHeight }]}>
         <Text
-          style={[t.type.screenTitle, { color: t.color.inkStrong }]}
+          style={[t.type[titleRole], styles.homeHeaderTitle, { color: t.color.inkStrong }]}
           accessibilityRole="header"
-          numberOfLines={2}
-          maxFontSizeMultiplier={1.8}
+          numberOfLines={1}
+          adjustsFontSizeToFit
+          minimumFontScale={0.7}
+          maxFontSizeMultiplier={1.3}
         >
           {title}
         </Text>
-        {statusLine ?? null}
+        {right ? <View style={styles.homeHeaderActions}>{right}</View> : null}
       </View>
-      {profile && onOpenProfile ? (
-        <Pressable
-          onPress={onOpenProfile}
-          accessibilityRole="button"
-          accessibilityLabel={profileLabel}
-          testID="home-profile-door"
-          style={({ pressed }) => [
-            styles.iconTarget,
-            {
-              width: t.layout.touchTarget,
-              height: t.layout.touchTarget,
-              backgroundColor: pressed ? t.color.pineWash : 'transparent',
-            },
-          ]}
-        >
-          <Avatar
-            peerId={profile.userId}
-            displayName={profile.displayName}
-            photoB64={profile.avatarB64}
-            size={t.layout.avatar.header}
-          />
-        </Pressable>
-      ) : null}
+      {statusLine ?? null}
     </View>
   );
 }
@@ -200,6 +316,8 @@ export const PrimaryButton = React.forwardRef<
      * 2026-10-08): a disabled submit says nothing on its own, so the date a
      * cool-down ends rides here. */
     accessibilityHint?: string;
+    /** How far the label grows with the system text size; 1.6x unless given. */
+    maxFontSizeMultiplier?: number;
   }
 >(function PrimaryButtonInner(
   {
@@ -213,6 +331,7 @@ export const PrimaryButton = React.forwardRef<
     style,
     accessibilityLabel,
     accessibilityHint,
+    maxFontSizeMultiplier = BUTTON_LABEL_MAX_SCALE,
   },
   ref,
 ) {
@@ -252,8 +371,10 @@ export const PrimaryButton = React.forwardRef<
       <Text
         style={[
           t.type.button,
+          styles.buttonLabel,
           { color: disabled ? t.color.inkMuted : t.color.onPine },
         ]}
+        maxFontSizeMultiplier={maxFontSizeMultiplier}
       >
         {shown}
       </Text>
@@ -261,7 +382,13 @@ export const PrimaryButton = React.forwardRef<
   );
 });
 
-/** A labelled horizontal rule: hairline, text, hairline. */
+/**
+ * A plain label, the words alone with no rule on either side, in inkMuted.
+ * `role` says which label it is: `utilityLabel` (the default) is a group
+ * heading, left-aligned at the caller's padding in the sectionTitle type;
+ * `timeStatus` is the conversation's date line, centred in the timeStatus
+ * type.
+ */
 export function RuledLabel({
   label,
   marginTop = 0,
@@ -276,8 +403,9 @@ export function RuledLabel({
   marginBottom?: number;
   /** Row floor; defaults to the label's own line box (date dividers). */
   minHeight?: number;
-  /** @deprecated Alias of minHeight — a ruled row must be able to grow. */
+  /** @deprecated Alias of minHeight — a label row must be able to grow. */
   height?: number;
+  /** A group heading (the default), or the conversation's date line. */
   role?: 'utilityLabel' | 'timeStatus';
   /**
    * Offer this row to the VoiceOver rotor's Headings navigator — a section
@@ -302,24 +430,29 @@ export function RuledLabel({
 }) {
   const t = useTheme();
   const floor = minHeight ?? height;
+  const dateLine = role === 'timeStatus';
   return (
     <View
       {...(heading
         ? ({ accessible: true, accessibilityRole: 'header' } as const)
         : {})}
       style={[
-        styles.ruledRow,
+        styles.labelRow,
         { marginTop, marginBottom },
         floor !== undefined && { minHeight: floor },
       ]}
     >
-      <View style={[styles.rule, { backgroundColor: t.color.lineSoft }]} />
       <Text
-        style={[t.type[role], styles.ruledText, { color: t.color.inkMuted }]}
+        style={[
+          dateLine ? t.type.timeStatus : t.type.sectionTitle,
+          {
+            color: t.color.inkMuted,
+            textAlign: dateLine ? 'center' : 'left',
+          },
+        ]}
       >
         {label}
       </Text>
-      <View style={[styles.rule, { backgroundColor: t.color.lineSoft }]} />
     </View>
   );
 }
@@ -330,7 +463,11 @@ export function RuledLabel({
  *
  * The ref lands on the Pressable itself (the PrimaryButton pattern): a share
  * site hands it to `shareWithAnchor` so the iPad popover points at the
- * control that was pressed rather than floating mid-window. */
+ * control that was pressed rather than floating mid-window.
+ *
+ * `singleLine` keeps the words on one line, shrinking them to fit rather
+ * than wrapping; `accessibilityLabel` is spoken in place of the visible
+ * words. Without them the action draws and speaks its label as it is. */
 export const TextAction = React.forwardRef<
   View,
   {
@@ -339,9 +476,24 @@ export const TextAction = React.forwardRef<
     testID?: string;
     tone?: 'pine' | 'danger';
     disabled?: boolean;
+    /** How far the label grows with the system text size; 1.6x unless given. */
+    maxFontSizeMultiplier?: number;
+    /** One line, shrinking to fit, where the action must not wrap. */
+    singleLine?: boolean;
+    /** Spoken in place of the visible words. */
+    accessibilityLabel?: string;
   }
 >(function TextActionInner(
-  { label, onPress, testID, tone = 'pine', disabled },
+  {
+    label,
+    onPress,
+    testID,
+    tone = 'pine',
+    disabled,
+    maxFontSizeMultiplier = BUTTON_LABEL_MAX_SCALE,
+    singleLine,
+    accessibilityLabel,
+  },
   ref,
 ) {
   const t = useTheme();
@@ -353,7 +505,7 @@ export const TextAction = React.forwardRef<
       onPress={onPress}
       disabled={disabled}
       accessibilityRole="button"
-      accessibilityLabel={label}
+      accessibilityLabel={accessibilityLabel ?? label}
       accessibilityState={{ disabled: !!disabled }}
       {...(testID ? { testID } : {})}
       style={({ pressed }) => [
@@ -370,6 +522,10 @@ export const TextAction = React.forwardRef<
           t.type.buttonCompact,
           { color: disabled ? t.color.inkMuted : ink },
         ]}
+        maxFontSizeMultiplier={maxFontSizeMultiplier}
+        {...(singleLine
+          ? { numberOfLines: 1, adjustsFontSizeToFit: true, minimumFontScale: 0.7 }
+          : {})}
       >
         {label}
       </Text>
@@ -411,6 +567,8 @@ export const OutlineButton = React.forwardRef<
     testID?: string;
     style?: StyleProp<ViewStyle>;
     leading?: React.ReactNode;
+    /** How far the label grows with the system text size; 1.6x unless given. */
+    maxFontSizeMultiplier?: number;
   }
 >(function OutlineButtonInner(
   {
@@ -422,6 +580,7 @@ export const OutlineButton = React.forwardRef<
     testID,
     style,
     leading,
+    maxFontSizeMultiplier = BUTTON_LABEL_MAX_SCALE,
   },
   ref,
 ) {
@@ -450,9 +609,11 @@ export const OutlineButton = React.forwardRef<
     <Text
       style={[
         compact ? t.type.buttonCompact : t.type.button,
+        styles.buttonLabel,
         ...(withLeading ? [styles.outlineButtonLabelShrink] : []),
         { color: disabled ? t.color.inkMuted : ink },
       ]}
+      maxFontSizeMultiplier={maxFontSizeMultiplier}
     >
       {label}
     </Text>
@@ -655,7 +816,8 @@ export function InlineNotice({
   );
 }
 
-/** Label + value row used by both profile screens. */
+/** Label + value row used by both profile screens. It stands in a grouped
+ * cell and draws no fill of its own: the cell's ground is its ground. */
 export function IdentityRow({
   label,
   value,
@@ -690,7 +852,6 @@ export function IdentityRow({
         {
           minHeight: t.layout.rowHeight,
           paddingHorizontal: t.layout.gutter,
-          backgroundColor: t.color.paperSheet,
           borderTopWidth: first ? 0 : t.hairline,
           borderTopColor: t.color.lineSoft,
         },
@@ -707,7 +868,7 @@ export function IdentityRow({
         {label}
       </Text>
       <Text
-        selectable
+        selectable={leadingAction?.label !== 'Copy' && action?.label !== 'Copy'}
         style={[
           t.type.utilityData,
           stacked ? styles.identityValueStacked : styles.identityValue,
@@ -748,10 +909,13 @@ export function IdentityRow({
 
 /**
  * VoiceOver pronounces a bare ULID as a word. Grouping into fours and then
- * separating every character makes it dictatable one chunk at a time.
+ * separating every character makes it dictatable one chunk at a time. White
+ * space is stripped first, so an ID shown in its groups (joined by no-break
+ * spaces) is spoken in the same groups of four as the bare ID.
  */
 function spellOut(value: string) {
   return value
+    .replace(/\s+/g, '')
     .replace(/(.{4})/g, '$1 ')
     .trim()
     .split('')
@@ -760,20 +924,27 @@ function spellOut(value: string) {
 
 const styles = StyleSheet.create({
   header: {
-    minHeight: 56,
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 8,
     paddingVertical: 4,
   },
   headerSide: { minWidth: 44, flexDirection: 'row', alignItems: 'center' },
-  homeHeader: {
-    paddingVertical: 4,
+  // Trailing controls hug the right edge of their side.
+  headerSideTrailing: { justifyContent: 'flex-end' },
+  // A side's content at its natural width, measured to balance the sides.
+  headerSideContent: { flexDirection: 'row', alignItems: 'center' },
+  homeHeader: { paddingBottom: 4 },
+  // The title and the actions on one line.
+  homeHeaderBar: { flexDirection: 'row', alignItems: 'center' },
+  // The title takes the room the actions leave.
+  homeHeaderTitle: { flex: 1 },
+  // The trailing actions, at the end of the title's line.
+  homeHeaderActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
+    justifyContent: 'flex-end',
   },
-  homeHeaderTitles: { flex: 1 },
   headerCenter: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   iconTarget: {
     width: 44,
@@ -782,7 +953,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     borderRadius: 999,
   },
-  backGlyph: { fontSize: 24, lineHeight: 26, marginTop: -2 },
   // Row layout so the busy spinner sits beside the label, not in its place.
   primaryButton: {
     width: '100%',
@@ -792,11 +962,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingHorizontal: 20,
   },
-  ruledRow: { flexDirection: 'row', alignItems: 'center', minHeight: 15 },
-  rule: { flex: 1, height: StyleSheet.hairlineWidth },
-  // flexShrink lets a long localised date shorten the rules rather than push
-  // them off the row.
-  ruledText: { marginHorizontal: 10, flexShrink: 1 },
+  // The label's own line box sets the row's height; a floor centres it.
+  labelRow: { justifyContent: 'center' },
   inlineNotice: {
     borderLeftWidth: 2,
     paddingHorizontal: 10,
@@ -838,4 +1005,7 @@ const styles = StyleSheet.create({
   // Only for a button given a leading glyph: the glyph beside the label.
   outlineButtonLeading: { flexDirection: 'row', gap: 8 },
   outlineButtonLabelShrink: { flexShrink: 1 },
+  /** A label that wraps at a large text size keeps its lines in the middle
+   * of the button rather than at its start. */
+  buttonLabel: { textAlign: 'center' },
 });

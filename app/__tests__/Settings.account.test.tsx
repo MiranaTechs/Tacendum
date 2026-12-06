@@ -1,5 +1,6 @@
 /**
- * Settings → ACCOUNT: the two one-line doors.
+ * Settings → ACCOUNT, and Linked devices on the Settings root: the two
+ * one-line doors.
  *
  * What these tests hold, and why each matters:
  *
@@ -70,17 +71,21 @@ async function enterAccount(
 describe('Settings → ACCOUNT (screen level)', () => {
   it('renders both entries, labeled from the copy decks — never a literal here', async () => {
     const tree = await renderSettings({});
-    await enterAccount(tree);
+    // Linked devices is on the Settings root; the email row is under Account.
     const devices = tree.root.findByProps({
       testID: 'settings-linked-devices',
     });
+    expect(devices.props.label).toBe(LINKING_COPY.settingsRow);
+    await enterAccount(tree);
+    expect(
+      tree.root.findAllByProps({ testID: 'settings-linked-devices' }),
+    ).toHaveLength(0);
     const email = tree.root.findByProps({ testID: 'settings-account-email' });
     // The label IS the deck slot: linkingCopy.ts owns row 23's words,
     // accountsCopy.ts owns row 29a's. device-noun.test.ts pins the slots'
     // bytes per idiom; this pins that the screen actually reads them.
     // (findByProps lands on the MenuRow composite, whose `label` prop is
     // both the row text and its accessibilityLabel.)
-    expect(devices.props.label).toBe(LINKING_COPY.settingsRow);
     expect(email.props.label).toBe(ACCOUNTS_COPY.settingsRow);
   });
 
@@ -93,7 +98,6 @@ describe('Settings → ACCOUNT (screen level)', () => {
       onOpenLinkedDevices,
       onOpenAccountEmail,
     });
-    await enterAccount(tree);
     await press(tree, 'settings-linked-devices');
     expect(onOpenLinkedDevices).toHaveBeenCalledTimes(1);
     expect(onOpenAccountEmail).not.toHaveBeenCalled();
@@ -130,7 +134,7 @@ async function flush(): Promise<void> {
 }
 
 describe('Settings → ACCOUNT (App wiring)', () => {
-  it('each entry navigates: settings → linkedDevices, settings → accountEmail', async () => {
+  it('each entry navigates: the Settings root → linkedDevices, Account → accountEmail', async () => {
     let tree!: ReactTestRenderer.ReactTestRenderer;
     await ReactTestRenderer.act(async () => {
       tree = ReactTestRenderer.create(<App />);
@@ -140,7 +144,6 @@ describe('Settings → ACCOUNT (App wiring)', () => {
     });
 
     devNavTo('settings');
-    await enterAccount(tree);
     await press(tree, 'settings-linked-devices');
     expect(devRoute()).toBe('linkedDevices');
 
@@ -188,7 +191,7 @@ describe('Settings → ACCOUNT lead (V1)', () => {
     const text = JSON.stringify(lead.props.children);
     expect(text).toContain(ACCOUNTS_USERNAME_COPY.verificationSummary);
     expect(ACCOUNTS_USERNAME_COPY.verificationSummary).toBe(
-      'Usernames and username search need a verified email on the account. Rooms and calls by Tacendum ID or QR code need none.',
+      'Usernames and username search need a verified email on the account. Chats and calls by Tacendum ID or QR code need none.',
     );
     expect(text).not.toContain('Verify an email address to');
     expect(text.toLowerCase()).not.toMatch(/^"verify/);

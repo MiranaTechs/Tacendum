@@ -1,6 +1,8 @@
+import { GroundProvider, useGround } from '../ui/ground';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BackHandler,
+  Pressable,
   ScrollView,
   StyleSheet,
   Switch,
@@ -22,10 +24,14 @@ import {
   InlineError,
   InlineNotice,
   PrimaryButton,
-  RuledLabel,
+  OutlineButton,
   ScreenHeader,
   TextAction,
 } from '../ui/primitives';
+import {
+  field, fieldError, fieldFocused, groupedCell, groupedHeading, groupedList,
+  groupedRow, groupedRowBody, placeholderColor, switchColours,
+} from '../ui/recipes';
 
 interface Props {
   onBack: () => void;
@@ -108,6 +114,33 @@ function codeWindowOpenAt(requestedAt: number | null, now: number): boolean {
   return age >= 0 && age < accounts.PENDING_CODE_TTL_MS;
 }
 
+/**
+ * What a removal that did not finish says. `failed` proves nothing removed
+ * or kept, so it gets the plain sentence. The other results come after the
+ * email is gone and say what is left: the name chosen to be found by is
+ * still linked or could not be confirmed removed, or the devices could not
+ * be confirmed separate.
+ */
+function downgradeShortfall(result: Exclude<accounts.DowngradeResult, 'done'>): string {
+  switch (result) {
+    case 'failed':
+      return ACCOUNTS_COPY.downgradeFailed;
+    case 'nameRemaining':
+      return ACCOUNTS_COPY.downgradeNameRemaining;
+    case 'nameUnconfirmed':
+      return ACCOUNTS_COPY.downgradeNameUnconfirmed;
+    case 'devicesUnconfirmed':
+      return ACCOUNTS_COPY.downgradeDevicesUnconfirmed;
+    default: {
+      // A result added without a sentence above is not `never` here, so
+      // this line stops the build.
+      const unsaid: never = result;
+      void unsaid;
+      return ACCOUNTS_COPY.downgradeFailed;
+    }
+  }
+}
+
 export function AccountEmailScreen({ onBack }: Props) {
   const t = useTheme();
   const keyboardInset = useKeyboardInset();
@@ -115,10 +148,15 @@ export function AccountEmailScreen({ onBack }: Props) {
   const [loaded, setLoaded] = useState(false);
   const [emailDraft, setEmailDraft] = useState('');
   const [codeDraft, setCodeDraft] = useState('');
+  const [focusedField, setFocusedField] = useState<'address' | 'code' | null>(null);
+  const errorAnchor = useRef<'address' | 'code' | 'discovery' | 'remove' | 'accountRemoval'>('address');
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [confirmingUnlink, setConfirmingUnlink] = useState(false);
+  const [confirmingUnlink, setConfirmingUnlink] = useState<
+    { address: string; since: number | null } | 'account' | null
+  >(null);
   const [confirmingDowngrade, setConfirmingDowngrade] = useState(false);
   /** When THIS mount last sent a code: the row records the same moment
    * once the refresh lands, and a duress session's row may not — so the
@@ -146,7 +184,7 @@ export function AccountEmailScreen({ onBack }: Props) {
    * what is open at the moment of the press, not at subscription. */
   const unlinkRef = useRef(false);
   const downgradeRef = useRef(false);
-  unlinkRef.current = confirmingUnlink;
+  unlinkRef.current = confirmingUnlink !== null;
   downgradeRef.current = confirmingDowngrade;
 
   useEffect(() => {
@@ -161,7 +199,7 @@ export function AccountEmailScreen({ onBack }: Props) {
       'hardwareBackPress',
       () => {
         if (unlinkRef.current) {
-          setConfirmingUnlink(false);
+          setConfirmingUnlink(null);
           return true;
         }
         if (downgradeRef.current) {
@@ -244,11 +282,14 @@ export function AccountEmailScreen({ onBack }: Props) {
 
   const run = useCallback(
     (work: () => Promise<void>) => {
+      if (busyRef.current) return;
+      busyRef.current = true;
       setBusy(true);
       setError(null);
       void work()
         .catch(() => setError(ACCOUNTS_COPY.emailUnlinkRefused))
         .finally(() => {
+          busyRef.current = false;
           setBusy(false);
           refresh();
         });
@@ -335,24 +376,32 @@ export function AccountEmailScreen({ onBack }: Props) {
   };
 
   const unlink = () => {
-    if (paced()) return;
+    if (!unlinkRef.current || confirmingUnlink === null || paced()) return;
     run(async () => {
-      const outcome = await accounts.unlinkIdentifier();
-      setConfirmingUnlink(false);
-      if (outcome !== 'ok') setError(ACCOUNTS_COPY.emailUnlinkRefused);
+      const outcome = confirmingUnlink === 'account'
+        ? await accounts.unlinkIdentifier()
+        : await accounts.unlinkIdentifier(undefined, confirmingUnlink);
+      unlinkRef.current = false;
+      setConfirmingUnlink(null);
+      if (outcome !== 'ok' && outcome !== 'stale') setError(ACCOUNTS_COPY.emailUnlinkRefused);
     });
   };
 
-  const downgrade = () =>
+  const downgrade = () => {
+    if (!downgradeRef.current) return;
     run(async () => {
-      const outcome = await accounts.downgradeToAnonymous();
+      // A notice from an earlier removal does not describe this one.
+      setNotice(null);
+      const result = accounts.downgradeResult(await accounts.downgradeToAnonymous());
+      downgradeRef.current = false;
       setConfirmingDowngrade(false);
-      if (outcome === 'downgraded') {
+      if (result === 'done') {
         setNotice(ACCOUNTS_COPY.downgradeDone);
       } else {
-        setError(ACCOUNTS_COPY.downgradeFailed);
+        setError(downgradeShortfall(result));
       }
     });
+  };
 
   const verified = identifier?.email != null;
   const pending = !verified && identifier?.pendingEmail != null;
@@ -488,37 +537,86 @@ export function AccountEmailScreen({ onBack }: Props) {
     return () => clearTimeout(timer);
   });
 
+  const showForm = loaded && !verified && !heldElsewhere && (stateAnswered || pending);
+  const RequestButton = codeWindowOpen ? TextAction : PrimaryButton;
+  const downgradeConfirmation = PHONE_UI_ENABLED
+    ? ACCOUNTS_PHONE_COPY.downgradeConfirmBoth
+    : ACCOUNTS_COPY.downgradeConfirm;
+  const [downgradeQuestion, ...downgradeDetails] = downgradeConfirmation.split('? ');
+  // The intro's first sentence stands above the form; the rest of it, word
+  // for word and in order, is what the information line under it holds.
+  // Cut at the first ". " the way a confirmation's question is cut at "? ".
+  const [introLead, ...introRest] = ACCOUNTS_COPY.emailIntro.split('. ');
+  const cell = [groupedCell(t), { marginHorizontal: t.space.s0 }];
+  const detailPadding = { padding: t.space.s6 };
+  const rowBody = groupedRowBody(t, true);
+  const heading = [groupedHeading(t), { marginHorizontal: t.space.s0 }];
+  const secondary = [t.type.secondary, { color: t.color.inkMuted }];
+  const errorLine = error ? <InlineError message={error} testID="account-email-error" /> : null;
+  const noticeLine = notice ? (
+    <InlineNotice tone="pine" message={notice} testID="account-email-notice" />
+  ) : null;
+  const verifyError = codeWindowOpen && errorAnchor.current === 'code';
+  const downgradeError = errorAnchor.current === 'accountRemoval';
+  const discoveryError = errorAnchor.current === 'discovery';
+  const placeError = <Args extends unknown[]>(
+    anchor: typeof errorAnchor.current,
+    action: (...args: Args) => void,
+  ) => (...args: Args) => {
+    if (busyRef.current) return;
+    errorAnchor.current = anchor;
+    action(...args);
+  };
+  const downgradeNotice = notice === ACCOUNTS_COPY.downgradeDone;
   /** The two-step Remove, shared by the verified surface (the question
    * names the address) and the held-elsewhere surface (it cannot). */
-  const unlinkControls = (question: string) =>
-    confirmingUnlink ? (
+  const unlinkControls = () => {
+    const confirmation = confirmingUnlink && confirmingUnlink !== 'account'
+      ? ACCOUNTS_COPY.emailUnlinkConfirm(confirmingUnlink.address)
+      : ACCOUNTS_COPY.emailHeldElsewhereUnlinkConfirm;
+    const [question, ...details] = confirmation.split('? ');
+    return confirmingUnlink ? (
       <>
-        <Text style={[t.type.body, { color: t.color.inkStrong }]}>{question}</Text>
-        <PrimaryButton
+        <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>{`${question}?`}</Text>
+        <Text style={[t.type.compactBody, { color: t.color.inkBody }]}>{details.join('? ')}</Text>
+        <OutlineButton
+          tone="danger"
           label={ACCOUNTS_COPY.emailUnlink}
-          onPress={unlink}
+          onPress={placeError('remove', unlink)}
           disabled={busy}
           testID="account-email-unlink-confirm"
         />
         <TextAction
           label="Keep it"
-          onPress={() => setConfirmingUnlink(false)}
+          onPress={() => {
+            if (busyRef.current) return;
+            unlinkRef.current = false;
+            setConfirmingUnlink(null);
+          }}
+          disabled={busy}
           testID="account-email-unlink-cancel"
         />
       </>
     ) : (
-      <TextAction
+      <DestructiveRow
         label={ACCOUNTS_COPY.emailUnlink}
-        onPress={() => setConfirmingUnlink(true)}
+        onPress={() => setConfirmingUnlink(identifier?.email != null
+          ? { address: identifier.email, since: identifier.since ?? null }
+          : 'account')}
         testID="account-email-unlink"
       />
     );
+  };
+
+  const ground = verified || heldElsewhere ? 'grouped' : 'page';
 
   return (
+  <GroundProvider ground={ground}>
     <View
       style={[
         styles.root,
-        { backgroundColor: t.color.paperGround, paddingBottom: keyboardInset },
+        ground === 'grouped' ? groupedList(t) : { backgroundColor: t.color.paperGround },
+        { paddingBottom: keyboardInset },
       ]}
     >
       <ScreenHeader
@@ -527,21 +625,24 @@ export function AccountEmailScreen({ onBack }: Props) {
         testIDBack="account-email-back"
       />
       <ScrollView
-        contentContainerStyle={[styles.body, { paddingHorizontal: t.layout.gutter }]}
+        contentContainerStyle={[styles.body, { paddingHorizontal: t.layout.gutter, paddingTop: t.space.s4, paddingBottom: t.space.s11 }]}
         keyboardShouldPersistTaps="handled"
       >
         {/* The reading column (the proof pass, 2026-10-08): capped at
             contentMax like Open a room, so an iPad does not run a body
             line to 190 characters. */}
-        <View style={[styles.column, { maxWidth: t.layout.contentMax }]}>
-        <Text style={[t.type.compactBody, { color: t.color.inkBody }]}>
-          {ACCOUNTS_COPY.emailIntro}
+        <View style={[styles.column, { maxWidth: t.layout.contentMax, gap: t.space.s5 }]}>
+        <Text style={[t.type.body, { color: t.color.inkBody }]}>
+          {`${introLead}.`}
         </Text>
+        <InfoDisclosure
+          label={ACCOUNTS_COPY.emailIntroInfoLabel}
+          lines={[introRest.join('. ')]}
+          testID="account-email-intro-info"
+        />
 
-        {error ? <InlineError message={error} testID="account-email-error" /> : null}
-        {notice ? (
-          <InlineNotice tone="pine" message={notice} testID="account-email-notice" />
-        ) : null}
+        {!showForm && !verified && !heldElsewhere && !downgradeError ? errorLine : null}
+        {!showForm && !downgradeNotice ? noticeLine : null}
 
         {loaded && !verified && !heldElsewhere && !stateAnswered && !pending ? (
           <InlineNotice
@@ -552,7 +653,7 @@ export function AccountEmailScreen({ onBack }: Props) {
           />
         ) : null}
 
-        {loaded && !verified && !heldElsewhere && (stateAnswered || pending) ? (
+        {showForm ? (
           <>
             {/* THE UNLINKED SECOND DEVICE: above the field, the notice that
                 fits this device (a fresh install can still join the other
@@ -591,11 +692,14 @@ export function AccountEmailScreen({ onBack }: Props) {
                 testID="account-email-maybe-elsewhere"
               />
             ) : null}
+            <Text style={secondary}>{ACCOUNTS_COPY.emailTitle}</Text>
             <TextInput
               value={emailDraft}
+              onFocus={() => setFocusedField('address')}
+              onBlur={() => setFocusedField(null)}
               onChangeText={setEmailDraft}
               placeholder={ACCOUNTS_COPY.emailPlaceholder}
-              placeholderTextColor={t.color.inkMuted}
+              placeholderTextColor={placeholderColor(t)}
               keyboardAppearance={t.scheme}
               selectionColor={t.color.pine}
               cursorColor={t.color.pine}
@@ -605,27 +709,22 @@ export function AccountEmailScreen({ onBack }: Props) {
               keyboardType="email-address"
               testID="account-email-input"
               style={[
-                t.type.input,
-                styles.input,
-                {
-                  minHeight: t.layout.buttonHeight,
-                  borderRadius: t.radius.button,
-                  backgroundColor: t.color.paperSheet,
-                  color: t.color.inkStrong,
-                  borderWidth: 1,
-                  borderColor: t.color.lineField,
-                },
+                field(t),
+                focusedField === 'address' && fieldFocused(t),
+                error && !verifyError && !downgradeError && fieldError(t),
               ]}
             />
+            {!verifyError && !downgradeError ? errorLine : null}
+            {!downgradeNotice ? noticeLine : null}
             {emailDraft.trim() !== '' && !draftComplete ? (
               <Text
-                style={[t.type.compactBody, { color: t.color.inkMuted }]}
+                style={secondary}
                 testID="account-email-unfinished"
               >
                 {ACCOUNTS_COPY.emailUnfinished}
               </Text>
             ) : null}
-            <PrimaryButton
+            <RequestButton
               label={
                 resendWait > 0
                   ? ACCOUNTS_COPY.requestAgainIn(accounts.formatResendClock(resendWait))
@@ -633,7 +732,7 @@ export function AccountEmailScreen({ onBack }: Props) {
                     ? ACCOUNTS_COPY.emailRequestAgain
                     : ACCOUNTS_COPY.emailRequest
               }
-              onPress={requestCode}
+              onPress={placeError('address', requestCode)}
               disabled={busy || !draftComplete || resendWait > 0}
               testID="account-email-request"
             />
@@ -650,11 +749,13 @@ export function AccountEmailScreen({ onBack }: Props) {
             />
             {codeWindowOpen ? (
               <>
+                <Text style={secondary}>{ACCOUNTS_COPY.codePlaceholder}</Text>
                 <TextInput
                   value={codeDraft}
+                  onFocus={() => setFocusedField('code')}
+                  onBlur={() => setFocusedField(null)}
                   onChangeText={setCodeDraft}
-                  placeholder={ACCOUNTS_COPY.codePlaceholder}
-                  placeholderTextColor={t.color.inkMuted}
+                  placeholderTextColor={placeholderColor(t)}
                   keyboardAppearance={t.scheme}
                   selectionColor={t.color.pine}
                   cursorColor={t.color.pine}
@@ -665,21 +766,16 @@ export function AccountEmailScreen({ onBack }: Props) {
                   textContentType="oneTimeCode"
                   testID="account-email-code"
                   style={[
-                    t.type.utilityData,
-                    styles.input,
-                    {
-                      minHeight: t.layout.buttonHeight,
-                      borderRadius: t.radius.button,
-                      backgroundColor: t.color.paperSheet,
-                      color: t.color.inkStrong,
-                      borderWidth: 1,
-                      borderColor: t.color.lineField,
-                    },
+                    field(t),
+                    t.type.verificationCode,
+                    focusedField === 'code' && fieldFocused(t),
+                    error && verifyError && fieldError(t),
                   ]}
                 />
+                {verifyError ? errorLine : null}
                 <PrimaryButton
                   label={ACCOUNTS_COPY.emailVerify}
-                  onPress={verifyCode}
+                  onPress={placeError('code', verifyCode)}
                   disabled={busy || codeDraft.trim().length !== 6}
                   testID="account-email-verify"
                 />
@@ -688,28 +784,18 @@ export function AccountEmailScreen({ onBack }: Props) {
           </>
         ) : null}
 
-        {loaded && verified ? (
-          <Text
-            style={[t.type.body, { color: t.color.inkStrong }]}
-            testID="account-email-verified"
-          >
-            {ACCOUNTS_COPY.emailVerified(identifier!.email!)}
-          </Text>
-        ) : null}
-        {/* HELD ELSEWHERE (D2): the account holds a verified email this
-            device has no row for — a linked sibling linked it. No input
-            (the server would refuse the attach), no switch (it records
-            the linking device's own decision and lives there), the fact
-            said plainly, and under the same findability heading the one
-            verb that needs no address: Remove (the unlink route carries
-            none). The downgrade below stays. */}
-        {loaded && heldElsewhere ? (
-          <Text
-            style={[t.type.body, { color: t.color.inkStrong }]}
-            testID="account-email-held-elsewhere"
-          >
-            {ACCOUNTS_COPY.emailHeldElsewhere}
-          </Text>
+        {loaded && (verified || heldElsewhere) ? (
+          <View style={[...cell, detailPadding]} testID="account-email-identity">
+            {verified ? (
+              <Text style={[t.type.body, { color: t.color.inkStrong }]} testID="account-email-verified">
+                {ACCOUNTS_COPY.emailVerified(identifier!.email!)}
+              </Text>
+            ) : (
+              <Text style={[t.type.body, { color: t.color.inkStrong }]} testID="account-email-held-elsewhere">
+                {ACCOUNTS_COPY.emailHeldElsewhere}
+              </Text>
+            )}
+          </View>
         ) : null}
 
         {loaded && (verified || heldElsewhere) ? (
@@ -718,7 +804,9 @@ export function AccountEmailScreen({ onBack }: Props) {
                 LOCAL consent record; the wire's 204 is uniform by design
                 and is never treated as a receipt. ONE section heading for
                 both surfaces (the rotor contract counts it once). */}
-            <RuledLabel label={ACCOUNTS_COPY.discoverableTitle} heading />
+            <View>
+            <Text style={heading} accessibilityRole="header">{ACCOUNTS_COPY.discoverableTitle}</Text>
+            <View style={cell}>
             {/* HELD ELSEWHERE (the proof pass, 2026-10-08): the switch shows
                 the ACCOUNT's current bit from the caller-owned state and
                 moves it from here — the consent write is group-keyed — so a
@@ -727,25 +815,31 @@ export function AccountEmailScreen({ onBack }: Props) {
                 readable; otherwise the fact is said and no switch is drawn. */}
             {!verified && facts?.emailFindable !== null && facts?.emailFindable !== undefined ? (
               <>
-                <View style={styles.toggleRow}>
+                <View style={groupedRow(t)}>
+                <View style={rowBody}>
                   <Text
-                    style={[t.type.compactBody, styles.toggleLabel, { color: t.color.inkBody }]}
+                    style={[t.type.body, styles.toggleLabel, { marginRight: t.space.s5, color: t.color.inkBody }]}
                   >
                     {ACCOUNTS_COPY.discoverableLabel}
                   </Text>
                   <Switch
                     value={facts.emailFindable}
-                    onValueChange={toggleDiscoverable}
+                    onValueChange={placeError('discovery', toggleDiscoverable)}
+                    hitSlop={t.space.s4}
                     disabled={busy}
                     accessibilityLabel={ACCOUNTS_COPY.discoverableLabel}
-                    trackColor={{ false: t.color.inkMuted, true: t.color.pine }}
-                    thumbColor={t.color.paperGround}
-                    ios_backgroundColor={t.color.inkMuted}
+                    trackColor={{
+                      false: switchColours(t).trackColor.false,
+                      true: switchColours(t).trackColor.true,
+                    }}
+                    thumbColor={switchColours(t).thumbColor}
+                    ios_backgroundColor={switchColours(t).ios_backgroundColor}
                     testID="discoverable-toggle-elsewhere"
                   />
                 </View>
+                </View>
                 <Text
-                  style={[t.type.compactBody, { color: t.color.inkMuted }]}
+                  style={[...secondary, detailPadding]}
                   testID="account-email-held-findability"
                 >
                   {ACCOUNTS_COPY.emailHeldElsewhereFindability}
@@ -754,7 +848,7 @@ export function AccountEmailScreen({ onBack }: Props) {
             ) : null}
             {!verified && (facts?.emailFindable === null || facts?.emailFindable === undefined) ? (
               <Text
-                style={[t.type.compactBody, { color: t.color.inkBody }]}
+                style={[...secondary, detailPadding]}
                 testID="account-email-held-findability"
               >
                 {ACCOUNTS_COPY.emailHeldElsewhereFindabilityUnknown}
@@ -767,64 +861,70 @@ export function AccountEmailScreen({ onBack }: Props) {
                     device cannot read back — until the owner throws the switch
                     the row is a placeholder, and this sentence says so. */}
                 {identifier!.restoredAt != null ? (
-                  <InlineNotice
-                    tone="quiet"
-                    message={ACCOUNTS_COPY.discoverableRestored}
-                    testID="discoverable-restored"
-                  />
+                  <View style={detailPadding}>
+                    <InlineNotice
+                      tone="quiet"
+                      message={ACCOUNTS_COPY.discoverableRestored}
+                      testID="discoverable-restored"
+                    />
+                  </View>
                 ) : null}
-                <View style={styles.toggleRow}>
+                <View style={groupedRow(t)}>
+                <View style={rowBody}>
                   <Text
-                    style={[t.type.compactBody, styles.toggleLabel, { color: t.color.inkBody }]}
+                    style={[t.type.body, styles.toggleLabel, { marginRight: t.space.s5, color: t.color.inkBody }]}
                   >
                     {ACCOUNTS_COPY.discoverableLabel}
                   </Text>
                   <Switch
                     value={identifier!.discoverable}
-                    onValueChange={toggleDiscoverable}
+                    onValueChange={placeError('discovery', toggleDiscoverable)}
+                    hitSlop={t.space.s4}
                     disabled={busy}
                     accessibilityLabel={ACCOUNTS_COPY.discoverableLabel}
                     // Painted here, or the control paints itself iOS system
-                    // green — a hue in neither palette. Pine when
-                    // on; when off, the muted ink (the proof pass, 2026-10-08:
-                    // the inset paper's OFF track measured 1.27:1 against the
-                    // white page, and the ink knob 2.7:1 on pine). The knob is
-                    // the PAGE colour — white on light pine (6.5:1), the dark
-                    // ground on the lighter dark-mode pine (7:1) — and reads on
-                    // the gray OFF track at 6:1 either way.
-                    trackColor={{ false: t.color.inkMuted, true: t.color.pine }}
-                    thumbColor={t.color.paperGround}
-                    ios_backgroundColor={t.color.inkMuted}
+                    // green: every switch's colours, from one place (recipes).
+                    trackColor={{
+                      false: switchColours(t).trackColor.false,
+                      true: switchColours(t).trackColor.true,
+                    }}
+                    thumbColor={switchColours(t).thumbColor}
+                    ios_backgroundColor={switchColours(t).ios_backgroundColor}
                     testID="discoverable-toggle"
                   />
+                </View>
                 </View>
                 {/* PER-CLASS truth on the email toggle too: with the phone class live, "by this email or
                     anything else" would overpromise — the feature-gated variant
                     scopes the sentence to THIS class and says the per-class mirror.
                     When phone UI is disabled, the email-only wording applies. */}
-                <InfoDisclosure
-                  label={ACCOUNTS_COPY.discoverableExplainLabel}
-                  lines={
-                    PHONE_UI_ENABLED
-                      ? ACCOUNTS_PHONE_COPY.emailDiscoverableExplainBoth
-                      : ACCOUNTS_COPY.discoverableExplain
-                  }
-                  testID="discoverable-info"
-                />
+                <View style={{ paddingHorizontal: t.space.s6 }}>
+                  <InfoDisclosure
+                    label={ACCOUNTS_COPY.discoverableExplainLabel}
+                    lines={
+                      PHONE_UI_ENABLED
+                        ? ACCOUNTS_PHONE_COPY.emailDiscoverableExplainBoth
+                        : ACCOUNTS_COPY.discoverableExplain
+                    }
+                    testID="discoverable-info"
+                  />
+                </View>
               </>
             ) : null}
 
-            {unlinkControls(
-              verified
-                ? ACCOUNTS_COPY.emailUnlinkConfirm(identifier!.email!)
-                : ACCOUNTS_COPY.emailHeldElsewhereUnlinkConfirm,
-            )}
+            </View>
+            </View>
+            {discoveryError ? errorLine : null}
+            {unlinkControls()}
+            {!downgradeError && !discoveryError ? errorLine : null}
           </>
         ) : null}
 
         {/* Downgrade to anonymous: offered whenever anything
             account-shaped exists to shed. */}
-        <RuledLabel label={ACCOUNTS_COPY.downgradeTitle} heading />
+        <Text style={[heading, { marginBottom: t.space.s0 }]} accessibilityRole="header">
+          {ACCOUNTS_COPY.downgradeTitle}
+        </Text>
         {/* The downgrade names every identifier it removes: it takes the
             phone claim and the local
             phone row too, so the feature-gated variant discloses the class
@@ -836,46 +936,82 @@ export function AccountEmailScreen({ onBack }: Props) {
         </Text>
         {confirmingDowngrade ? (
           <>
-            <Text style={[t.type.body, { color: t.color.inkStrong }]}>
-              {PHONE_UI_ENABLED
-                ? ACCOUNTS_PHONE_COPY.downgradeConfirmBoth
-                : ACCOUNTS_COPY.downgradeConfirm}
-            </Text>
-            <PrimaryButton
+            <Text style={[t.type.bodyStrong, { color: t.color.inkStrong }]}>{`${downgradeQuestion}?`}</Text>
+            <Text style={[t.type.compactBody, { color: t.color.inkBody }]}>{downgradeDetails.join('? ')}</Text>
+            <OutlineButton
+              tone="danger"
               label={ACCOUNTS_COPY.downgradeAction}
-              onPress={downgrade}
+              onPress={placeError('accountRemoval', downgrade)}
               disabled={busy}
               testID="account-downgrade-confirm"
             />
             <TextAction
               label="Keep my account as it is"
-              onPress={() => setConfirmingDowngrade(false)}
+              onPress={() => {
+                if (busyRef.current) return;
+                downgradeRef.current = false;
+                setConfirmingDowngrade(false);
+              }}
+              disabled={busy}
               testID="account-downgrade-cancel"
             />
           </>
         ) : (
-          <TextAction
+          <DestructiveRow
             label={ACCOUNTS_COPY.downgradeAction}
             onPress={() => setConfirmingDowngrade(true)}
             testID="account-downgrade"
           />
         )}
+        {downgradeError ? errorLine : null}
+        {downgradeNotice ? noticeLine : null}
         </View>
       </ScrollView>
+    </View>
+  </GroundProvider>
+  );
+}
+
+function DestructiveRow({ label, onPress, testID }: {
+  label: string;
+  onPress: () => void;
+  testID: string;
+}) {
+  const t = useTheme();
+  // On the grouped ground the row stands in a cell of its own. On the page
+  // there is no cell to see, so the label starts on the edge of the
+  // paragraph above it, and the pressed wash reaches past the label the way
+  // an information line's does.
+  const onPage = useGround() === 'page';
+  return (
+    <View style={onPage ? undefined : [groupedCell(t), { marginHorizontal: t.space.s0 }]}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        accessibilityState={{ disabled: false }}
+        onPress={onPress}
+        testID={testID}
+        style={({ pressed }) => [
+          groupedRow(t),
+          onPage && {
+            paddingLeft: t.space.s4,
+            marginHorizontal: -t.space.s4,
+            borderRadius: t.radius.button,
+          },
+          pressed && { backgroundColor: t.color.dangerWash },
+        ]}
+      >
+        <View style={groupedRowBody(t, true)}>
+          <Text style={[t.type.body, { color: t.color.danger }]}>{label}</Text>
+        </View>
+      </Pressable>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  body: { paddingTop: 8, paddingBottom: 48, alignItems: 'center' },
-  /** Full width until contentMax caps it — the Open a room pattern. */
-  column: { width: '100%', gap: 14 },
-  input: { paddingHorizontal: 14 },
-  toggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  toggleLabel: { flex: 1, marginRight: 12 },
+  body: { alignItems: 'center' },
+  column: { width: '100%' },
+  toggleLabel: { flex: 1 },
 });

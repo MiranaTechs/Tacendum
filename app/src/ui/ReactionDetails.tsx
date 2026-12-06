@@ -2,6 +2,8 @@ import React from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useTheme } from '../theme';
 import { CloseGlyph } from './AttachGlyph';
+import { TextAction } from './primitives';
+import { card } from './recipes';
 
 export interface ReactionDetailPerson {
   /** Stable local key only. It is never rendered or spoken. */
@@ -36,21 +38,14 @@ export function ReactionDetails({
   return (
     <View
       testID={`reaction-details-${msgId}`}
-      style={[
-        styles.panel,
-        {
-          backgroundColor: t.color.paperLayer,
-          borderColor: t.color.lineSoft,
-          borderRadius: t.radius.drawer,
-        },
-      ]}
+      style={[card(t), styles.panel, { width: t.layout.railWidth, marginTop: t.space.s2 }]}
     >
-      <View style={styles.header}>
+      <View style={[styles.header, { gap: t.space.s4 }]}>
         <Text
           style={[
-            t.type.compactStrong,
+            t.type.sectionTitle,
             styles.heading,
-            { color: t.color.inkStrong },
+            { color: t.color.inkMuted },
           ]}
         >
           {emoji} {count} {count === 1 ? 'reaction' : 'reactions'}
@@ -60,28 +55,27 @@ export function ReactionDetails({
           accessibilityRole="button"
           accessibilityLabel="Close reaction details"
           testID={`reaction-close-${msgId}`}
-          hitSlop={8}
           style={({ pressed }) => [
             styles.close,
-            { borderRadius: t.radius.circle },
+            { borderRadius: t.radius.circle, width: t.layout.touchTarget, minHeight: t.layout.touchTarget },
             pressed && { backgroundColor: t.color.pineWash },
           ]}
         >
-          <CloseGlyph size={16} color={t.color.inkMuted} />
+          <CloseGlyph size={t.layout.icon.chevron} color={t.color.inkMuted} />
         </Pressable>
       </View>
-      <ScrollView nestedScrollEnabled style={styles.peopleScroll} contentContainerStyle={styles.people}>
+      <ScrollView nestedScrollEnabled style={styles.peopleScroll} contentContainerStyle={{ gap: t.space.s3, paddingBottom: t.space.s4 }}>
         {people.map(person => (
           <Text
             key={person.key}
-            style={[t.type.compactBody, { color: t.color.inkBody }]}
+            style={[t.type.body, { color: t.color.inkBody }]}
           >
             {person.label}
           </Text>
         ))}
       </ScrollView>
-      <View style={[styles.actions, { borderTopColor: t.color.lineSoft }]}>
-        <DetailAction
+      <View style={[styles.actions, { borderTopColor: t.color.lineSoft, borderTopWidth: t.hairline, gap: t.space.s1 }]}>
+        <TextAction
           label={includesMine ? 'Change' : 'Add reaction'}
           testID={
             includesMine ? `reaction-change-${msgId}` : `reaction-add-${msgId}`
@@ -90,8 +84,9 @@ export function ReactionDetails({
           onPress={onChange}
         />
         {includesMine ? (
-          <DetailAction
+          <TextAction
             label="Remove"
+            tone="danger"
             testID={`reaction-remove-${msgId}`}
             disabled={disabled}
             onPress={onRemove}
@@ -102,82 +97,16 @@ export function ReactionDetails({
   );
 }
 
-function DetailAction({
-  label,
-  testID,
-  disabled,
-  onPress,
-}: {
-  label: string;
-  testID: string;
-  disabled: boolean;
-  onPress: () => void;
-}) {
-  const t = useTheme();
-  return (
-    <Pressable
-      onPress={onPress}
-      disabled={disabled}
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityState={{ disabled }}
-      testID={testID}
-      style={({ pressed }) => [
-        styles.action,
-        { borderRadius: t.radius.button },
-        pressed && { backgroundColor: t.color.pineWash },
-      ]}
-    >
-      <Text
-        style={[
-          t.type.compactStrong,
-          { color: disabled ? t.color.inkMuted : t.color.pine },
-        ]}
-      >
-        {label}
-      </Text>
-    </Pressable>
-  );
-}
-
 const styles = StyleSheet.create({
-  panel: {
-    width: 228,
-    maxWidth: '92%',
-    borderWidth: StyleSheet.hairlineWidth,
-    marginTop: 4,
-    paddingHorizontal: 12,
-    paddingTop: 6,
-  },
-  header: {
-    minHeight: 44,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
+  panel: { maxWidth: '92%' },
+  header: { flexDirection: 'row', alignItems: 'center' },
   heading: { flex: 1, flexShrink: 1 },
-  close: {
-    width: 44,
-    minHeight: 44,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+  close: { alignItems: 'center', justifyContent: 'center' },
   peopleScroll: { maxHeight: 220 },
-  people: { gap: 5, paddingBottom: 10 },
   actions: {
-    minHeight: 45,
-    borderTopWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'flex-end',
-    gap: 2,
-  },
-  action: {
-    minHeight: 44,
-    minWidth: 72,
-    paddingHorizontal: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
 });

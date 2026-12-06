@@ -41,7 +41,7 @@ const T0 = new Date('2026-07-25T12:00:00').getTime();
 const PEER = '01HQZZZZ00000000000000000A';
 
 const LINE =
-  'You found this account through the server. Verify the safety number in person to be sure.';
+  'You found this account through the server. Compare safety numbers in person to make sure it’s them.';
 
 const THEIRS = {
   msgId: '01THEIRS',

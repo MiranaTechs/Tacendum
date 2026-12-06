@@ -212,10 +212,10 @@ const textOf = (tree: ReactTestRenderer.ReactTestRenderer, testID: string): stri
 test('the screen says only the machine account that owns the room can change who is in it, and that the person can leave', async () => {
   const tree = await mount();
   expect(textOf(tree, 'room-owner-line')).toBe(
-    'Only the machine account that owns this room can change its membership. You can leave or start a new room.',
+    'Only the machine account that created this group can change its membership. You can leave or start a new group.',
   );
   expect(ROOM_COPY.machineOwns).toBe(
-    'Only the machine account that owns this room can change its membership. You can leave or start a new room.',
+    'Only the machine account that created this group can change its membership. You can leave or start a new group.',
   );
   expect(tree.root.findAll(n => n.props.testID === 'room-leave').length).toBeGreaterThan(0);
   // Nobody but the owner can add here: this phone offers no Add.

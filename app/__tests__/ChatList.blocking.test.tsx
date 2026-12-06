@@ -103,7 +103,6 @@ async function renderList(): Promise<ReactTestRenderer.ReactTestRenderer> {
         onOpenChat={jest.fn()}
         onOpenProfile={jest.fn()}
         onStartChat={jest.fn()}
-        onStartRoom={jest.fn()}
       />,
     );
   });

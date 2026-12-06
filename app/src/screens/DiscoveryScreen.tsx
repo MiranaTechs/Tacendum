@@ -26,6 +26,7 @@ import {
   ScreenHeader,
   TextAction,
 } from '../ui/primitives';
+import * as recipes from '../ui/recipes';
 
 interface Props {
   onBack: () => void;
@@ -78,6 +79,8 @@ export function DiscoveryScreen({ onBack, onOpenChat, onOpenAccountEmail }: Prop
   const t = useTheme();
   const keyboardInset = useKeyboardInset();
   const [typed, setTyped] = useState('');
+  /** Whether the field has focus, for its outline only. */
+  const [focused, setFocused] = useState(false);
   const [classSel, setClassSel] = useState<db.IdentifierKind>(db.EMAIL_KIND);
   const [phase, setPhase] = useState<
     | { name: 'idle' }
@@ -269,7 +272,7 @@ export function DiscoveryScreen({ onBack, onOpenChat, onOpenAccountEmail }: Prop
         contentContainerStyle={[styles.body, { paddingHorizontal: t.layout.gutter }]}
         keyboardShouldPersistTaps="handled"
       >
-        <Text style={[t.type.compactBody, { color: t.color.inkBody }]}>
+        <Text style={[t.type.secondary, { color: t.color.inkMuted }]}>
           {searchingUsername
             ? ACCOUNTS_USERNAME_COPY.findNote
             : searchingNumber
@@ -314,9 +317,10 @@ export function DiscoveryScreen({ onBack, onOpenChat, onOpenAccountEmail }: Prop
                   style={[
                     styles.classChip,
                     {
+                      minHeight: t.layout.touchTarget,
                       borderRadius: t.radius.button,
                       borderWidth: 1,
-                      borderColor: selected ? t.color.pine : t.color.lineStrong,
+                      borderColor: selected ? t.color.pine : t.color.lineField,
                       backgroundColor: t.color.paperSheet,
                     },
                   ]}
@@ -384,6 +388,8 @@ export function DiscoveryScreen({ onBack, onOpenChat, onOpenAccountEmail }: Prop
             setPhase(current => (current.name === 'idle' ? current : { name: 'idle' }));
           }}
           onSubmitEditing={search}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
           placeholder={
             searchingUsername
               ? ACCOUNTS_USERNAME_COPY.findPlaceholder
@@ -391,7 +397,7 @@ export function DiscoveryScreen({ onBack, onOpenChat, onOpenAccountEmail }: Prop
                 ? ACCOUNTS_PHONE_COPY.numberPlaceholder
                 : ACCOUNTS_COPY.emailPlaceholder
           }
-          placeholderTextColor={t.color.inkMuted}
+          placeholderTextColor={recipes.placeholderColor(t)}
           keyboardAppearance={t.scheme}
           selectionColor={t.color.pine}
           cursorColor={t.color.pine}
@@ -410,18 +416,7 @@ export function DiscoveryScreen({ onBack, onOpenChat, onOpenAccountEmail }: Prop
           }
           returnKeyType="search"
           testID="discovery-input"
-          style={[
-            t.type.input,
-            styles.input,
-            {
-              minHeight: t.layout.buttonHeight,
-              borderRadius: t.radius.button,
-              backgroundColor: t.color.paperSheet,
-              color: t.color.inkStrong,
-              borderWidth: 1,
-              borderColor: t.color.lineField,
-            },
-          ]}
+          style={[recipes.field(t), focused && recipes.fieldFocused(t)]}
         />
         <PrimaryButton
           label={ACCOUNTS_COPY.discoverSearch}
@@ -486,23 +481,19 @@ export function DiscoveryScreen({ onBack, onOpenChat, onOpenAccountEmail }: Prop
             accessibilityRole="button"
             accessibilityLabel={ACCOUNTS_COPY.discoverResult(phase.typedEmail)}
             testID="discovery-result"
+            // The shared card, pressable as a whole, as it always was.
             style={({ pressed }) => [
-              styles.card,
-              {
-                borderRadius: t.radius.button,
-                backgroundColor: pressed ? t.color.pineWash : t.color.paperSheet,
-                borderWidth: 1,
-                borderColor: t.color.lineStrong,
-              },
+              recipes.card(t),
+              pressed && { backgroundColor: t.color.pineWash },
             ]}
           >
-            <Text style={[t.type.body, { color: t.color.inkStrong }]}>
+            <Text style={[t.type.rowTitle, { color: t.color.inkStrong }]}>
               {ACCOUNTS_COPY.discoverResult(phase.typedEmail)}
             </Text>
-            <Text style={[t.type.compactBody, styles.cardLine, { color: t.color.inkMuted }]}>
+            <Text style={[t.type.secondary, styles.cardLine, { color: t.color.inkMuted }]}>
               {ACCOUNTS_COPY.discoverResultDevices(phase.deviceCount)}
             </Text>
-            <Text style={[t.type.compactBody, styles.cardLine, { color: t.color.inkMuted }]}>
+            <Text style={[t.type.secondary, styles.cardLine, { color: t.color.inkMuted }]}>
               {/* The class that produced this card: switching
                   classes resets the phase, so the selection and the result
                   can never disagree here. */}
@@ -543,11 +534,9 @@ export function DiscoveryScreen({ onBack, onOpenChat, onOpenAccountEmail }: Prop
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  body: { paddingTop: 8, paddingBottom: 48, gap: 14 },
-  input: { paddingHorizontal: 14 },
-  card: { padding: 14 },
-  cardLine: { marginTop: 6 },
-  cardAction: { marginTop: 10 },
-  classRow: { flexDirection: 'row', gap: 10 },
-  classChip: { paddingHorizontal: 14, paddingVertical: 8 },
+  body: { paddingTop: 8, paddingBottom: 48, gap: 12 },
+  cardLine: { marginTop: 4 },
+  cardAction: { marginTop: 8 },
+  classRow: { flexDirection: 'row', gap: 8 },
+  classChip: { justifyContent: 'center', paddingHorizontal: 16, paddingVertical: 8 },
 });

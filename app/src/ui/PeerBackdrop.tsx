@@ -80,6 +80,15 @@ export function PeerBackdrop({
   );
 }
 
+/**
+ * The letters' size belongs to the surface they stand on, not to the text
+ * scale: they never grow with the system setting. Surface-sized on the full
+ * call screen, and smaller in a 110-point corner, which surface-sized letters
+ * would overflow.
+ */
+const SURFACE_LETTERS = 96;
+const CORNER_LETTERS = 32;
+
 function makeStyles(theme: ReturnType<typeof useTheme>) {
   return StyleSheet.create({
     /** The person at SURFACE size. The wrapper carries the no-photo ground —
@@ -105,16 +114,19 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
       right: 0,
       bottom: 0,
     },
+    /** In the row title's weight, as `Avatar` letters a circle. */
     backdropMonogram: {
+      ...theme.type.rowTitle,
       color: theme.color.mediaInk,
-      fontSize: 96,
-      fontWeight: '600',
+      fontSize: SURFACE_LETTERS,
+      lineHeight: Math.round(SURFACE_LETTERS * 1.25),
     },
     /** The corner is 110pt wide; the surface-sized letters would clip it. */
     backdropMonogramSmall: {
+      ...theme.type.rowTitle,
       color: theme.color.mediaInk,
-      fontSize: 32,
-      fontWeight: '600',
+      fontSize: CORNER_LETTERS,
+      lineHeight: Math.round(CORNER_LETTERS * 1.25),
     },
   });
 }

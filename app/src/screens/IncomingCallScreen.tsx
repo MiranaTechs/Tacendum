@@ -116,7 +116,10 @@ export function IncomingCallScreen({
         style={styles.scroll}
         contentContainerStyle={[
           styles.content,
-          { paddingTop: insets.top + 40, paddingBottom: insets.bottom + 32 },
+          {
+            paddingTop: insets.top + theme.space.s10,
+            paddingBottom: insets.bottom + theme.space.s9,
+          },
         ]}
         contentInsetAdjustmentBehavior="never"
         showsVerticalScrollIndicator={false}
@@ -135,6 +138,9 @@ export function IncomingCallScreen({
           <Text
             style={styles.peer}
             numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.7}
+            maxFontSizeMultiplier={1.3}
             accessibilityRole="header"
           >
             {shownName}
@@ -238,15 +244,15 @@ function AnswerButton({
       style={({ pressed }) => [
         {
           minHeight: 56,
-          minWidth: 44,
+          minWidth: theme.layout.touchTarget,
           flexBasis: basis,
           flexGrow: basis === undefined ? 0 : 1,
           flexShrink: 0,
           alignItems: 'center',
           justifyContent: 'center',
           borderRadius: 28,
-          paddingHorizontal: 12,
-          paddingVertical: 16,
+          paddingHorizontal: theme.space.s5,
+          paddingVertical: theme.space.s6,
           backgroundColor:
             pressed && !action && !disabled ? theme.color.paperInset : background,
           ...(ring === null ? null : { borderWidth: 1, borderColor: ring }),
@@ -258,15 +264,15 @@ function AnswerButton({
           {pressed && action ? <PressShade radius={28} theme={theme} /> : null}
           <Text
             style={{
+              ...theme.type.button,
               color: disabled
                 ? surface.disabledGlyph
                 : action
                   ? surface.actionGlyph
                   : surface.idleGlyph,
-              fontSize: 15,
-              fontWeight: '600',
               textAlign: 'center',
             }}
+            maxFontSizeMultiplier={1.6}
           >
             {label}
           </Text>
@@ -291,32 +297,34 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
     content: {
       flexGrow: 1,
       justifyContent: 'space-between',
-      paddingHorizontal: 20,
-      gap: 32,
+      paddingHorizontal: theme.space.s7,
+      gap: theme.space.s9,
     },
-    identity: { alignItems: 'center', gap: 12 },
+    identity: { alignItems: 'center', gap: theme.space.s5 },
     /** Placement only: the `Avatar` inside draws the whole face, the app's
-     * one face for a person — the photo in its hairline ring, or white
-     * letters on the solid forest disc in both appearances. */
+     * one face for a person — the photo in its hairline ring, or their
+     * initials ("?" with no name) on the circle pair their ID picks. */
     avatar: {
       width: 112,
       height: 112,
-      borderRadius: 56,
+      borderRadius: theme.radius.circle,
       alignItems: 'center',
       justifyContent: 'center',
     },
-    peer: { color: surface.ink, fontSize: 24, fontWeight: '600' },
-    kind: { color: surface.inkMuted, fontSize: 15 },
+    /** The caller's name: the display title, one line. */
+    peer: { ...theme.type.display, color: surface.ink },
+    /** The call's state. */
+    kind: { ...theme.type.secondary, color: surface.inkMuted },
     note: {
+      ...theme.type.compactBody,
       color: surface.inkMuted,
-      fontSize: 13,
       textAlign: 'center',
     },
-    actions: { gap: 12 },
+    actions: { gap: theme.space.s5 },
     secondaryActions: {
       flexDirection: 'row',
       flexWrap: 'wrap',
-      gap: 12,
+      gap: theme.space.s5,
       alignItems: 'stretch',
     },
   });

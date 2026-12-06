@@ -91,13 +91,20 @@ import * as db from '../src/db';
 import { AUTH_TOKEN_KEY, messaging } from '../src/messaging';
 import { CallsScreen } from '../src/screens/CallsScreen';
 import { ChatListScreen } from '../src/screens/ChatListScreen';
+import { AccountEmailScreen } from '../src/screens/AccountEmailScreen';
 import { ChatThreadScreen } from '../src/screens/ChatThreadScreen';
+import { LinkedDevicesScreen } from '../src/screens/LinkedDevicesScreen';
 import { LockScreen } from '../src/screens/LockScreen';
+import { SettingsScreen } from '../src/screens/SettingsScreen';
 import { session } from '../src/session';
 import { EmptyDetail } from '../src/ui/EmptyDetail';
 import { QuietRoom } from '../src/ui/QuietRoom';
 import { TabBar } from '../src/ui/TabBar';
-import { deriveSurfaceFacts, wideVisibleSurface } from '../src/visibleSurface';
+import {
+  compactVisibleSurface,
+  deriveSurfaceFacts,
+  wideVisibleSurface,
+} from '../src/visibleSurface';
 
 // The App graph loads at suite setup, never inside a test's clock (the
 // GroupCallScreen.test.tsx lesson); the render still pays react-native's
@@ -379,6 +386,338 @@ test('a Calls-origin thread shows the Calls list in the pane — the same origin
   expect(tree.root.findByType(TabBar).props.active).toBe('calls');
 });
 
+test('the Settings tab stands in the list pane, with the rail under it and plain ground beside its root', async () => {
+  setWindow(1024, 768);
+  const tree = await bootApp();
+  await ReactTestRenderer.act(async () => {
+    devNav()({ name: 'settings' });
+  });
+  await ReactTestRenderer.act(async () => {
+    await flush();
+  });
+  const listPane = () =>
+    tree.root.find(
+      node => String(node.type) === 'View' && node.props.testID === 'list-pane',
+    );
+  const detailPane = () =>
+    tree.root.find(
+      node => String(node.type) === 'View' && node.props.testID === 'detail-pane',
+    );
+  expect(listPane().findAllByType(SettingsScreen).length).toBe(1);
+  expect(tree.root.findAllByType(SettingsScreen).length).toBe(1);
+  expect(tree.root.findAllByType(ChatListScreen).length).toBe(0);
+  expect(tree.root.findByType(TabBar).props.active).toBe('settings');
+  // Beside the root, with no section open: no routed surface and not the
+  // chat list's empty detail, whose sentence is about choosing a chat.
+  expect(tree.root.findAllByType(EmptyDetail).length).toBe(0);
+  expect(paneCount(tree, 'settings-empty-detail')).toBe(1);
+  // The Settings root is a tab: no Back control of its own.
+  expect(
+    tree.root.findAll(node => node.props.testID === 'settings-back'),
+  ).toHaveLength(0);
+
+  // A section opens in the detail pane, and the list pane keeps the root.
+  await ReactTestRenderer.act(async () => {
+    tree.root
+      .findAll(
+        node =>
+          node.props.testID === 'settings-category-privacy' &&
+          typeof node.props.onPress === 'function',
+      )[0]!
+      .props.onPress();
+  });
+  expect(listPane().findAllByType(SettingsScreen).length).toBe(1);
+  expect(
+    listPane().findAll(node => node.props.testID === 'settings-category-privacy')
+      .length,
+  ).toBeGreaterThan(0);
+  expect(
+    listPane().findAll(node => node.props.testID === 'settings-lock-enable'),
+  ).toHaveLength(0);
+  expect(
+    detailPane().findAll(node => node.props.testID === 'settings-lock-enable')
+      .length,
+  ).toBeGreaterThan(0);
+  expect(paneCount(tree, 'settings-empty-detail')).toBe(0);
+
+  // The rail's Settings tab opens the root again, with nothing beside it.
+  await ReactTestRenderer.act(async () => {
+    tree.root.findByType(TabBar).props.onSelect('settings');
+  });
+  expect(
+    listPane().findAll(node => node.props.testID === 'settings-category-privacy')
+      .length,
+  ).toBeGreaterThan(0);
+  expect(paneCount(tree, 'settings-empty-detail')).toBe(1);
+
+  // What Settings opens stands beside the root too: Linked devices…
+  await ReactTestRenderer.act(async () => {
+    devNav()({ name: 'linkedDevices' });
+  });
+  expect(paneCount(tree, 'list-pane')).toBe(1);
+  expect(listPane().findAllByType(SettingsScreen).length).toBe(1);
+  expect(detailPane().findAllByType(LinkedDevicesScreen).length).toBe(1);
+  expect(tree.root.findByType(TabBar).props.active).toBe('settings');
+  // …and the Email screen of Account.
+  await ReactTestRenderer.act(async () => {
+    devNav()({ name: 'accountEmail' });
+  });
+  expect(listPane().findAllByType(SettingsScreen).length).toBe(1);
+  expect(detailPane().findAllByType(AccountEmailScreen).length).toBe(1);
+  // A section chosen in the list pane takes that screen's place.
+  await ReactTestRenderer.act(async () => {
+    listPane()
+      .findAll(
+        node =>
+          node.props.testID === 'settings-category-account' &&
+          typeof node.props.onPress === 'function',
+      )[0]!
+      .props.onPress();
+  });
+  expect(detailPane().findAllByType(AccountEmailScreen)).toHaveLength(0);
+  expect(
+    detailPane().findAll(node => node.props.testID === 'settings-account-email').length,
+  ).toBeGreaterThan(0);
+
+  // And the rail leaves for Chats.
+  await ReactTestRenderer.act(async () => {
+    devNav()({ name: 'settings' });
+  });
+  await ReactTestRenderer.act(async () => {
+    tree.root.findByType(TabBar).props.onSelect('chats');
+  });
+  await ReactTestRenderer.act(async () => {
+    await flush();
+  });
+  expect(tree.root.findAllByType(SettingsScreen).length).toBe(0);
+  expect(tree.root.findAllByType(ChatListScreen).length).toBe(1);
+  expect(tree.root.findAllByType(EmptyDetail).length).toBe(1);
+});
+
+test('with any section of Settings open on a wide window, neither pane is empty, and its Back closes it to the root', async () => {
+  setWindow(1024, 768);
+  const tree = await bootApp();
+  await ReactTestRenderer.act(async () => {
+    devNav()({ name: 'settings' });
+  });
+  await ReactTestRenderer.act(async () => {
+    await flush();
+  });
+  const listPane = () =>
+    tree.root.find(
+      node => String(node.type) === 'View' && node.props.testID === 'list-pane',
+    );
+  const detailPane = () =>
+    tree.root.find(
+      node => String(node.type) === 'View' && node.props.testID === 'detail-pane',
+    );
+  const sections = listPane()
+    .findAll(
+      node =>
+        typeof node.props.testID === 'string' &&
+        node.props.testID.startsWith('settings-category-') &&
+        typeof node.props.onPress === 'function',
+    )
+    .map(node => node.props.testID as string)
+    .filter((id, i, all) => all.indexOf(id) === i);
+  for (const section of [
+    'account',
+    'privacy',
+    'chats',
+    'notifications',
+    'appearance',
+    'about',
+  ]) {
+    expect(sections).toContain(`settings-category-${section}`);
+  }
+
+  for (const id of sections) {
+    await ReactTestRenderer.act(async () => {
+      listPane()
+        .findAll(node => node.props.testID === id && typeof node.props.onPress === 'function')[0]!
+        .props.onPress();
+    });
+    await ReactTestRenderer.act(async () => {
+      await flush();
+    });
+    // The root stays in the list pane, the section fills the detail pane.
+    expect([id, paneCount(tree, 'settings-empty-detail')]).toEqual([id, 0]);
+    expect(listPane().findAll(node => node.props.testID === id).length).toBeGreaterThan(0);
+    expect(detailPane().findAllByType(SettingsScreen).length).toBe(1);
+    expect(
+      detailPane().findAll(
+        node => node.props.testID === 'settings-back' && typeof node.props.onPress === 'function',
+      ).length,
+    ).toBeGreaterThan(0);
+    expect(tree.root.findByType(TabBar).props.active).toBe('settings');
+  }
+
+  // The section's own Back closes it, as on a phone, and the root is left
+  // beside the plain ground.
+  await ReactTestRenderer.act(async () => {
+    detailPane()
+      .findAll(
+        node => node.props.testID === 'settings-back' && typeof node.props.onPress === 'function',
+      )[0]!
+      .props.onPress();
+  });
+  expect(paneCount(tree, 'settings-empty-detail')).toBe(1);
+  expect(detailPane().findAllByType(SettingsScreen)).toHaveLength(0);
+  expect(
+    (globalThis as unknown as Record<string, unknown>).TacendumDevRoute,
+  ).toBe('settings');
+});
+
+test('on a phone, a section of Settings still replaces the root on the one pane', async () => {
+  setWindow(390, 844);
+  const tree = await bootApp();
+  await ReactTestRenderer.act(async () => {
+    devNav()({ name: 'settings' });
+  });
+  await ReactTestRenderer.act(async () => {
+    tree.root
+      .findAll(
+        node =>
+          node.props.testID === 'settings-category-privacy' &&
+          typeof node.props.onPress === 'function',
+      )[0]!
+      .props.onPress();
+  });
+  expect(paneCount(tree, 'list-pane')).toBe(0);
+  expect(tree.root.findAllByType(SettingsScreen).length).toBe(1);
+  expect(
+    tree.root.findAll(node => node.props.testID === 'settings-lock-enable').length,
+  ).toBeGreaterThan(0);
+  expect(
+    tree.root.findAll(node => node.props.testID === 'settings-category-privacy'),
+  ).toHaveLength(0);
+  expect(tree.root.findAll(n => n.props.accessibilityRole === 'tablist')).toHaveLength(0);
+
+  // Linked devices takes the whole window, as before.
+  await ReactTestRenderer.act(async () => {
+    devNav()({ name: 'linkedDevices' });
+  });
+  expect(tree.root.findAllByType(LinkedDevicesScreen).length).toBe(1);
+  expect(tree.root.findAllByType(SettingsScreen)).toHaveLength(0);
+});
+
+test('the profile the Settings card opens stands beside Settings; choosing a section there opens it in its place', async () => {
+  setWindow(1024, 768);
+  const tree = await bootApp();
+  await ReactTestRenderer.act(async () => {
+    devNav()({ name: 'settings' });
+  });
+  await ReactTestRenderer.act(async () => {
+    await flush();
+  });
+  const pressFirst = async (testID: string) => {
+    await ReactTestRenderer.act(async () => {
+      tree.root
+        .findAll(
+          node =>
+            node.props.testID === testID && typeof node.props.onPress === 'function',
+        )[0]!
+        .props.onPress();
+    });
+  };
+  const listPane = () =>
+    tree.root.find(
+      node => String(node.type) === 'View' && node.props.testID === 'list-pane',
+    );
+  const detailPane = () =>
+    tree.root.find(
+      node => String(node.type) === 'View' && node.props.testID === 'detail-pane',
+    );
+
+  await pressFirst('settings-profile-card');
+  expect(
+    (globalThis as unknown as Record<string, unknown>).TacendumDevRoute,
+  ).toBe('profile');
+  expect(listPane().findAllByType(SettingsScreen).length).toBe(1);
+  expect(
+    detailPane().findAll(node => node.props.testID === 'profile-edit').length,
+  ).toBeGreaterThan(0);
+  expect(tree.root.findByType(TabBar).props.active).toBe('settings');
+
+  // A section chosen in the list pane takes the profile's place beside it.
+  await pressFirst('settings-category-appearance');
+  expect(
+    (globalThis as unknown as Record<string, unknown>).TacendumDevRoute,
+  ).toBe('settings');
+  expect(paneCount(tree, 'settings-empty-detail')).toBe(0);
+  expect(
+    detailPane().findAll(node => node.props.testID === 'profile-edit'),
+  ).toHaveLength(0);
+  expect(
+    detailPane().findAll(node => node.props.testID === 'settings-appearance-light')
+      .length,
+  ).toBeGreaterThan(0);
+  expect(
+    listPane().findAll(node => node.props.testID === 'settings-category-appearance')
+      .length,
+  ).toBeGreaterThan(0);
+});
+
+test('beside the Settings root, a section or a screen Settings opens is classified for screenshots exactly as when it stood alone', () => {
+  const quiet = { call: { name: 'idle', call: null }, groupCall: null };
+  // The Settings root and its section are one route name: the section in the
+  // pane beside the root answers every fact as the root alone did.
+  expect(
+    deriveSurfaceFacts(
+      wideVisibleSurface({ name: 'settings' }, { name: 'settings' }, quiet),
+    ),
+  ).toEqual(deriveSurfaceFacts(wideVisibleSurface({ name: 'settings' }, null, quiet)));
+  // Linked devices and the Account screens stood on the whole window; beside
+  // the root they answer as they did there.
+  for (const name of [
+    'linkedDevices',
+    'linkDevice',
+    'accountEmail',
+    'accountPhone',
+    'accountUsername',
+  ] as const) {
+    expect([
+      name,
+      deriveSurfaceFacts(wideVisibleSurface({ name: 'settings' }, { name }, quiet)),
+    ]).toEqual([name, deriveSurfaceFacts(compactVisibleSurface({ name }, quiet))]);
+  }
+});
+
+test('beside the Settings tab a screenshot discloses nothing and a capture is covered', async () => {
+  const quiet = { call: { name: 'idle', call: null }, groupCall: null };
+  const facts = deriveSurfaceFacts(
+    wideVisibleSurface({ name: 'settings' }, null, quiet),
+  );
+  expect([...facts.screenshotDisclosureTo]).toEqual([]);
+  expect(facts.captureCoverApplies).toBe(true);
+  expect(facts.provesWorkspaceOpen).toBe(true);
+  expect(facts.pushNavRedeemable).toBe(true);
+  expect(facts.pushNavLandable).toBe(true);
+
+  const spy = jest
+    .spyOn(messaging, 'sendScreenshotNotice')
+    .mockResolvedValue(undefined);
+  setWindow(1024, 768);
+  const tree = await bootApp();
+  // The root alone, then a section open beside it.
+  for (const route of [{ name: 'settings' }, { name: 'settings', section: 'privacy' }]) {
+    await ReactTestRenderer.act(async () => {
+      devNav()(route);
+    });
+    await ReactTestRenderer.act(async () => {
+      screensec.emitScreenshot();
+    });
+    expect(spy).not.toHaveBeenCalled();
+    await ReactTestRenderer.act(async () => {
+      screensec.emitCaptured(true);
+    });
+    expect(coverCount(tree)).toBeGreaterThan(0);
+    await ReactTestRenderer.act(async () => {
+      screensec.emitCaptured(false);
+    });
+  }
+});
+
 test("the visible thread beside route.name === 'chats' still discloses", async () => {
   const spy = jest
     .spyOn(messaging, 'sendScreenshotNotice')
@@ -444,6 +783,23 @@ test('pre-workspace surfaces stay full-window in wide: the lock screen on an iPa
   expect(paneCount(tree, 'list-pane')).toBe(0);
   expect(paneCount(tree, 'detail-pane')).toBe(0);
   expect(tree.root.findAllByType(ChatListScreen).length).toBe(0);
+  // Nothing of the workspace stands beside set-up, recovery or the update
+  // screen either, Settings included.
+  for (const name of ['landing', 'register', 'recover', 'updateRequired']) {
+    await ReactTestRenderer.act(async () => {
+      devNav()({ name: 'settings', section: 'account' });
+    });
+    await ReactTestRenderer.act(async () => {
+      devNav()({ name });
+    });
+    expect([name, paneCount(tree, 'list-pane'), paneCount(tree, 'detail-pane')]).toEqual([
+      name,
+      0,
+      0,
+    ]);
+    expect(tree.root.findAllByType(SettingsScreen)).toHaveLength(0);
+    expect(tree.root.findAllByType(ChatListScreen)).toHaveLength(0);
+  }
 });
 
 test('compact and medium keep the one-pane shell: no list pane, window-chrome TabBar, edge swipe still armed', async () => {

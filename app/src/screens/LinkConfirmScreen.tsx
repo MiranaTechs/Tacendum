@@ -1,15 +1,15 @@
-import React, { useEffect, useState } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { BackHandler, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { safetyGroups } from '../safety';
 import { shortId } from '../person';
 import { useTheme } from '../theme';
 import {
   InlineError,
   PrimaryButton,
-  RuledLabel,
   ScreenHeader,
   TextAction,
 } from '../ui/primitives';
+import { card } from '../ui/recipes';
 import { AcceptorCeremony, LINKING_COPY, NoVerificationCodeError } from '../linking';
 import type { ProfileRow } from '../db';
 
@@ -47,12 +47,32 @@ type Phase =
 export function LinkConfirmScreen({
   profile: _profile,
   onClose,
+  backHandlerRef,
 }: {
   profile: ProfileRow;
   onClose: () => void;
+  /** Gives the owning route transition the Back this screen answers itself,
+   * so the edge swipe does nothing while an accept or a decline runs. */
+  backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
 }) {
   const t = useTheme();
   const [phase, setPhase] = useState<Phase>({ name: 'loading' });
+  /** Read by the Back handler, registered once, at the moment of a press. */
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
+  const running = phase.name === 'code' && phase.busy;
+
+  useEffect(() => {
+    // While an accept or a decline runs, Back is taken and changes nothing:
+    // the answer decides what shows next. Otherwise the router pops.
+    const handler = () => phaseRef.current.name === 'code' && phaseRef.current.busy;
+    if (backHandlerRef) backHandlerRef.current = handler;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', handler);
+    return () => {
+      if (backHandlerRef?.current === handler) backHandlerRef.current = null;
+      subscription.remove();
+    };
+  }, [backHandlerRef]);
 
   useEffect(() => {
     let mounted = true;
@@ -75,10 +95,37 @@ export function LinkConfirmScreen({
     };
   }, []);
 
+  const offerInstructions = (offererId: string) => {
+    const tail = shortId(offererId);
+    const [intro = '', ...steps] = LINKING_COPY.codeInstructionNew(tail).split('\n');
+    const [beforeId, afterId] = intro.split(tail);
+    return (
+      <View style={{ gap: t.space.s4 }}>
+        <Text style={[t.type.body, { color: t.color.inkStrong }]}>
+          {beforeId}
+          <Text style={t.type.utilityData} testID="link-confirm-offerer-id">{tail}</Text>
+          {afterId}
+        </Text>
+        {steps.map(step => (
+          <Text key={step} style={[t.type.body, { color: t.color.inkStrong }]}>{step}</Text>
+        ))}
+      </View>
+    );
+  };
+
   return (
     <View style={[styles.screen, { backgroundColor: t.color.paperGround }]}>
-      <ScreenHeader title="Link this device" onBack={onClose} testIDBack="link-confirm-back" />
-      <ScrollView contentContainerStyle={styles.body}>
+      {/* No Back while an accept or a decline runs. */}
+      <ScreenHeader
+        title="Link this device"
+        onBack={running ? undefined : onClose}
+        testIDBack="link-confirm-back"
+      />
+      <ScrollView contentContainerStyle={{
+        paddingHorizontal: t.layout.gutter,
+        paddingVertical: t.space.s6,
+        gap: t.space.s6,
+      }}>
         {phase.name === 'loading' && (
           <Text style={[t.type.body, { color: t.color.inkMuted }]}>Checking…</Text>
         )}
@@ -122,22 +169,25 @@ export function LinkConfirmScreen({
 
         {phase.name === 'code' && (
           <>
-            <Text style={[t.type.body, { color: t.color.inkStrong }]}>
-              {LINKING_COPY.codeInstructionNew(shortId(phase.ceremony.offer.offererUserId))}
-            </Text>
-            <RuledLabel label="Verification code" />
-            <View style={styles.groups} testID="link-confirm-code-groups">
-              {safetyGroups(phase.ceremony.code).map((group, i) => (
-                <Text
-                  key={i}
-                  selectable
-                  style={[t.type.safetyNumber, styles.group, { color: t.color.inkStrong }]}
-                >
-                  {group}
-                </Text>
-              ))}
+            {offerInstructions(phase.ceremony.offer.offererUserId)}
+            <View style={{ gap: t.space.s4 }}>
+              <Text style={[t.type.secondary, { color: t.color.inkMuted }]}>Verification code</Text>
+              <View style={[card(t), styles.groups, { gap: t.space.s4 }]} testID="link-confirm-code-groups">
+                {safetyGroups(phase.ceremony.code).map((group, i) => (
+                  <Text
+                    key={i}
+                    selectable
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.7}
+                    style={[t.type.verificationCode, styles.group, { color: t.color.inkStrong }]}
+                  >
+                    {group}
+                  </Text>
+                ))}
+              </View>
             </View>
-            <Text style={[t.type.compactBody, { color: t.color.inkMuted }]} testID="link-slot-assertion">
+            <Text style={[t.type.secondary, { color: t.color.inkMuted }]} testID="link-slot-assertion">
               {LINKING_COPY.slotAssertion(
                 LINKING_COPY.slotLabel(phase.ceremony.offer.acceptorClass),
               )}
@@ -161,7 +211,10 @@ export function LinkConfirmScreen({
             <TextAction
               label="They don’t match"
               testID="link-decline"
+              disabled={phase.busy}
               onPress={() => {
+                if (phase.busy) return;
+                setPhase({ ...phase, busy: true });
                 void phase.ceremony.decline().finally(onClose);
               }}
             />
@@ -190,12 +243,10 @@ export function LinkConfirmScreen({
 
 const styles = StyleSheet.create({
   screen: { flex: 1 },
-  body: { padding: 20, gap: 16 },
   groups: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
     justifyContent: 'center',
   },
-  group: { letterSpacing: 1 },
+  group: { maxWidth: '100%' },
 });

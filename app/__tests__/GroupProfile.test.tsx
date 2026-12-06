@@ -16,9 +16,10 @@
  * Harness copied from ChatThread.attach.test.tsx.
  */
 
+import { GroundProvider } from '../src/ui/ground';
 import React from 'react';
-import { StyleSheet, Text } from 'react-native';
-import ReactTestRenderer from 'react-test-renderer';
+import { StyleSheet, Text, View } from 'react-native';
+import ReactTestRenderer, { type ReactTestInstance } from 'react-test-renderer';
 import { DISAPPEAR_OPTIONS_ROOM } from '../src/blocking';
 import * as db from '../src/db';
 import { encodeEnvelope } from '../src/envelope';
@@ -30,8 +31,11 @@ import {
   worstSafetyState,
 } from '../src/screens/GroupProfileScreen';
 import type { SafetyState } from '../src/safety';
-import { themeTokens } from '../src/theme';
+import { ThemeProvider, themeTokens } from '../src/theme';
 import { Avatar } from '../src/ui/Avatar';
+import { Icon } from '../src/ui/Icon';
+import { OutlineButton, PrimaryButton, TextAction } from '../src/ui/primitives';
+import { groupedCell, groupedHeading, groupedRowBody } from '../src/ui/recipes';
 import { RoomMark } from '../src/ui/RoomMark';
 
 const theme = themeTokens();
@@ -123,16 +127,19 @@ function installRoomDb(fixture: Fixture = {}) {
 async function renderProfile(
   meId: string,
   props: Partial<React.ComponentProps<typeof GroupProfileScreen>> = {},
+  mode: 'light' | 'dark' = 'light',
 ): Promise<ReactTestRenderer.ReactTestRenderer> {
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(() => {
     tree = ReactTestRenderer.create(
-      <GroupProfileScreen
-        groupId={ROOM}
-        me={profileOf(meId)}
-        onBack={jest.fn()}
-        {...props}
-      />,
+      <ThemeProvider mode={mode}>
+        <GroupProfileScreen
+          groupId={ROOM}
+          me={profileOf(meId)}
+          onBack={jest.fn()}
+          {...props}
+        />
+      </ThemeProvider>,
     );
   });
   await ReactTestRenderer.act(async () => {});
@@ -251,7 +258,7 @@ test('a non-owner has NO Add, NO Remove, NO Delete for everyone — and the ⓘ 
   // Delete room is local and everyone's.
   expect(has(tree, 'room-delete')).toBe(true);
   // The owner is NAMED on the roster surface.
-  expect(renderedText(tree)).toContain('Ana runs this room.');
+  expect(renderedText(tree)).toContain('Ana created this group.');
 
   // The honest limit, behind ⓘ, the design — both halves. "Device", not "phone",
   // since the noun pass: the members' hardware is
@@ -259,7 +266,7 @@ test('a non-owner has NO Add, NO Remove, NO Delete for everyone — and the ⓘ 
   await press(tree, 'room-roster-info');
   const text = renderedText(tree);
   expect(text).toContain(
-    'Only the person who runs this room can add or remove people. Anyone can leave whenever they like.',
+    'Only the group creator can add or remove members. Anyone can leave whenever they like.',
   );
   expect(text).toContain(
     'Removing someone tells everyone’s device to stop sending to them. It can’t stop their device from sending to yours — blocking is what does that.',
@@ -377,7 +384,7 @@ test('Delete for everyone confirms with rule 22’s sentence', async () => {
   // not "phone", since the noun pass
   // promise is unchanged.
   expect(String(body.props.children)).toBe(
-    'Deletes this room from everyone’s device. People keep anything they already saved, and a device that stays offline longer than a month keeps its copy.',
+    'Asks everyone’s device to delete this chat. People keep anything they already saved, and a device that stays offline longer than a month keeps its copy.',
   );
 });
 
@@ -561,7 +568,7 @@ test('the timer shows the room’s folded minimum while my own chip shows my slo
   expect(text).toContain('Messages here disappear after 1 hour.');
   // The promise, verbatim.
   expect(text).toContain(
-    'Anyone in this room can make messages disappear sooner. Nobody can make them last longer for anyone else.',
+    'Any member can make messages disappear sooner. Nobody can make them last longer for anyone else.',
   );
   const offChip = tree.root.findAll(
     n =>
@@ -594,7 +601,7 @@ test('the block explainer’s group residual is present, verbatim, behind the �
   const tree = await renderProfile(BEN);
   await press(tree, 'room-block-info');
   expect(renderedText(tree)).toContain(
-    'A block can’t make you invisible in a shared room. Other people quote you and react to you, and they read their copies.',
+    'A block can’t make you invisible in a group you share. Other people quote you and react to you, and they read their copies.',
   );
 });
 
@@ -659,7 +666,7 @@ function chip(tree: ReactTestRenderer.ReactTestRenderer, testID: string) {
   )[0]!;
 }
 
-test('the hero is the RoomMark at hero size — a walled square, never a person’s disc', async () => {
+test('the hero is the RoomMark at hero size, never a person’s disc', async () => {
   installRoomDb();
   const tree = await renderProfile(BEN);
   const mark = tree.root.findByType(RoomMark);
@@ -733,4 +740,261 @@ test('five chips in a room, wrapping, and never a four-week one', async () => {
   expect(style.flexDirection).toBe('row');
   // THE CONTRACT: the row wraps, so no type size can push a chip off the edge.
   expect(style.flexWrap).toBe('wrap');
+});
+
+// ---------------------------------------------------------------------------
+// Drawn as the contact page people know: who it is, then grouped cells, the
+// destructive rows last.
+// ---------------------------------------------------------------------------
+
+/** The flattened style of a host node, empty when it has none. */
+function flat(node: ReactTestInstance): Record<string, unknown> {
+  return (StyleSheet.flatten(node.props.style) ?? {}) as Record<string, unknown>;
+}
+
+/** A grouped list's cell, by the recipe's own fill and corner. */
+function isCell(node: ReactTestInstance): boolean {
+  const cell = groupedCell(theme);
+  return (
+    typeof node.type === 'string' &&
+    flat(node).backgroundColor === cell.backgroundColor &&
+    flat(node).borderRadius === cell.borderRadius
+  );
+}
+
+/** The nearest host above `node` that `test` accepts, or null. */
+function enclosing(
+  node: ReactTestInstance,
+  test: (n: ReactTestInstance) => boolean,
+): ReactTestInstance | null {
+  for (let at = node.parent; at; at = at.parent) if (test(at)) return at;
+  return null;
+}
+
+/** The host node carrying `testID`. */
+function hostOf(
+  tree: ReactTestRenderer.ReactTestRenderer,
+  testID: string,
+): ReactTestInstance {
+  return tree.root.findAll(
+    n => n.props?.testID === testID && typeof n.type === 'string',
+  )[0]!;
+}
+
+/** The Pressable carrying `testID`: the node with the style function. */
+function pressableOf(
+  tree: ReactTestRenderer.ReactTestRenderer,
+  testID: string,
+): ReactTestInstance {
+  return tree.root.findAll(
+    n => n.props?.testID === testID && typeof n.props?.style === 'function',
+  )[0]!;
+}
+
+/** The host Text whose words are exactly `words`. */
+function textNode(
+  tree: ReactTestRenderer.ReactTestRenderer,
+  words: string,
+): ReactTestInstance {
+  return tree.root.find(n => n.type === Text && n.props.children === words);
+}
+
+describe('the group profile, drawn', () => {
+  test('the screen stands on the grouped ground, and the circle, the name in the display role and the lines under it lead', async () => {
+    installRoomDb();
+    const tree = await renderProfile(BEN);
+    const ground = tree.root.findAll(
+      n =>
+        typeof n.type === 'string' &&
+        flat(n).backgroundColor === theme.color.groupedGround,
+    );
+    expect(ground.length).toBeGreaterThan(0);
+    expect(tree.root.findByType(GroundProvider).props.ground).toBe('grouped');
+
+    const name = hostOf(tree, 'room-name');
+    expect(flat(name).fontSize).toBe(theme.type.display.fontSize);
+    expect(flat(name).fontWeight).toBe(theme.type.display.fontWeight);
+    expect(name.props.maxFontSizeMultiplier).toBe(1.3);
+    // One word: one line, shrunk to fit rather than broken inside the word.
+    expect(name.props.numberOfLines).toBe(1);
+    expect(name.props.adjustsFontSizeToFit).toBe(true);
+
+    for (const id of ['room-people-line', 'room-owner-line']) {
+      const line = hostOf(tree, id);
+      expect(flat(line).fontSize).toBe(theme.type.secondary.fontSize);
+      expect(flat(line).color).toBe(theme.color.inkMuted);
+    }
+  });
+
+  test('the members are person rows in one cell: the person circle, the name in the body role, the state in the secondary role, the creator’s mark at the row’s end', async () => {
+    installRoomDb();
+    const tree = await renderProfile(BEN);
+
+    const cell = enclosing(hostOf(tree, `member-${ANA}`), isCell);
+    expect(cell).not.toBeNull();
+    for (const id of [BEN, CARA]) {
+      expect(enclosing(hostOf(tree, `member-${id}`), isCell)).toBe(cell);
+      expect(
+        flat(hostOf(tree, `member-${id}`)).minHeight,
+      ).toBe(theme.layout.rowHeight);
+    }
+    for (const avatar of tree.root.findAllByType(Avatar)) {
+      expect(avatar.props.size).toBe(theme.layout.avatar.person);
+    }
+
+    const name = textNode(tree, 'Cara');
+    expect(flat(name).fontSize).toBe(theme.type.body.fontSize);
+    expect(flat(name).fontWeight).toBe(theme.type.body.fontWeight);
+    const state = hostOf(tree, `member-state-${CARA}`);
+    expect(flat(state).fontSize).toBe(theme.type.secondary.fontSize);
+
+    // The creator's mark is words at the row's end, with no box around them.
+    const mark = hostOf(tree, `owner-badge-${ANA}`);
+    expect(flat(mark).fontSize).toBe(theme.type.secondary.fontSize);
+    expect(flat(mark).color).toBe(theme.color.inkMuted);
+    expect(flat(mark).borderWidth).toBeUndefined();
+  });
+
+  test.each(['light', 'dark'] as const)('in %s, adding people is the first row of the members’ cell', async mode => {
+    const t = themeTokens(mode);
+    installRoomDb();
+    const tree = await renderProfile(ANA, {}, mode);
+    const add = pressableOf(tree, 'room-add');
+    expect(StyleSheet.flatten(add.props.style({ pressed: false })).minHeight).toBe(
+      t.layout.rowHeight,
+    );
+    const glyph = add.findByType(Icon);
+    expect(glyph.props.name).toBe('person-add-outline');
+    expect(glyph.props.size).toBe(t.layout.icon.action);
+    expect(glyph.props.color).toBe(t.color.onAccentTint);
+    const label = StyleSheet.flatten(add.findByType(Text).props.style);
+    expect(label.fontWeight).toBe(t.type.bodyStrong.fontWeight);
+    expect(label.color).toBe(t.color.pine);
+
+    const members = enclosing(hostOf(tree, `member-${ANA}`), n =>
+      typeof n.type === 'string' && flat(n).backgroundColor === groupedCell(t).backgroundColor &&
+      flat(n).borderRadius === groupedCell(t).borderRadius,
+    );
+    const rows = members!.findAll(n =>
+      typeof n.type === 'string' && (n.props.testID === 'room-add' || n.props.testID === `member-${ANA}`),
+    );
+    expect(rows.map(n => n.props.testID)).toEqual(['room-add', `member-${ANA}`]);
+    expect(flat(add.findAllByType(View).find(n => flat(n).borderTopColor === t.color.lineSoft)!).borderTopWidth)
+      .toBe(groupedRowBody(t, true).borderTopWidth);
+  });
+
+  test('leaving and deleting are destructive rows together in the screen’s last cell: the label in danger, no glyph, no chevron', async () => {
+    installRoomDb();
+    const tree = await renderProfile(ANA);
+    const cells = tree.root.findAll(isCell);
+    const last = cells.at(-1)!;
+    for (const id of ['room-leave', 'room-delete', 'room-delete-everyone']) {
+      const row = pressableOf(tree, id);
+      expect(enclosing(hostOf(tree, id), isCell)).toBe(last);
+      const style = StyleSheet.flatten(row.props.style({ pressed: false }));
+      expect(style.minHeight).toBeGreaterThanOrEqual(52);
+      expect(style.borderWidth).toBeUndefined();
+      const label = StyleSheet.flatten(row.findByType(Text).props.style);
+      expect(label.color).toBe(theme.color.danger);
+      expect(label.fontSize).toBe(theme.type.body.fontSize);
+      expect(row.findAllByType(Icon)).toHaveLength(0);
+    }
+  });
+
+  test('each group’s heading is the shared heading recipe, offered as a heading', async () => {
+    installRoomDb();
+    const tree = await renderProfile(BEN);
+    const heading = groupedHeading(theme);
+    for (const title of ['Members', 'Disappearing messages', 'Blocking']) {
+      const node = textNode(tree, title);
+      expect(node.props.accessibilityRole).toBe('header');
+      expect(flat(node).fontSize).toBe(heading.fontSize);
+      expect(flat(node).color).toBe(heading.color);
+      expect(flat(node).marginHorizontal).toBe(heading.marginHorizontal);
+    }
+  });
+
+  test('the timer’s state and choices stand in one cell, and its rules under the cell in small print', async () => {
+    installRoomDb();
+    const tree = await renderProfile(BEN);
+    const cell = enclosing(hostOf(tree, 'room-timer-status'), isCell);
+    expect(cell).not.toBeNull();
+    expect(enclosing(hostOf(tree, 'room-timer-row'), isCell)).toBe(cell);
+    expect(flat(hostOf(tree, 'room-timer-status')).fontSize).toBe(
+      theme.type.body.fontSize,
+    );
+    const rule = textNode(tree, ROOM_COPY.timerRule);
+    expect(enclosing(rule, isCell)).toBeNull();
+    expect(flat(rule).fontSize).toBe(theme.type.compactBody.fontSize);
+    expect(flat(rule).color).toBe(theme.color.inkMuted);
+  });
+});
+
+test.each(['light', 'dark'] as const)('in %s, leaving a group or deleting its chat asks with an outlined danger action', async mode => {
+  installRoomDb();
+  const tree = await renderProfile(ANA, {}, mode);
+  const t = themeTokens(mode);
+  for (const [id, question, message] of [
+    ['room-leave', ROOM_COPY.leaveConfirmTitle, ROOM_COPY.leaveConfirmBody],
+    ['room-delete', ROOM_COPY.deleteLocalConfirmTitle, ROOM_COPY.deleteLocalInfo],
+    ['room-delete-everyone', ROOM_COPY.deleteEveryoneConfirmTitle, ROOM_COPY.deleteEveryoneConfirmBody],
+  ] as const) {
+    await press(tree, id);
+    const action = tree.root.findAllByType(OutlineButton).find(n => n.props.testID === id + '-confirm');
+    expect(action?.props.tone).toBe('danger');
+    const button = action!.findAll(n => typeof n.props.style === 'function')[0]!;
+    expect(StyleSheet.flatten(button.props.style({ pressed: false }))).toMatchObject({
+      minHeight: t.layout.buttonHeight, borderColor: t.color.danger,
+    });
+    expect(StyleSheet.flatten(action!.findByType(Text).props.style))
+      .toMatchObject({ ...t.type.button, color: t.color.danger });
+    expect(tree.root.findAllByType(PrimaryButton)).toHaveLength(0);
+    const steps = tree.root.findAll(n =>
+      n === action || (n.type === TextAction && n.props.testID === id + '-cancel') ||
+      (n.type === Text && [ question, message ].includes(n.props.children)),
+    );
+    expect(steps.map(n => n.type === Text ? n.props.children : n.props.testID)).toEqual([
+      question, message, id + '-confirm', id + '-cancel',
+    ]);
+    expect(StyleSheet.flatten(steps[0]!.props.style)).toMatchObject(t.type.bodyStrong);
+    expect(StyleSheet.flatten(steps[1]!.props.style)).toMatchObject(t.type.compactBody);
+    await press(tree, id + '-cancel');
+  }
+  await ReactTestRenderer.act(() => tree.unmount());
+});
+
+test.each(['light', 'dark'] as const)('in %s, removing a member asks the way leaving and deleting do: the question, what it means, an outlined danger Remove and a text action that keeps them', async mode => {
+  installRoomDb();
+  const tree = await renderProfile(ANA, {}, mode);
+  const t = themeTokens(mode);
+  await press(tree, `member-remove-${BEN}`);
+  const question = tree.root.findAll(
+    n => n.props.testID === `member-remove-question-${BEN}` && typeof n.type === 'string',
+  )[0]!;
+  const action = question
+    .findAllByType(OutlineButton)
+    .find(n => n.props.testID === `member-remove-confirm-${BEN}`);
+  expect(action?.props.tone).toBe('danger');
+  expect(action?.props.size ?? 'regular').toBe('regular');
+  expect(action?.props.label).toBe(ROOM_COPY.removeConfirm);
+  const button = action!.findAll(n => typeof n.props.style === 'function')[0]!;
+  expect(StyleSheet.flatten(button.props.style({ pressed: false }))).toMatchObject({
+    minHeight: t.layout.buttonHeight, borderColor: t.color.danger,
+  });
+  expect(StyleSheet.flatten(action!.findByType(Text).props.style))
+    .toMatchObject({ ...t.type.button, color: t.color.danger });
+  const title = ROOM_COPY.removeConfirmTitle('Ben');
+  const steps = question.findAll(n =>
+    n === action ||
+    (n.type === TextAction && n.props.testID === `member-remove-cancel-${BEN}`) ||
+    (n.type === Text && [title, ROOM_COPY.removeConfirmBody].includes(n.props.children)),
+  );
+  expect(steps.map(n => (n.type === Text ? n.props.children : n.props.testID))).toEqual([
+    title, ROOM_COPY.removeConfirmBody, `member-remove-confirm-${BEN}`, `member-remove-cancel-${BEN}`,
+  ]);
+  expect(StyleSheet.flatten(steps[0]!.props.style)).toMatchObject(t.type.bodyStrong);
+  expect(StyleSheet.flatten(steps[1]!.props.style)).toMatchObject(t.type.compactBody);
+  expect(steps[3]!.props.tone ?? 'pine').toBe('pine');
+  expect(steps[3]!.props.label).toBe(ROOM_COPY.cancel);
+  await ReactTestRenderer.act(() => tree.unmount());
 });

@@ -1,10 +1,13 @@
+import { useGround } from './ground';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Image, StyleSheet, Text, View } from 'react-native';
 import { DEVICE_NOUN } from '../deviceNoun';
 import * as qr from '../qr';
+import { session } from '../session';
 import { themeTokens, useTheme } from '../theme';
 import { usePaneWidth } from '../windowClass';
 import { InlineError, TextAction } from './primitives';
+import { card } from './recipes';
 import { shareWithAnchor } from './shareWithAnchor';
 
 /**
@@ -13,65 +16,60 @@ import { shareWithAnchor } from './shareWithAnchor';
  * There is no directory, so an ID only travels the way a phone number does —
  * one person gives it to another. The written 26 characters survive a phone
  * call; the picture survives a text message. Both are the same ID, and the
- * screen shows the written one first: this panel is the second reading of a
- * thing already on the page, never the only one.
+ * screen keeps a written copy for someone who cannot scan it.
  *
  * Mounted only while expanded, so the encode is lazy by construction and a
  * CoreImage failure can never degrade the screen every new chat starts from.
+ *
+ * `shareable={false}` makes it display only: the code is drawn from memory
+ * and shown, and no picture is offered, written to a file or cleaned up.
  */
 
 const COPY = {
-  helper: 'The picture holds your ID and nothing else.',
+  helper: 'This QR code holds your Tacendum ID and nothing else.',
   share: 'Share as a picture',
+  /** Under the share action: sending a picture cannot be undone from here. */
+  shareStays: 'A picture you send stays wherever you send it.',
   explainToggle: 'What this is',
   explain: [
-    'This picture is your ID drawn as a QR code. There is no name in it, no phone number, and no link for a browser to open.',
-    // The device is named in the
-    // platform's own words via the token.
-    `It is made on this ${DEVICE_NOUN} and Tacendum never sends it anywhere. Where it goes next is whatever you pick in the share sheet.`,
-    'Anyone who has the picture can open a room with you. Send it the way you would send your phone number — and a saved picture stays in Photos.',
+    'There’s no name, phone number or link in this code.',
+    `Tacendum makes it on this ${DEVICE_NOUN} without sending it to the server.`,
+    'Anyone who has the picture can start a chat with you. If you share it, you choose where it goes.',
   ],
-  drawFailed: 'Tacendum couldn’t draw your QR code. Your ID above still works.',
+  drawFailed: 'Tacendum couldn’t draw your QR code. You can still use the written ID.',
   // The code itself is still on screen when this shows, so the sentence points
   // at the two things that do still work rather than at the written ID alone.
   shareFailed:
-    'Tacendum couldn’t prepare the picture to send. You can still show this code on screen, or use the ID above.',
+    'Tacendum couldn’t prepare the picture to send. You can still show this code on screen, or use the written ID.',
   imageLabel: 'QR code for your Tacendum ID',
-  imageHint: 'Your ID in picture form. The same ID is written out above.',
+  imageHint: 'Your ID in picture form. The same ID is written out on this screen.',
 } as const;
 
 /**
- * The code's own ink and paper — the LIGHT palette, in both modes.
- *
- * A QR is a printed artefact, not a themed surface. Read from the dark
- * tokens these become #EDEDED on #232323: pale modules on a charcoal quiet
- * zone, a contrast-inverted code. Both of this product's scanners are its own
- * and are inversion-blind (AVCaptureMetadataOutput; ZXing's
- * RGBLuminanceSource), and deep links are refused, so the system camera
- * cannot complete the exchange either — in dark mode the app's primary way of
- * adding a person simply stopped working. Printing the code on paper in both
- * modes is the on-brand answer, not a compromise: every scannable code in the
- * world looks like this.
- *
- * Module constants, not render values: they are the encode effect's deps, so
- * fixing them here is also what stops a theme flip from restarting a draw of
- * a code somebody is currently pointing a phone at.
- *
- * Measured on the light palette: inkStrong on paperSheet is 17.76:1. Pine —
- * this system's *action* colour — is 6.55:1, needlessly marginal for a cheap
- * decoder pointed at a recompressed screenshot at an angle, which is why the
- * ink is the strong one and not the brand one.
+ * The QR uses the default light palette's strong ink and page ground.
+ * Dark modules on light paper scan in either mode or colour theme.
+ * The encoder keeps this pair when the theme changes so a code being
+ * scanned stays on screen.
  */
 const QR_DARK_HEX = themeTokens('light').color.inkStrong;
-const QR_LIGHT_HEX = themeTokens('light').color.paperSheet;
+const QR_LIGHT_HEX = themeTokens('light').color.paperGround;
 
 /** The square the panel draws at, before the viewport gets a say. */
 const QR_SIDE = 176;
 /** Below this the code stops being scannable off a screen at all. */
 const QR_SIDE_MIN = 120;
 
-export function QrPanel({ id }: { id: string }) {
+export function QrPanel({
+  id,
+  shareable = true,
+}: {
+  id: string;
+  /** False: show the code only. No share action, so no file is ever
+   * written for a share sheet and none needs taking off the disk. */
+  shareable?: boolean;
+}) {
   const t = useTheme();
+  const ground = useGround();
   // The PANE's width, never the window's: this panel
   // renders inside Profile/StartChat, which the wide shell puts in a pane —
   // the square sizes against the width it actually has. Compact answers
@@ -90,6 +88,15 @@ export function QrPanel({ id }: { id: string }) {
   const [explain, setExplain] = useState(false);
   /** The share button, so the iPad popover points at it. */
   const shareAnchor = useRef<View>(null);
+  /** False once the panel has closed: a picture written after that is never
+   * offered to a share sheet. */
+  const shown = useRef(true);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
 
   // The ink is passed in from the module's own constants, never held by qr.ts
   // or the native module — see QR_DARK_HEX above for why they are the light
@@ -121,20 +128,32 @@ export function QrPanel({ id }: { id: string }) {
   // because AirDrop keeps reading it after the sheet dismisses. Unmount is the
   // first moment nothing can still want it, and it is also the moment the
   // person closed the picture.
+  // A display-only panel never wrote one, so it asks for no clean-up.
   useEffect(
-    () => () => {
-      void qr.clearShareImage();
-    },
-    [],
+    () =>
+      shareable
+        ? () => {
+            void qr.clearShareImage();
+          }
+        : undefined,
+    [shareable],
   );
 
   const shareImage = useCallback(() => {
     if (drawn === null) return;
     // A retry that works must clear what the last one said.
     setShareError(null);
+    const sameSession = session.captureIdentity();
     void (async () => {
       try {
         const uri = await qr.writeShareImage(drawn.pngB64);
+        // The panel closed, or the phone relocked, while the file was being
+        // written: nothing is presented, and the file goes, since the
+        // clean-up on close ran before it existed.
+        if (!shown.current || !sameSession()) {
+          void qr.clearShareImage();
+          return;
+        }
         // `url` only: a `message` alongside it makes iOS rank Safari above
         // Messages, and a caption would put the plaintext ID back into a
         // place that syncs.
@@ -146,34 +165,28 @@ export function QrPanel({ id }: { id: string }) {
     })();
   }, [drawn]);
 
+  // The shared card takes the fill for the ground it stands on.
+  const box = card(t, ground);
+  const surface = ground === 'grouped' ? t.color.paperLayer : t.color.paperSheet;
   // Geometry, not text: at a 3.1x accessibility size a scaled 176pt square is
   // wider than the viewport and unscannable. Every *word* in this panel still
-  // scales.
+  // scales. The square takes what is left of the pane once the caller's two
+  // gutters and the card's padding on both sides are taken off.
   const side = Math.min(
     QR_SIDE,
-    Math.max(QR_SIDE_MIN, width - 2 * t.layout.gutter - 2 * t.space.s8),
+    Math.max(
+      QR_SIDE_MIN,
+      width - 2 * t.layout.gutter - 2 * Number(box.padding),
+    ),
   );
 
   return (
-    <View
-      style={[
-        styles.panel,
-        {
-          marginTop: t.space.s5,
-          padding: t.space.s8,
-          borderRadius: t.radius.drawer,
-          backgroundColor: t.color.paperSheet,
-          borderWidth: t.hairline,
-          borderColor: t.color.lineSoft,
-        },
-      ]}
-    >
+    <View style={[styles.panel, box, { marginTop: t.space.s5 }]}>
       {error ? (
-        // On paperSheet, the panel's own surface.
         <InlineError
           message={error}
           testID="self-qr-error"
-          surface={t.color.paperSheet}
+          surface={surface}
         />
       ) : drawn === null ? (
         // The square's space while CoreImage draws, so the panel does not jump
@@ -191,8 +204,7 @@ export function QrPanel({ id }: { id: string }) {
           accessible
           accessibilityRole="image"
           // Deliberately not the spelled ULID: the same 26 characters are
-          // spelled one swipe above, and labelling the picture with them makes
-          // VoiceOver read the whole ID twice in a row.
+          // spelled on this screen, without repeating it for the picture.
           accessibilityLabel={COPY.imageLabel}
           accessibilityHint={COPY.imageHint}
           testID="self-qr-image"
@@ -210,19 +222,29 @@ export function QrPanel({ id }: { id: string }) {
       </Text>
 
       <View style={[styles.actions, { marginTop: t.space.s3 }]}>
-        <TextAction
-          ref={shareAnchor}
-          label={COPY.share}
-          onPress={shareImage}
-          disabled={drawn === null}
-          testID="share-self-qr"
-        />
+        {shareable ? (
+          <TextAction
+            ref={shareAnchor}
+            label={COPY.share}
+            onPress={shareImage}
+            disabled={drawn === null}
+            testID="share-self-qr"
+          />
+        ) : null}
         <TextAction
           label={COPY.explainToggle}
           onPress={() => setExplain(open => !open)}
           testID="self-qr-explain"
         />
       </View>
+      {shareable ? (
+        <Text
+          testID="self-qr-share-stays"
+          style={[t.type.compactBody, { color: t.color.inkMuted }]}
+        >
+          {COPY.shareStays}
+        </Text>
+      ) : null}
 
       {shareError !== null ? (
         // Under the actions, never in place of the picture: the code on screen
@@ -231,7 +253,7 @@ export function QrPanel({ id }: { id: string }) {
         <InlineError
           message={shareError}
           testID="self-qr-share-error"
-          surface={t.color.paperSheet}
+          surface={surface}
         />
       ) : null}
 
@@ -241,8 +263,7 @@ export function QrPanel({ id }: { id: string }) {
               key={line}
               style={[
                 t.type.compactBody,
-                styles.explainLine,
-                { color: t.color.inkMuted },
+                { marginTop: t.space.s4, color: t.color.inkMuted },
               ]}
             >
               {line}
@@ -257,5 +278,4 @@ const styles = StyleSheet.create({
   panel: {},
   image: { alignSelf: 'center' },
   actions: { flexDirection: 'row' },
-  explainLine: { marginTop: 8 },
 });

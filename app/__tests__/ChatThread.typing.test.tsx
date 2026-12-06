@@ -63,6 +63,9 @@ function installRoomDb() {
       if (s.includes('FROM group_members')) {
         return params?.[0] === ROOM ? { rows: SLOT_ROWS } : { rows: [] };
       }
+      if (s.includes('FROM chats WHERE peerId = ?') && params?.[0] === ROOM) {
+        return { rows: [{ peerId: ROOM, safetyCheckedAt: 1 }] };
+      }
       if (s.includes('FROM chats') && s.includes('ORDER BY')) {
         return { rows: NAME_ROWS };
       }
@@ -79,7 +82,15 @@ function installRoomDb() {
   );
 }
 
-function install1to1Db() {
+type Comparison = {
+  checkedAt?: number;
+  mismatchAt?: number;
+  changedAt?: number;
+  readFailure?: boolean;
+  devices?: 'pending' | 'linked' | 'unreadable';
+};
+
+function install1to1Db(comparison: Comparison = {}) {
   const instance = sqlite.instances.get('tacendum.sqlite')!;
   const base = instance.execute.getMockImplementation()!;
   instance.execute.mockImplementation(
@@ -90,6 +101,20 @@ function install1to1Db() {
         return { rows: [] };
       }
       if (s.includes('FROM group_members')) return { rows: [] };
+      if (s.includes('FROM chats WHERE peerId = ?') && params?.[0] === PEER) {
+        if (comparison.readFailure) throw new Error('read failed');
+        return { rows: [{
+          peerId: PEER,
+          displayName: 'Dawit',
+          safetyCheckedAt: comparison.checkedAt ?? null,
+          safetyMismatchAt: comparison.mismatchAt ?? null,
+          identityChangedAt: comparison.changedAt ?? null,
+        }] };
+      }
+      if (s.includes('FROM peer_devices WHERE anchorId = ?')) {
+        if (comparison.devices === 'unreadable') throw new Error('read failed');
+        return { rows: comparison.devices ? [{ userId: BEN, state: comparison.devices }] : [] };
+      }
       if (s.includes('FROM chats') && s.includes('ORDER BY')) {
         return { rows: NAME_ROWS };
       }
@@ -167,24 +192,99 @@ async function emitTyping(from: string, envelope: TypingEnvelope): Promise<void>
   });
 }
 
-describe('1:1 typing display', () => {
-  test('start replaces the subtitle; stop restores it', async () => {
-    // "Just you two" also captions the empty-thread hero (ui/QuietRoom.tsx),
-    // which typing must NOT touch — so the assertion counts surfaces: two at
-    // rest (subtitle + hero), one while typing (hero only).
-    const justYouTwos = (tree: ReactTestRenderer.ReactTestRenderer) =>
-      renderedText(tree).split('Just you two').length - 1;
-    install1to1Db();
+const CHECKED = 'Safety number checked';
+
+function hasCheckedLine(tree: ReactTestRenderer.ReactTestRenderer): boolean {
+  return tree.root.findAllByProps({ testID: 'thread-safety-checked' }).length > 0;
+}
+
+describe('the safety line under a person’s name', () => {
+  test.each([
+    ['never compared', {}, false],
+    ['compared and matched', { checkedAt: 1 }, true],
+    ['compared and differed', { mismatchAt: 2 }, false],
+    ['a mismatch with an earlier match still on the row', { checkedAt: 1, mismatchAt: 2 }, false],
+    ['an additional device awaiting review', { checkedAt: 1, devices: 'pending' }, false],
+    ['an unreadable device list', { checkedAt: 1, devices: 'unreadable' }, false],
+  ] as const)('%s', async (_reason, comparison, visible) => {
+    install1to1Db(comparison);
+    jest.spyOn(messaging, 'getSafetyNumber').mockResolvedValue('0123456789'.repeat(6));
+    const onOpenPeerProfile = jest.fn();
+    const tree = await renderThread({ peerId: PEER, onOpenPeerProfile });
+    const header = tree.root.findByProps({ testID: 'thread-peer-header' });
+    expect(hasCheckedLine(tree)).toBe(visible);
+    expect(header.props.accessibilityLabel).toBe(
+      visible ? `Open Dawit’s profile, ${CHECKED}` : 'Open Dawit’s profile',
+    );
+    await ReactTestRenderer.act(() => header.props.onPress());
+    expect(onOpenPeerProfile).toHaveBeenCalledTimes(1);
+    await ReactTestRenderer.act(() => tree.unmount());
+  });
+
+  test('a match stops being shown if the peer’s key changes while the thread is open', async () => {
+    const comparison: Comparison = { checkedAt: 1 };
+    install1to1Db(comparison);
+    jest.spyOn(messaging, 'getSafetyNumber').mockResolvedValue('0123456789'.repeat(6));
+    const blocked = jest.spyOn(messaging, 'isPeerBlocked').mockReturnValue(false);
+    const subscribe = jest.spyOn(messaging, 'subscribe');
     const tree = await renderThread({ peerId: PEER });
-    expect(justYouTwos(tree)).toBe(2);
+    expect(hasCheckedLine(tree)).toBe(true);
+    comparison.changedAt = 2;
+    blocked.mockReturnValue(true);
+    await ReactTestRenderer.act(async () => {
+      for (const [notify] of subscribe.mock.calls) notify();
+      await new Promise<void>(resolve => setTimeout(resolve, 150));
+    });
+    expect(hasCheckedLine(tree)).toBe(false);
+    await ReactTestRenderer.act(() => tree.unmount());
+  });
+
+  test('the line is withdrawn if a previously matched chat can no longer be read', async () => {
+    const comparison: Comparison = { checkedAt: 1 };
+    install1to1Db(comparison);
+    jest.spyOn(messaging, 'getSafetyNumber').mockResolvedValue('0123456789'.repeat(6));
+    const subscribe = jest.spyOn(messaging, 'subscribe');
+    const tree = await renderThread({ peerId: PEER });
+    expect(hasCheckedLine(tree)).toBe(true);
+    comparison.readFailure = true;
+    await ReactTestRenderer.act(async () => {
+      for (const [notify] of subscribe.mock.calls) notify();
+      await new Promise<void>(resolve => setTimeout(resolve, 150));
+    });
+    expect(hasCheckedLine(tree)).toBe(false);
+    await ReactTestRenderer.act(() => tree.unmount());
+  });
+
+  test('a group never shows the line even if its chat row has a match', async () => {
+    installRoomDb();
+    jest.spyOn(messaging, 'getSafetyNumber').mockResolvedValue('0123456789'.repeat(6));
+    const tree = await renderThread({ peerId: ROOM });
+    expect(renderedText(tree)).toContain('Group · 4 people');
+    expect(hasCheckedLine(tree)).toBe(false);
+    await ReactTestRenderer.act(() => tree.unmount());
+  });
+});
+
+describe('1:1 typing display', () => {
+  test('start replaces the safety line and stop restores it without changing the empty chat', async () => {
+    const emptyTitles = (tree: ReactTestRenderer.ReactTestRenderer) =>
+      renderedText(tree).split('No messages yet').length - 1;
+    install1to1Db({ checkedAt: 1 });
+    jest.spyOn(messaging, 'getSafetyNumber').mockResolvedValue('0123456789'.repeat(6));
+    const tree = await renderThread({ peerId: PEER });
+    expect(emptyTitles(tree)).toBe(1);
+    expect(hasCheckedLine(tree)).toBe(true);
 
     await emitTyping(PEER, { tcm: 'x.typing', state: 'start' });
     expect(renderedText(tree)).toContain('typing…');
-    expect(justYouTwos(tree)).toBe(1);
+    expect(hasCheckedLine(tree)).toBe(false);
+    expect(emptyTitles(tree)).toBe(1);
 
     await emitTyping(PEER, { tcm: 'x.typing', state: 'stop' });
-    expect(justYouTwos(tree)).toBe(2);
+    expect(hasCheckedLine(tree)).toBe(true);
     expect(renderedText(tree)).not.toContain('typing…');
+    expect(emptyTitles(tree)).toBe(1);
+    await ReactTestRenderer.act(() => tree.unmount());
   });
 
   test('typing from someone else, or room-scoped typing, is ignored in a 1:1', async () => {

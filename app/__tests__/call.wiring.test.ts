@@ -818,7 +818,9 @@ describe('quiescing', () => {
       return src.slice(at, end);
     };
     const CLOSED = /adoptPushRegistration\(\{\s*real:\s*false\s*\}\)/;
-    expect(bodyOf('const relock = useCallback(')).toMatch(CLOSED);
+    // The relock's body; `relock` itself is the wrapper every caller goes
+    // through, which only records the relock that is running.
+    expect(bodyOf('const relockNow = useCallback(')).toMatch(CLOSED);
     expect(bodyOf('const enterDecoyWorkspace = useCallback(')).toMatch(CLOSED);
     // A real unlock and a newly created real account are the two openings.
     const opens = src

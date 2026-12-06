@@ -7,7 +7,7 @@
  * the outbox, which a recorded mock cannot answer.
  *
  * What this file proves:
- *  - A room row renders with its name and its monogram, and the room's
+ *  - A room row renders with its name and the group icon, and the room's
  *    26-character ULID appears in NO rendered text — not as the title, not
  *    as a fallback (the rule: "No screen renders a room's id").
  *  - Deleting a room routes to `deleteGroup`, NEVER `deleteChat`, asserted
@@ -71,15 +71,17 @@ jest.mock('../src/decoy', () => ({
 }));
 
 import React from 'react';
-import { StyleSheet, Text } from 'react-native';
+import { AccessibilityInfo, StyleSheet, Text } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
 import { messaging } from '../src/messaging';
 import { ChatListScreen } from '../src/screens/ChatListScreen';
 import { createRoom } from '../src/screens/GroupCreateScreen';
 import { session } from '../src/session';
+import { themeTokens } from '../src/theme';
 import { Avatar } from '../src/ui/Avatar';
 import { RoomMark } from '../src/ui/RoomMark';
+import { Icon } from '../src/ui/Icon';
 
 // --- the real engine, bound under the recorded mock -------------------------
 
@@ -206,14 +208,13 @@ function renderedText(tree: ReactTestRenderer.ReactTestRenderer): string {
     .join('\n');
 }
 
-function listScreen(overrides: Partial<Record<'onStartRoom' | 'onOpenChat', jest.Mock>> = {}) {
+function listScreen(overrides: Partial<Record<'onOpenChat', jest.Mock>> = {}) {
   return (
     <ChatListScreen
       profile={PROFILE}
       onOpenChat={overrides.onOpenChat ?? jest.fn()}
       onOpenProfile={jest.fn()}
       onStartChat={jest.fn()}
-      onStartRoom={overrides.onStartRoom ?? jest.fn()}
     />
   );
 }
@@ -273,7 +274,7 @@ afterEach(async () => {
 // ---------------------------------------------------------------------------
 
 describe('a room row', () => {
-  test('renders its name and its monogram, and the room ULID reaches no rendered text', async () => {
+  test('renders its name and the group icon, and the room ULID reaches no rendered text', async () => {
     await db.upsertChat(BEN, 'Ben');
     const { groupId } = await createRoom(ME, 'Kitchen', [BEN]);
     await flush();
@@ -285,7 +286,8 @@ describe('a room row', () => {
 
     const text = renderedText(tree);
     expect(text).toContain('Kitchen'); // the name
-    expect(text).toContain('KI'); // the monogram, from the name
+    expect(byId(tree, 'room-mark-icon').length).toBeGreaterThan(0); // the group icon
+    expect(text).not.toContain('KI'); // and no letters in its place
     expect(text).toContain('New group'); // the preview line
     // The rule, taken literally: no rendered text carries the
     // room's id — not whole, and not shortId's "…" + 8-character tail.
@@ -322,7 +324,7 @@ describe('a room row', () => {
     });
   });
 
-  test('offers Delete room but never Block in its drawer', async () => {
+  test('offers Delete group from this device but never Block in its drawer', async () => {
     await db.upsertChat(BEN, 'Ben');
     const { groupId } = await createRoom(ME, 'Kitchen', [BEN]);
     await flush();
@@ -333,6 +335,10 @@ describe('a room row', () => {
     });
 
     expect(byId(tree, `chat-delete-${groupId}`).length).toBeGreaterThan(0);
+    const { DEVICE_NOUN } = require('../src/deviceNoun') as typeof import('../src/deviceNoun');
+    expect(byId(tree, `chat-delete-${groupId}`)[0].props.accessibilityLabel).toBe(
+      `Delete group from this ${DEVICE_NOUN}`,
+    );
     expect(byId(tree, `chat-block-${groupId}`).length).toBe(0);
     // The person's own row still offers both — the absence above is the
     // room's, not a broken drawer.
@@ -347,7 +353,7 @@ describe('a room row', () => {
   });
 });
 
-describe('the room signal (a person is a circle; a room is a walled square)', () => {
+describe('the room signal (a person wears initials; a group wears the people icon)', () => {
   /** One room and one person, side by side — the mixed list the signal
    * exists for. Returns the room's id. */
   async function mixedList(): Promise<string> {
@@ -368,16 +374,13 @@ describe('the room signal (a person is a circle; a room is a walled square)', ()
     expect(roomRow).toBeTruthy();
     expect(personRow).toBeTruthy();
 
-    // The room: the walled square, carrying the NAME's monogram —
-    // and no person disc anywhere in its row.
+    // The room: the group's circle, carrying the people icon and no
+    // letters — and no person disc anywhere in its row.
     expect(roomRow.findAllByType(RoomMark).length).toBe(1);
     expect(roomRow.findAllByType(Avatar).length).toBe(0);
-    const monogram = roomRow
-      .findByType(RoomMark)
-      .findAllByType(Text)
-      .map(n => n.props.children)
-      .join('');
-    expect(monogram).toBe('KI');
+    const mark = roomRow.findByType(RoomMark);
+    expect(mark.findByType(Icon).props.name).toBe('people');
+    expect(mark.findAllByType(Text)).toHaveLength(0);
 
     // The person: the disc, and no mark. Without this half, painting the
     // mark on EVERY row would pass — and distinguish nothing.
@@ -441,14 +444,14 @@ describe('the room signal (a person is a circle; a room is a walled square)', ()
     const tree = await render(listScreen());
     const label = byId(tree, `chat-${groupId}`)[0].props
       .accessibilityLabel as string;
-    expect(label).toContain('Kitchen, group, new messages');
+    expect(label).toContain('Kitchen, group, 1 new message');
 
     await ReactTestRenderer.act(() => {
       tree.unmount();
     });
   });
 
-  test('Dynamic Type XXL cannot clip the row: the row is a floor, the mark a fixed box whose letters hold still', async () => {
+  test('Dynamic Type XXL cannot clip the row: the row is a floor, the mark a fixed circle whose icon holds still', async () => {
     const groupId = await mixedList();
     const tree = await render(listScreen());
 
@@ -459,13 +462,13 @@ describe('the room signal (a person is a circle; a room is a walled square)', ()
     // The row: minHeight, never height — scaled text grows the row instead
     // of being sliced by it.
     const rowStyle = hostStyle(tree, `chat-${groupId}`);
-    expect(rowStyle.minHeight).toBe(72);
+    expect(rowStyle.minHeight).toBe(themeTokens().layout.chatRowHeight);
     expect(rowStyle.height).toBeUndefined();
 
-    // The mark's monogram does not scale: fixed letters in a fixed box
-    // cannot clip at any accessibility size (Avatar's own contract).
-    const markText = roomRow.findByType(RoomMark).findByType(Text);
-    expect(markText.props.allowFontScaling).toBe(false);
+    // The mark's icon does not scale: a fixed icon in a fixed circle cannot
+    // clip at any accessibility size (Avatar's own contract for its letters).
+    const markIcon = roomRow.findByType(RoomMark).findByType(Icon);
+    expect(markIcon.props.allowFontScaling).toBe(false);
 
     // The name ellipsizes on its single line rather than clipping.
     const nameText = roomRow
@@ -606,6 +609,99 @@ describe('the anchors are read in bulk', () => {
   });
 });
 
+test.each(['lookup', 'delete', 'prune'] as const)(
+  'a chat deletion that loses its workspace at %s does nothing further',
+  async boundary => {
+    const groupId = await roomWithQueuedLegs();
+    const tree = await render(listScreen());
+    await ReactTestRenderer.act(async () => {
+      byId(tree, `chat-${groupId}`)[0].props.onLongPress();
+    });
+    await ReactTestRenderer.act(async () => {
+      byId(tree, `chat-delete-${groupId}`)[0].props.onPress();
+    });
+
+    let parked = false;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    async function pause<T>(step: typeof boundary, result: T): Promise<T> {
+      if (step === boundary) {
+        parked = true;
+        await held;
+      }
+      return result;
+    }
+    const getGroup = db.getGroup;
+    const lookup = jest.spyOn(db, 'getGroup').mockImplementationOnce(
+      async id => pause('lookup', await getGroup(id)),
+    );
+    const deleteGroup = db.deleteGroup;
+    const remove = jest.spyOn(db, 'deleteGroup').mockImplementation(
+      async (...args) => pause('delete', await deleteGroup(...args)),
+    );
+    const pruneInflight = messaging.pruneInflight.bind(messaging);
+    const prune = jest.spyOn(messaging, 'pruneInflight').mockImplementation(
+      async () => pause('prune', await pruneInflight()),
+    );
+    const announce = jest.spyOn(AccessibilityInfo, 'announceForAccessibilityWithOptions');
+    const replacement = new DatabaseSync(':memory:');
+    try {
+      await ReactTestRenderer.act(async () => {
+        byId(tree, `chat-delete-confirm-${groupId}`)[0].props.onPress();
+        await flush();
+      });
+      expect(parked).toBe(true);
+
+      session.advanceEpoch();
+      messaging.stop();
+      await db.close();
+      db.setWorkspace('decoy');
+      session.setMode('duress');
+      const file = sqlite.open({ name: 'tacendum-decoy.sqlite' });
+      file.execute.mockImplementation(async (sql: string, params?: unknown[]) => {
+        const rows = replacement.prepare(sql).all(...(params ?? []));
+        const rowsAffected = replacement.prepare('SELECT changes() AS c').all()[0]!.c;
+        return { rows, rowsAffected };
+      });
+      await db.initDb();
+      await db.saveProfile({ ...PROFILE, displayName: 'Replacement profile' });
+      await db.upsertChat(groupId, 'Replacement chat');
+      await db.enqueueEnvelopeOnly({
+        to: groupId, msgId: pad('REPLACEMENT'), msgType: 'ciphertext', payload: 'replacement',
+      });
+      const chat = await db.getChat(groupId);
+      const outbox = await db.listOutbox();
+      const profile = await db.loadProfile();
+      expect(chat?.displayName).toBe('Replacement chat');
+      expect(outbox).toHaveLength(1);
+      expect(profile?.displayName).toBe('Replacement profile');
+      announce.mockClear();
+
+      await ReactTestRenderer.act(async () => {
+        release();
+        await flush();
+      });
+
+      expect(await db.getChat(groupId)).toEqual(chat);
+      expect(await db.listOutbox()).toEqual(outbox);
+      expect(await db.loadProfile()).toEqual(profile);
+      expect(remove).toHaveBeenCalledTimes(boundary === 'lookup' ? 0 : 1);
+      expect(prune).toHaveBeenCalledTimes(boundary === 'prune' ? 1 : 0);
+      expect(announce).not.toHaveBeenCalled();
+      expect(byId(tree, `chat-delete-error-${groupId}`)).toHaveLength(0);
+    } finally {
+      release();
+      ReactTestRenderer.act(() => tree.unmount());
+      lookup.mockRestore();
+      remove.mockRestore();
+      prune.mockRestore();
+      announce.mockRestore();
+      await db.close();
+      replacement.close();
+    }
+  },
+);
+
 describe('deleting a room', () => {
   test('routes to deleteGroup, never deleteChat — and the queued legs are GONE, while 1:1 envelopes and the way back survive', async () => {
     const groupId = await roomWithQueuedLegs();
@@ -683,7 +779,7 @@ describe('deleting a room', () => {
 });
 
 describe('the room delete confirmation admits the calls', () => {
-  test('the room line says the room\u2019s calls go, and the anchored sentence is unchanged', async () => {
+  test('the group line says the group\u2019s calls go, and the anchored sentence is unchanged', async () => {
     await db.upsertChat(BEN, 'Ben');
     const { groupId } = await createRoom(ME, 'Kitchen', [BEN]);
     await flush();
@@ -700,7 +796,7 @@ describe('the room delete confirmation admits the calls', () => {
     // The room's existing confirmation sentence stays unchanged.
     expect(shown).toContain('The other members keep');
     // The new fact, on its own line, naming no device.
-    expect(shown).toContain('The room\u2019s calls here go too.');
+    expect(shown).toContain('The group\u2019s calls here go too.');
     expect(byId(tree, `chat-delete-calls-${groupId}`).length).toBeGreaterThan(0);
     // And the 1:1 wording never reaches a room.
     expect(shown).not.toContain('Your calls with them go too.');
@@ -712,14 +808,16 @@ describe('the room delete confirmation admits the calls', () => {
 });
 
 describe('the empty state and the room entry', () => {
-  test('no longer promises two seats, in the product’s own words', async () => {
+  test('says No chats yet in plain words, and promises no seats', async () => {
     const tree = await render(listScreen());
 
     const text = renderedText(tree);
     // Fixture sanity: this IS the empty state.
-    expect(text).toContain('Nobody else is here yet');
-    expect(text).toContain('This seat is yours');
-    // The three two-seat sentences, gone verbatim.
+    expect(text).toContain('No chats yet');
+    expect(text).toContain('Scan someone’s QR code or share your ID to start a chat.');
+    // The seat and private-space sentences, gone verbatim.
+    expect(text).not.toContain('This seat is yours');
+    expect(text).not.toContain('Nobody else is here yet');
     expect(text).not.toContain('One seat is yours');
     expect(text).not.toContain('The other seat is empty');
     expect(text).not.toContain('waiting for one other person');
@@ -729,17 +827,13 @@ describe('the empty state and the room entry', () => {
     });
   });
 
-  test('the New group entry sits with the list and fires its route', async () => {
+  test('the list carries no New group entry of its own: New chat offers it', async () => {
     await db.upsertChat(BEN, 'Ben');
-    const onStartRoom = jest.fn();
-    const tree = await render(listScreen({ onStartRoom }));
+    const tree = await render(listScreen());
 
-    const entry = byId(tree, 'new-room');
-    expect(entry.length).toBeGreaterThan(0);
-    await ReactTestRenderer.act(async () => {
-      entry[0].props.onPress();
-    });
-    expect(onStartRoom).toHaveBeenCalled();
+    expect(byId(tree, `chat-${BEN}`).length).toBeGreaterThan(0);
+    expect(byId(tree, 'new-room')).toHaveLength(0);
+    expect(renderedText(tree)).not.toContain('New group');
 
     await ReactTestRenderer.act(() => {
       tree.unmount();

@@ -157,7 +157,9 @@ export interface VisibleSurfaceFacts {
    * The design as amended. */
   captureCoverApplies: boolean;
   /** Some visible route PROVES a workspace is open (chats, a thread,
-   * settings, …). Gates preview-lease renewal: `session.mode` defaults to
+   * settings, …). Settings proves it at every depth, the tab's root
+   * included: the rail that opens it exists only over an open workspace.
+   * Gates preview-lease renewal: `session.mode` defaults to
    * 'real' at launch, so "not locked" alone would also match
    * loading/landing/register and let a crash-stale lease be extended
    * without any unlock having happened. */
@@ -255,10 +257,11 @@ export function compactVisibleSurface(
 /**
  * The wide two-pane surface: ONE ENTRY PER VISIBLE PANE,
  * and the four consumers did not
- * change. The LIST pane's route (chats or calls) rides first; the DETAIL
- * pane's route second, when a detail surface is open. `detail: null` is the
- * QuietRoom-seeded empty-detail surface: it shows no routed content, so it
- * contributes no entry and the surface is the list alone. The overlays are
+ * change. The LIST pane's route (chats, calls, or the Settings tab) rides
+ * first; the DETAIL pane's route second, when a detail surface is open.
+ * `detail: null` is the empty detail (QuietRoom-seeded beside a list, plain
+ * ground beside Settings): it shows no routed content, so it contributes no
+ * entry and the surface is the list pane alone. The overlays are
  * compact's exactly — calls stay full-window router siblings on every
  * surface, so the pane projection changes nothing about what a call
  * covers or proves.

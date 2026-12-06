@@ -2,7 +2,7 @@
  * The empty room is announced only once the thread KNOWS it is empty.
  *
  * THE DEFECT THIS FILE EXISTS FOR. `rows` starts as `` and the QuietRoom
- * plus its "This room is ready." header rendered whenever `rows.length === 0`
+ * plus its "No messages yet" header rendered whenever `rows.length === 0`
  * — so every open of a populated conversation flashed the empty state for
  * the frames before the list query landed, and VoiceOver announced a header
  * for a room that was not empty. The header now waits for the first answer.
@@ -37,7 +37,7 @@ const TEXT_IN = {
   status: 'received',
 };
 
-const READY = 'This room is ready.';
+const READY = 'No messages yet';
 
 /** Every pending answer to the thread's list query. The screen asks more
  * than once on mount (its refresh runs for the mount and for the call state),

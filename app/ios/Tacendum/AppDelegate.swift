@@ -215,6 +215,16 @@ class ReactNativeDelegate: RCTDefaultReactNativeFactoryDelegate {
     return controller
   }
 
+  /// The root view's ground is what shows between the launch frame and the
+  /// first screen React draws. It takes the launch frame's own colour set,
+  /// LaunchGround, so a dark phone shows one dark ground from launch to the
+  /// first screen rather than a moment of the system's black. Without the
+  /// colour set it keeps the system background React Native gives it.
+  override func customize(_ rootView: RCTRootView) {
+    super.customize(rootView)
+    rootView.backgroundColor = UIColor(named: "LaunchGround") ?? .systemBackground
+  }
+
   override func sourceURL(for bridge: RCTBridge) -> URL? {
     self.bundleURL()
   }

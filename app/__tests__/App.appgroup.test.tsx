@@ -183,11 +183,11 @@ test('an unavailable App Group container does not cost the account', async () =>
 
   // The profile loaded, so the app is on the CHAT LIST — not the landing
   // screen, which is where the healing catch would have put it. Asserted on
-  // the new-chat button, which only that screen renders, and on the absence of
-  // "Get started", which only the landing screen renders.
-  expect(
-    tree.root.findAllByProps({ testID: 'new-chat-fab' }).length,
-  ).toBeGreaterThan(0);
+  // the chat list itself, and on the absence of "Get started", which only the
+  // landing screen renders.
+  const { ChatListScreen } =
+    require('../src/screens/ChatListScreen') as typeof import('../src/screens/ChatListScreen');
+  expect(tree.root.findAllByType(ChatListScreen).length).toBeGreaterThan(0);
   expect(
     tree.root.findAllByProps({ testID: 'landing-get-started' }),
   ).toHaveLength(0);

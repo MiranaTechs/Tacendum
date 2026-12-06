@@ -55,6 +55,7 @@ interface AccessorMock {
  */
 function loadAppearance(
   accessor: AccessorMock | null,
+  nativeAppearance?: { setColorScheme: jest.Mock },
 ): { appearance: AppearanceModule; settingsSet: jest.Mock } {
   jest.resetModules();
   const rn = require('react-native') as {
@@ -64,6 +65,13 @@ function loadAppearance(
     rn.NativeModules.TacendumAppearance = accessor;
   } else {
     delete rn.NativeModules.TacendumAppearance;
+  }
+  // React Native's own Appearance module, which jest does not have: present
+  // only for the cases that watch what the system is told.
+  if (nativeAppearance) {
+    rn.NativeModules.Appearance = nativeAppearance;
+  } else {
+    delete rn.NativeModules.Appearance;
   }
   // The fresh registry re-ran the Settings mock factory: fetch ITS fns.
   const settings = (
@@ -105,7 +113,7 @@ test('hydration applies the stored choice and notifies subscribers', async () =>
   const { appearance } = loadAppearance(accessor);
 
   // Before hydration lands: the default — never a crash, never a null.
-  expect(appearance.appearanceChoice()).toBe('light');
+  expect(appearance.appearanceChoice()).toBe('system');
 
   const seen: string[] = [];
   const unsubscribe = appearance.subscribeAppearance(next => seen.push(next));
@@ -113,7 +121,7 @@ test('hydration applies the stored choice and notifies subscribers', async () =>
 
   expect(appearance.appearanceChoice()).toBe('dark');
   // Subscribe replays the pre-hydration state at once, then hydration lands.
-  expect(seen).toEqual(['light', 'dark']);
+  expect(seen).toEqual(['system', 'dark']);
   expect(accessor.getAppearance).toHaveBeenCalledTimes(1);
   unsubscribe();
 });
@@ -152,7 +160,7 @@ test('without the constant, a hydration landing before anyone subscribes is repl
   const accessor = accessorWith(Promise.resolve('dark'));
   const { appearance } = loadAppearance(accessor);
 
-  expect(appearance.appearanceChoice()).toBe('light'); // no constant to read
+  expect(appearance.appearanceChoice()).toBe('system'); // no constant to read
   await flush(); // hydration lands while nobody is subscribed
 
   const seen: string[] = [];
@@ -173,7 +181,7 @@ test('an absent or unrecognized constant leaves the async read to answer', async
     };
     const { appearance } = loadAppearance(accessor);
 
-    expect(appearance.appearanceChoice()).toBe('light');
+    expect(appearance.appearanceChoice()).toBe('system');
     await flush();
     expect(appearance.appearanceChoice()).toBe('dark');
   }
@@ -232,8 +240,71 @@ test('an unrecognized or absent stored value leaves the default standing', async
     const accessor = accessorWith(Promise.resolve(stored));
     const { appearance } = loadAppearance(accessor);
     await flush();
-    expect(appearance.appearanceChoice()).toBe('light');
+    expect(appearance.appearanceChoice()).toBe('system');
   }
+});
+
+test('with nothing stored the app follows the phone, from the first frame on', async () => {
+  // '' is what the accessor answers, constant and async read alike, when
+  // nothing was ever stored.
+  const accessor = accessorBooting('');
+  const { appearance } = loadAppearance(accessor);
+  expect(appearance.appearanceChoice()).toBe('system');
+  await flush();
+  expect(appearance.appearanceChoice()).toBe('system');
+});
+
+test('a stored light, dark or system boots as that choice', async () => {
+  for (const stored of ['light', 'dark', 'system'] as const) {
+    const { appearance } = loadAppearance(accessorBooting(stored));
+    expect(appearance.appearanceChoice()).toBe(stored);
+    await flush();
+    expect(appearance.appearanceChoice()).toBe(stored);
+  }
+});
+
+test('choosing light with nothing stored stores light', async () => {
+  const accessor = accessorBooting('');
+  const { appearance } = loadAppearance(accessor);
+  await flush();
+
+  appearance.setAppearanceChoice('light');
+
+  expect(accessor.setAppearance).toHaveBeenCalledWith('light');
+  expect(appearance.appearanceChoice()).toBe('light');
+});
+
+test('the system is told the choice at boot, when hydration lands and on every change', async () => {
+  // On Android React Native sets AppCompat's night mode from it, so the
+  // alerts the system draws for the app take the app's appearance;
+  // 'unspecified' follows the phone.
+  const native = {
+    setColorScheme: jest.fn(),
+    getColorScheme: jest.fn(() => 'light'),
+    addListener: jest.fn(),
+    removeListeners: jest.fn(),
+  };
+  const told = () => native.setColorScheme.mock.calls.map(call => call[0]);
+
+  loadAppearance(accessorBooting('dark'), native);
+  expect(told()).toEqual(['dark']);
+
+  native.setColorScheme.mockClear();
+  loadAppearance(accessorBooting(''), native);
+  expect(told()).toEqual(['unspecified']);
+
+  native.setColorScheme.mockClear();
+  const { appearance } = loadAppearance(
+    accessorWith(Promise.resolve('light')),
+    native,
+  );
+  expect(told()).toEqual(['unspecified']); // no constant: the default first
+  await flush();
+  expect(told()).toEqual(['unspecified', 'light']); // then the stored choice
+
+  appearance.setAppearanceChoice('system');
+  appearance.setAppearanceChoice('dark');
+  expect(told()).toEqual(['unspecified', 'light', 'unspecified', 'dark']);
 });
 
 test('a missing accessor degrades to in-memory, never a crash', async () => {
@@ -242,7 +313,7 @@ test('a missing accessor degrades to in-memory, never a crash', async () => {
   const { appearance, settingsSet } = loadAppearance(null);
   await flush();
 
-  expect(appearance.appearanceChoice()).toBe('light');
+  expect(appearance.appearanceChoice()).toBe('system');
   appearance.setAppearanceChoice('dark');
   expect(appearance.appearanceChoice()).toBe('dark');
   // No accessor and not iOS: nothing is written anywhere.
@@ -254,8 +325,8 @@ test('a missing accessor degrades to in-memory, never a crash', async () => {
  *
  * Before the bundle runs there is no JS palette at all: the window is
  * whatever the Android theme says, and AppCompat's default is white. iOS
- * cold-launches into the light ground from the colour literal in
- * LaunchScreen.storyboard (no colour asset is involved); Android had no
+ * cold-launches into LaunchScreen.storyboard's LaunchGround colour, the
+ * light or the dark ground as the phone is set; Android had no
  * `android:windowBackground` and no `values-night/` directory existed at
  * all, so a dark-mode launch went white → light → dark. The constant above
  * removes the second jump; these resources remove the first.

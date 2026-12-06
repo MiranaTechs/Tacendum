@@ -182,7 +182,7 @@ function isFalsifiedInitializer(init: any): boolean {
  * Split from the file reader so the falsifiers below can feed PLANTED source
  * through the very same parser and the very same predicate the sweep uses.
  */
-function elementsInSource(file: string, sourceText: string): Element[] {
+function elementsInSource(file: string, sourceText: string, extraTag?: string): Element[] {
   const source = ts.createSourceFile(
     file,
     sourceText,
@@ -196,7 +196,7 @@ function elementsInSource(file: string, sourceText: string): Element[] {
       const tag = tagNameOf(node.tagName);
       if (
         tag !== null &&
-        (Object.prototype.hasOwnProperty.call(REQUIRED, tag) || tag === RULED)
+        (Object.prototype.hasOwnProperty.call(REQUIRED, tag) || tag === RULED || tag === extraTag)
       ) {
         const props: string[] = [];
         const exprs: { [name: string]: string } = {};
@@ -233,6 +233,14 @@ function elementsInSource(file: string, sourceText: string): Element[] {
           } else {
             spread = true;
           }
+        }
+        if (tag === extraTag && tag === 'Text' && ts.isJsxElement(node.parent)) {
+          labelExpr = node.parent.children
+            .map((child: any) =>
+              ts.isJsxExpression(child) ? initializerText(child, sourceText) : child.getText(source).trim(),
+            )
+            .filter(Boolean)
+            .join(' ');
         }
         found.push({
           file,
@@ -525,67 +533,61 @@ const roleLessOf = (els: Element[]): string[] =>
     .filter(el => !el.props.includes('heading'))
     .map(el => el.labelExpr ?? '?');
 
+const screenText = (name: string): Element[] => {
+  const file = join(APP_ROOT, 'src', 'screens', name);
+  return elementsInSource(file, readFileSync(file, 'utf8'), 'Text').filter(el => el.tag === 'Text');
+};
+const textHeadings = (name: string): (string | null)[] =>
+  screenText(name).filter(el => el.exprs.accessibilityRole === '"header"').map(el => el.labelExpr);
+
 describe('the rotor gets sections, and only sections', () => {
   it('the thread offers no date divider as a heading', () => {
     // The regression that would actually hurt: the thread
     // already gives the unread divider and the round header their own
     // explicit header role, and a heading per day on top of that turns the
     // Headings rotor into the scroll it was meant to replace.
-    const dividers = ruled('screens/ChatThreadScreen.tsx');
-    expect(dividers.length).toBeGreaterThanOrEqual(3);
-    expect(headingsOf(dividers)).toEqual([]);
+    const file = join(APP_ROOT, 'src', 'screens', 'ChatThreadScreen.tsx');
+    const labels = elementsInSource(file, readFileSync(file, 'utf8'), 'Text');
+    const historyText = labels.filter(el => el.tag === 'Text' &&
+      (el.exprs.testID?.startsWith('`thread-date-') || el.exprs.testID === '"thread-encryption-notice"'));
+    expect(historyText).toHaveLength(2);
+    expect(historyText.filter(el => el.props.includes('accessibilityRole'))).toEqual([]);
+    expect(ruled('screens/ChatThreadScreen.tsx')).toEqual([]);
   });
 
-  it('Register offers its three how-it-works sections and not the consent label', () => {
-    // The consent card is the one thing on that screen a person must read in
-    // order. A rotor stop that skips INTO it is not a kindness.
-    const labels = ruled('screens/RegisterScreen.tsx');
-    expect(headingsOf(labels)).toEqual([
-      'COPY.hiw[0].label',
-      'COPY.hiw[1].label',
-      'COPY.hiw[2].label',
-    ]);
-    expect(roleLessOf(labels)).toEqual(['COPY.consentLabel']);
+  it('Register draws no ruled label: its sections are plain headers in the page', () => {
+    // The consent is the one thing on that screen a person must read in
+    // order, and no rotor stop skips INTO it. The set-up screen's headers
+    // (title, card, the three how-it-works sections) and the consent's
+    // absence among them are pinned in RegisterScreen.test.tsx.
+    expect(ruled('screens/RegisterScreen.tsx')).toEqual([]);
   });
 
   it('the account screens offer their discoverability and downgrade sections', () => {
-    expect(headingsOf(ruled('screens/AccountEmailScreen.tsx'))).toEqual([
+    expect(textHeadings('AccountEmailScreen.tsx')).toEqual([
       'ACCOUNTS_COPY.discoverableTitle',
       'ACCOUNTS_COPY.downgradeTitle',
     ]);
-    expect(headingsOf(ruled('screens/AccountPhoneScreen.tsx'))).toEqual([
+    expect(textHeadings('AccountPhoneScreen.tsx')).toEqual([
       'ACCOUNTS_PHONE_COPY.discoverableTitle',
     ]);
-    // The username deck follows the email and phone decks' pattern (V3,
-    // 2026-10-08): the ruled heading has its own title key, and the switch
-    // row keeps `discoverableLabel` — so the held state no longer prints
-    // 'Findable by username' twice.
-    expect(headingsOf(ruled('screens/AccountUsernameScreen.tsx'))).toEqual([
+    expect(textHeadings('AccountUsernameScreen.tsx')).toEqual([
       'ACCOUNTS_USERNAME_COPY.discoverableTitle',
     ]);
   });
 
   it('the device detail offers its slot label', () => {
-    expect(headingsOf(ruled('screens/LinkedDevicesScreen.tsx'))).toEqual([
+    expect(textHeadings('LinkedDevicesScreen.tsx')).toEqual([
       'LINKING_COPY.slotLabel(detail.device.class)',
     ]);
   });
 
   it('the linking pair offers its one field label as a field label', () => {
-    // LinkConfirmScreen:128 and LinkDeviceScreen:261 each render exactly one
-    // RuledLabel, over the code entry on a short single-purpose sheet. That
-    // is a field label, not a section — there is no second section on either
-    // screen to jump to — so the role is withheld deliberately. Pinned here
-    // because an unrecorded omission reads to the next person as a forgotten
-    // one. (Both labels are hardcoded string literals rather than a COPY-deck
-    // key, which the release's copy rule forbids; those screens are outside
-    // this cluster's paths and the fix is recorded as owed in the handoff.)
-    const confirm = ruled('screens/LinkConfirmScreen.tsx');
-    expect(confirm).toHaveLength(1);
-    expect(headingsOf(confirm)).toEqual([]);
-    const device = ruled('screens/LinkDeviceScreen.tsx');
-    expect(device).toHaveLength(1);
-    expect(headingsOf(device)).toEqual([]);
+    for (const name of ['LinkConfirmScreen.tsx', 'LinkDeviceScreen.tsx']) {
+      const labels = screenText(name).filter(el => el.labelExpr === 'Verification code');
+      expect(labels).toHaveLength(1);
+      expect(labels[0]!.props).not.toContain('accessibilityRole');
+    }
   });
 
   it('a role written off is not a role (heading={false})', () => {

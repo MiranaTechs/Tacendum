@@ -32,7 +32,7 @@ export const CALL_REFUSAL = {
    * CallsScreen.refusal.test.tsx asserts the two are byte-identical so they
    * cannot drift.
    */
-  micDenied: 'Microphone access is off. Turn it on in Settings to make calls.',
+  micDenied: 'Microphone access is off. Turn it on in the system settings to make calls.',
   busy: 'You are already in a call.',
   blocked: 'You blocked them. Unblock them from their profile to call.',
   identityChanged:
@@ -41,7 +41,7 @@ export const CALL_REFUSAL = {
   aiAgent: 'Tacendum no longer works with AI agents, so this conversation is read-only.',
   unavailable: 'Couldn’t start the call. Check your connection and try again.',
   roomBlocked: 'You blocked someone in this call. Unblock them before you try again.',
-  roomChanged: 'Someone is no longer available for this Room call. Try again.',
+  roomChanged: 'Someone is no longer available for this group call. Try again.',
 } as const;
 
 export type CallStartRefusal = {

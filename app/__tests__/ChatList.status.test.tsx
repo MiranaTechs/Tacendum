@@ -1,7 +1,7 @@
 /**
  * The list stops saying things that are not news.
  *
- * Three small dishonesties on the first screen a person sees:
+ * Small dishonesties on the first screen a person sees:
  *
  * 1. `Connected` was permanent furniture under the title. A status line
  * that is right 99 % of the time teaches people not to read it — which
@@ -9,11 +9,9 @@
  * word now appear only while connecting or closed, and the WRAPPER
  * stays mounted with its `ws-<state>` testID as a stable test hook,
  * painting nothing while open.
- * 2. `stepTwo` named the second-best rail: the + screen
- * LEADS with scanning a code and demotes the typed field.
- * 3. `actionsHint` began "Later," — a dangle about a future state of a
- * screen being read now — and named a fixed pair of actions the drawer
- * no longer holds alone.
+ * 2. The empty home says what is true in one sentence, and offers the two
+ * actions that start a chat, instead of numbered steps that named a +
+ * control and a … hint about rows that are not there yet.
  *
  * The copy is asserted by IDENTITY, the house deck rule: a sentence retyped
  * slightly differently in a test is a sentence that has quietly diverged.
@@ -124,7 +122,6 @@ async function renderList(
         onOpenChat={jest.fn()}
         onOpenProfile={jest.fn()}
         onStartChat={jest.fn()}
-        onStartRoom={jest.fn()}
         {...(props.onOpenSettings
           ? { onOpenSettings: props.onOpenSettings }
           : {})}
@@ -198,38 +195,25 @@ describe('the connection line speaks only when something is wrong', () => {
   });
 });
 
-describe('the empty home teaches the flow that actually ships', () => {
-  test('step two leads with the camera, and the hint stops dangling', async () => {
+describe('the empty home says what is true and offers what starts a chat', () => {
+  test('one title, one sentence, New chat and Show my QR code — no steps and no hints', async () => {
     state.chats = [];
     const tree = await renderList();
 
     // By identity — the house COPY-deck rule.
-    expect(texts(tree)).toContain('Tap + to scan their code, or type their ID.');
+    expect(texts(tree)).toContain('No chats yet');
     expect(texts(tree)).toContain(
-      'The … beside a room holds what you can do with it.',
+      'Scan someone’s QR code or share your ID to start a chat.',
     );
+    expect(byId(tree, 'empty-new-chat').length).toBeGreaterThan(0);
+    expect(byId(tree, 'empty-show-qr').length).toBeGreaterThan(0);
 
-    // The two sentences that were wrong are gone, verbatim.
-    expect(texts(tree)).not.toContain('Tap +, then enter theirs.');
-    expect(texts(tree)).not.toContain('Later, the …');
+    // The numbered steps and the row hint are gone, verbatim.
+    expect(texts(tree)).not.toContain('Send someone your ID.');
+    expect(texts(tree)).not.toContain('Tap + to scan their code, or type their ID.');
+    expect(texts(tree)).not.toContain('The … beside');
+    expect(texts(tree)).not.toContain('1.');
 
-    // Scanning is named before typing, so a future reordering of the +
-    // screen breaks a test rather than the teaching.
-    const step = texts(tree);
-    expect(step.indexOf('scan their code')).toBeLessThan(
-      step.indexOf('type their ID'),
-    );
-    // The hint no longer names a fixed pair of actions the drawer has since
-    // outgrown.
-    expect(texts(tree)).not.toContain('holds Block and Delete');
-
-    await ReactTestRenderer.act(() => tree.unmount());
-  });
-
-  test('step one is untouched', async () => {
-    state.chats = [];
-    const tree = await renderList();
-    expect(texts(tree)).toContain('Send someone your ID.');
     await ReactTestRenderer.act(() => tree.unmount());
   });
 });

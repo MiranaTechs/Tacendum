@@ -109,7 +109,7 @@ describe('a tile is a card on the app’s ground, the face the app draws everywh
     return discs[0]!;
   }
 
-  it('is a white card with a hairline edge, and its no-photo face the forest disc with white letters', () => {
+  it('draws a sheet card with a hairline and its no-photo face in the light accent', () => {
     const tree = render(
       <CallTile leg={{ peerId: ANA, phase: 'connected', skipped: null }} name="Ana" />,
     );
@@ -123,19 +123,16 @@ describe('a tile is a card on the app’s ground, the face the app draws everywh
       }),
     );
     expect(all.map(s => s.backgroundColor)).not.toContain(t.color.mediaBlack);
-    // RE-CUT (2026-10-05, superseding the earlier white disc in a gray
-    // ring): the face is `Avatar`'s own no-photo face, solid forest with
-    // white letters, and any edge it draws is the fill itself.
+    // The disc and its edge share the light accent.
     const disc = face(tree);
-    expect(disc.backgroundColor).toBe('#0E6B45');
-    expect(disc.borderWidth ? disc.borderColor : '#0E6B45').toBe('#0E6B45');
+    expect(disc.backgroundColor).toBe(t.color.pine);
+    expect(disc.borderWidth ? disc.borderColor : t.color.pine).toBe(t.color.pine);
     expect(disc.borderColor).not.toBe(t.color.lineStrong);
-    expect(textColour(tree, 'AN')).toBe('#FFFFFF');
+    expect(textColour(tree, 'A')).toBe(t.color.onPine);
   });
 
-  it('wears the same forest face in dark, and letters an unnamed person "?" on it', () => {
-    // The dark palette lifts pine for text and turns onPine charcoal; the
-    // face stays the one forest with white letters in both appearances.
+  it('keeps the light accent face in dark and letters an unnamed person "?" on it', () => {
+    // The tile uses the light pair even when the screen is dark.
     const d = themeTokens('dark');
     for (const name of ['Ana', null]) {
       const tree = render(
@@ -144,10 +141,10 @@ describe('a tile is a card on the app’s ground, the face the app draws everywh
         </ThemeProvider>,
       );
       const disc = face(tree);
-      expect(disc.backgroundColor).toBe('#0E6B45');
+      expect(disc.backgroundColor).toBe(t.color.pine);
       expect(disc.backgroundColor).not.toBe(d.color.pine);
-      expect(disc.borderWidth ? disc.borderColor : '#0E6B45').toBe('#0E6B45');
-      expect(textColour(tree, name === null ? '?' : 'AN')).toBe('#FFFFFF');
+      expect(disc.borderWidth ? disc.borderColor : t.color.pine).toBe(t.color.pine);
+      expect(textColour(tree, name === null ? '?' : 'A')).toBe(t.color.onPine);
     }
   });
 
@@ -156,9 +153,23 @@ describe('a tile is a card on the app’s ground, the face the app draws everywh
       <CallTile leg={{ peerId: ANA, phase: 'connected', skipped: null }} name="Ana" />,
     );
     const letters = tree.root.findAll(
-      n => n.type === Text && [n.props.children].flat().join('') === 'AN',
+      n => n.type === Text && [n.props.children].flat().join('') === 'A',
     )[0]!;
     expect(letters.props.allowFontScaling).toBe(false);
+  });
+
+  it('letters a stored name made only of invisible characters with the last two characters of the ID, never an empty disc', () => {
+    // Zero-width spaces survive the trim in tileName, so the tile does not
+    // take its "?" path, and the name holds nothing to take initials from:
+    // the disc draws the tail of the ID, as the tile always has.
+    const invisible = String.fromCodePoint(0x200b, 0x200b);
+    const tree = render(
+      <CallTile leg={{ peerId: ANA, phase: 'connected', skipped: null }} name={invisible} />,
+    );
+    // The disc's text is the one Text that does not scale.
+    const drawn = tree.root.findAll(n => n.type === Text && n.props.allowFontScaling === false);
+    expect(drawn).toHaveLength(1);
+    expect([drawn[0]!.props.children].flat().join('')).toBe('0A');
   });
 });
 

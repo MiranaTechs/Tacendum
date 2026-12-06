@@ -17,11 +17,14 @@ jest.mock('../src/messaging', () => ({
 }));
 
 import React from 'react';
+import { StyleSheet, Text } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
 import { invalidatePhotoViewerReads } from '../src/photoParentDeletion';
 import { messaging } from '../src/messaging';
 import { PhotoViewerScreen } from '../src/screens/PhotoViewerScreen';
+import { ThemeProvider, themeTokens } from '../src/theme';
+import { Icon } from '../src/ui/Icon';
 
 const getAttachment = db.getAttachment as jest.MockedFunction<typeof db.getAttachment>;
 const getMessage = db.getMessage as jest.MockedFunction<typeof db.getMessage>;
@@ -265,7 +268,6 @@ it('keeps the status bar on the viewer’s black: light glyphs, and a black bar 
   // showed a white strip on Android above a black photo. FALSIFYING CASE:
   // the old bar named `barStyle` only and fails the colour assertion.
   const { StatusBar } = require('react-native') as typeof import('react-native');
-  const { themeTokens } = require('../src/theme') as typeof import('../src/theme');
   getMessage.mockResolvedValue(messageRow({ peerId: PEER, authorId: null }));
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(() => {
@@ -281,4 +283,39 @@ it('keeps the status bar on the viewer’s black: light glyphs, and a black bar 
   await ReactTestRenderer.act(() => {
     tree.unmount();
   });
+});
+
+test.each(['light', 'dark'] as const)('photo chrome takes its text and geometry from the tables in %s', async mode => {
+  const t = themeTokens(mode);
+  getMessage.mockResolvedValue(messageRow({}));
+  getChat.mockResolvedValue({ peerId: PEER, displayName: 'A long name for the person who sent this photo' } as never);
+  let tree!: ReactTestRenderer.ReactTestRenderer;
+  await ReactTestRenderer.act(async () => {
+    tree = ReactTestRenderer.create(
+      <ThemeProvider mode={mode}>
+        <PhotoViewerScreen msgId={MSG} direction="in" peerId={PEER} onClose={jest.fn()} />
+      </ThemeProvider>,
+    );
+  });
+  const context = tree.root.findByProps({ testID: 'photo-context' });
+  const [name, subtitle] = context.findAllByType(Text);
+  expect(StyleSheet.flatten(name!.props.style)).toMatchObject({ ...t.type.rowTitle, color: t.color.mediaInk });
+  expect(StyleSheet.flatten(subtitle!.props.style)).toMatchObject({ ...t.type.secondary, color: t.color.mediaInkMuted });
+  for (const line of [name!, subtitle!]) {
+    expect(line.props).toMatchObject({
+      numberOfLines: 1, adjustsFontSizeToFit: true, minimumFontScale: 0.7, maxFontSizeMultiplier: 1.6,
+    });
+  }
+  const close = tree.root.findAllByProps({ testID: 'photo-close' }).find(n => n.props.style)!;
+  expect(StyleSheet.flatten(close.props.style)).toMatchObject({ width: t.layout.touchTarget, height: t.layout.touchTarget });
+  expect(close.findByType(Icon).props).toMatchObject({ size: t.layout.icon.header, color: t.color.mediaInk });
+  let chrome = context.parent;
+  while (chrome && !StyleSheet.flatten(chrome.props.style)?.borderBottomWidth) chrome = chrome.parent;
+  const bar = StyleSheet.flatten(chrome?.props.style);
+  expect(bar).toMatchObject({ minHeight: t.layout.headerHeight, paddingLeft: t.layout.gutter, borderBottomWidth: t.hairline });
+  expect(bar).not.toHaveProperty('height');
+  const rotate = tree.root.findAllByProps({ testID: 'photo-rotate' }).find(n => n.props.style)!;
+  expect(StyleSheet.flatten(rotate.props.style)).toMatchObject({ minHeight: t.layout.touchTarget, minWidth: t.layout.touchTarget });
+  expect(rotate.findByType(Text).props.maxFontSizeMultiplier).toBe(1.6);
+  await ReactTestRenderer.act(() => tree.unmount());
 });

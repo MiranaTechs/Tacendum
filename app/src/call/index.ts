@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { CallState } from '@tacendum/shared';
 import { idleState, OFFER_TTL_MS } from '@tacendum/shared';
 import * as native from 'tacendum-call';
-import { getSecret, readSharedState, setSecret } from 'tacendum-crypto';
+import { getSecret, hasIdentity, readSharedState, setSecret } from 'tacendum-crypto';
 import { AppState, Platform, type AppStateStatus } from 'react-native';
 import {
   apiDeletePushToken,
@@ -1339,7 +1339,18 @@ export async function setSilenceUnknownCallers(on: boolean): Promise<void> {
  * Safe to call more than once — `start()` is idempotent and the native
  * subscriptions are torn down first.
  */
-export async function startCalling(): Promise<() => void> {
+export async function startCalling(
+  /**
+   * What the launch read before any workspace opened (`LaunchLock`). Without
+   * it the launch asks the key store directly, as a launch with no lock does.
+   */
+  launchLock?: Promise<LaunchLock>,
+): Promise<() => void> {
+  // Whether this device holds an account, asked now so the answer is ready
+  // by the time the last step needs it and that step keeps its moment. It
+  // opens no workspace, calls nobody, and gives the same answer whatever
+  // code is typed at the lock screen later.
+  const accountMayExist = launchMayHoldAccount(launchLock);
   const c = callController();
   const clearSoundProbe = setInCallProbe(() => c.state.name !== 'idle' || groupView !== null);
   const subs = [
@@ -1535,10 +1546,10 @@ export async function startCalling(): Promise<() => void> {
   //
   // What stays here is the RING PATH, and it stays deliberately: the
   // subscriptions above, `c.start()` (which registers for VoIP wakes), the
-  // pending-event flush and the notification prompt. None of them opens a
-  // workspace or calls us, and gating any of them behind an unlock would be a
-  // denial of ring — a call to a locked, backgrounded or terminated phone
-  // would stop arriving at all.
+  // pending-event flush and, on a device that holds an account, the
+  // notification prompt. None of them opens a workspace or calls us, and
+  // gating any of them behind an unlock would be a denial of ring — a call to
+  // a locked, backgrounded or terminated phone would stop arriving at all.
   //
   // THE TWO TOKEN LISTENERS ABOVE ARE THE EXCEPTION THAT PROVES IT. They DO
   // call us, and they fire from right here: `c.start()` sets PushKit's
@@ -1573,7 +1584,13 @@ export async function startCalling(): Promise<() => void> {
   // produces a push that arrives and shows nothing. A refusal is fine —
   // messages still arrive over the socket while the app is open, which is
   // exactly the behaviour before any of this existed.
-  await native.requestNotificationPermission().catch(() => 'denied');
+  //
+  // Only where an account can exist. On iOS this same call registers for
+  // message alerts once the person has said yes, so a device with an account
+  // makes it on every launch, here, after the flush. A device with no
+  // identity has nothing anyone could deliver to; its question is asked by
+  // the create press on the set-up screen, which says first that it is coming.
+  if (await accountMayExist) await requestNotificationPermission();
   return () => {
     clearSoundProbe();
     clearAlertRetry();
@@ -1599,6 +1616,105 @@ export async function startCalling(): Promise<() => void> {
     // nothing can drive and nothing can end.
     disposeGroupCall();
   };
+}
+
+/** What the launch read before any workspace opened, told to call start-up. */
+export interface LaunchLock {
+  /** Whether App Lock is set up: true or false, or null when the read failed. */
+  enabled: boolean | null;
+  /** On the first launch after an install, the reinstall check's answer:
+   * whether the identity key is on this device. */
+  identityPresent?: boolean;
+}
+
+/**
+ * Whether a launch may find an account on this device.
+ *
+ * With App Lock set up the answer is yes, and the key store is not asked:
+ * a lock code is only ever set up on an install that has an account, and
+ * the native identity check may prepare the protocol store's files, which
+ * nothing may touch before the lock has its answer. The lock is known from
+ * the launch's own read of it (`launchLock`), from secure storage, which
+ * holds no workspace; a read that failed counts as a lock. The first launch
+ * after an install is the exception: a lock setting can outlive the app that
+ * set it, so that launch asks the key store anyway, to clear such a setting,
+ * and the answer it gets is the one used here. The key store is asked once.
+ *
+ * With no lock set up, an account cannot exist without its identity key,
+ * which is made on this device and never leaves it, so a definite "no
+ * identity" means nothing can be delivered here yet. Every other answer, an
+ * error included, reads as "an account may be here": the launch then asks
+ * exactly as it always has, and a device in doubt is never left without its
+ * message alerts.
+ */
+function launchMayHoldAccount(launchLock?: Promise<LaunchLock>): Promise<boolean> {
+  const identityPresent = () =>
+    hasIdentity().then(
+      present => present !== false,
+      () => true,
+    );
+  if (!launchLock) return identityPresent();
+  return launchLock.then(
+    ({ enabled, identityPresent: present }) =>
+      present ?? (enabled === null || enabled ? true : identityPresent()),
+    () => true,
+  );
+}
+
+/** The one notification request of this process, once it has been made. */
+let notificationRequest: Promise<native.NotificationPermission> | null = null;
+
+/**
+ * The interactive notification question: the system prompt, and on iOS the
+ * registration for message alerts that follows a yes.
+ *
+ * Asked at most once per process. The launch asks it on a device that holds
+ * an account; on a device without one the create press asks it, and a second
+ * caller (a second press, or a launch that already asked) shares the first
+ * request and its answer instead of raising the question again. A refusal is
+ * an answer, and a failed request reads as a refusal: neither stops anything
+ * that follows.
+ */
+export function requestNotificationPermission(): Promise<native.NotificationPermission> {
+  if (!notificationRequest) {
+    const request = native
+      .requestNotificationPermission()
+      .catch((): native.NotificationPermission => 'denied');
+    notificationRequest = request;
+    notificationAnswered = false;
+    void request.then(() => {
+      if (notificationRequest === request) notificationAnswered = true;
+    });
+  }
+  return notificationRequest;
+}
+
+/** Whether the request this process made has had its answer. */
+let notificationAnswered = false;
+
+/** Whether this process has already made the notification request. */
+export function notificationQuestionAsked(): boolean {
+  return notificationRequest !== null;
+}
+
+/**
+ * Whether the notification request has been made and its answer has not come
+ * back yet: the system's question is up, or its answer was lost on the way.
+ */
+export function notificationQuestionUnanswered(): boolean {
+  return notificationRequest !== null && !notificationAnswered;
+}
+
+/**
+ * Forget a request whose answer never came back, so the next request asks
+ * the system again. For an app that went to the background with the
+ * question unanswered and came back: an answer lost on the way would
+ * otherwise hold every later request for the life of the process. Asking
+ * again shows nothing new once the person has answered; the system hands
+ * the answer straight back. A request that has had its answer is kept.
+ */
+export function forgetUnansweredNotificationQuestion(): void {
+  if (notificationQuestionUnanswered()) notificationRequest = null;
 }
 
 /**
@@ -1726,8 +1842,8 @@ export function adoptPushRegistration(opts: { real: boolean }): void {
  * from `adoptPushRegistration`, which happens once per real verdict — and on
  * the launch where someone CREATES an account,
  * the auth token does not exist yet at that moment. The notification prompt is
- * modal, so it is necessarily answered before "Get started" is reachable, and
- * both tokens land within a second of it; the auth token is written later, by
+ * answered at the create press, before the identity is made, and both tokens
+ * land within a second of it; the auth token is written later, by
  * registration. So every attempt on that launch returns at `if (!auth)`,
  * nothing re-triggers, and a brand-new account has no push registration until
  * the app is force-quit and relaunched.
@@ -2417,7 +2533,7 @@ export async function cameraAvailableForAnswer(): Promise<boolean> {
 export async function ensurePermissions(video: boolean): Promise<AnswerPermission> {
   const result = await native.requestPermissions(video);
   if (result.mic !== 'granted') {
-    return { ok: false, video: false, reason: 'Microphone access is off. Turn it on in Settings to make calls.' };
+    return { ok: false, video: false, reason: 'Microphone access is off. Turn it on in the system settings to make calls.' };
   }
   return { ok: true, video: video && result.camera === 'granted' };
 }
@@ -2475,6 +2591,9 @@ export function resetCallingForTests(): void {
   // gate that was already open, which is the state this whole latch exists to
   // stop production being in.
   pushRegistrationAdopted = false;
+  // A fresh process has asked nothing yet.
+  notificationRequest = null;
+  notificationAnswered = false;
   videoPausedForBackground = null;
   localMedia = {
     muted: false,

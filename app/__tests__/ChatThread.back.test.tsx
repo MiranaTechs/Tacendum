@@ -435,12 +435,12 @@ function backLabel(tree: ReactTestRenderer.ReactTestRenderer): string {
 
 test('the back control names the list it returns to: Rooms or Calls', async () => {
   // App.tsx `backDestination` pops a thread to its route's `from`. Before
-  // this, the label always said "Back to Rooms", so a thread opened from a
+  // this, the label always said "Back to Chats", so a thread opened from a
   // Calls row announced Rooms and then landed on Calls.
   installPeerDb();
   const cases: Array<[React.ComponentProps<typeof ChatThreadScreen>['from'], string]> = [
-    [undefined, 'Back to Rooms'],
-    ['chats', 'Back to Rooms'],
+    [undefined, 'Back to Chats'],
+    ['chats', 'Back to Chats'],
     ['calls', 'Back to Calls'],
   ];
   for (const [from, expected] of cases) {

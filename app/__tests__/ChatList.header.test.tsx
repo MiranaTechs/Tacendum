@@ -2,26 +2,32 @@
  * The chat list's frame.
  *
  *  - the home header is the SHARED `HomeHeader` primitive — the
- *    same one the Calls tab renders — at `layout.headerHeight`, with the
- *    title in the screenTitle role and the profile door as a 44pt target.
- *    Before, this screen drew its own 64pt header and Calls drew a third.
- *  - the list's content clears the + button. The FAB floats at
- *    24pt from the bottom and is 56pt tall, so without bottom padding the
- *    last row's right half — and its long-press Block/Delete drawer — sat
- *    under it, and the Delete confirm for the last row was partly
- *    unreachable. The scroll indicator is inset by the same amount.
+ *    same one the Calls tab renders — one bar holding the title at the start
+ *    and the trailing actions at the end of the same line. The Chats tab's
+ *    title is the product's name in the brandCompact role. It draws no
+ *    profile avatar: the profile is reached from Settings. Its trailing slot
+ *    holds one control, New chat, its glyph in the accent at the header
+ *    glyph size in a 44-point target.
+ *  - on Android the list's content clears the round New chat button. The
+ *    FAB floats at 24pt from the bottom and is 56pt tall, so without bottom
+ *    padding the last row's right half — and its long-press Block/Delete
+ *    drawer — sat under it, and the Delete confirm for the last row was
+ *    partly unreachable. The scroll indicator is inset by the same amount.
+ *    iPhone and iPad have no round button, so nothing is reserved for one.
  *
  * Harness follows ChatList.blocking.test.tsx: the fake op-sqlite answers by
  * SQL fragment, so the real db module runs under the screen. */
 
 import React from 'react';
-import { FlatList, StyleSheet } from 'react-native';
+import { FlatList, Platform, StyleSheet, View } from 'react-native';
+import { Icon } from '../src/ui/Icon';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
 import { ChatListScreen } from '../src/screens/ChatListScreen';
 import { themeTokens } from '../src/theme';
 
 const theme = themeTokens();
+import { Avatar } from '../src/ui/Avatar';
 import { HomeHeader } from '../src/ui/primitives';
 
 interface FakeDb {
@@ -98,7 +104,6 @@ async function renderList(
         onOpenChat={jest.fn()}
         onOpenProfile={onOpenProfile}
         onStartChat={jest.fn()}
-        onStartRoom={jest.fn()}
       />,
     );
   });
@@ -106,65 +111,121 @@ async function renderList(
   return tree;
 }
 
-/** The resolved style of a host node: a Pressable's own style is a function;
- * the View beneath holds what the screen actually gets. */
-function hostStyle(node: ReactTestRenderer.ReactTestInstance) {
-  const host = node.findAll(
-    n => typeof n.type === 'string' && typeof n.props.style !== 'function',
-  )[0]!;
-  return StyleSheet.flatten(host.props.style) as Record<string, unknown>;
+/** HomeHeader's bar: the host row that holds the title. */
+function barOf(node: ReactTestRenderer.ReactTestInstance) {
+  const title = node.find(
+    n => typeof n.type === 'string' && n.props.accessibilityRole === 'header',
+  );
+  let row = title.parent!;
+  while (typeof row.type !== 'string') row = row.parent!;
+  return { title, row };
 }
 
-test('the header is the shared HomeHeader: screenTitle role, headerHeight, and a 44pt profile door', async () => {
+test('the header is the shared HomeHeader: the product’s name in brandCompact, New chat on the same bar, and no profile door', async () => {
   const onOpenProfile = jest.fn();
   const tree = await renderList(onOpenProfile);
 
   const header = tree.root.findByType(HomeHeader);
-  expect(header.props.title).toBe('Rooms');
-  // The frame itself is the token height — not the bespoke 64 it used to be.
-  expect(hostStyle(header).minHeight).toBe(theme.layout.headerHeight);
+  expect(header.props.title).toBe('Tacendum');
+  expect(header.props.titleRole).toBe('brandCompact');
 
-  // The title carries the header role in the screenTitle size.
-  const title = header.findAll(
-    n =>
-      n.props.accessibilityRole === 'header' && n.props.children === 'Rooms',
-  )[0]!;
-  expect(StyleSheet.flatten(title.props.style).fontSize).toBe(
-    theme.type.screenTitle.fontSize,
-  );
-
-  // The door: labelled, a 44pt target, and it opens the profile.
-  const door = tree.root.find(
-    n =>
-      n.props.testID === 'home-profile-door' &&
-      typeof n.props.onPress === 'function',
-  );
-  expect(door.props.accessibilityLabel).toBe('Open your profile');
-  expect(hostStyle(door).width).toBe(theme.layout.touchTarget);
-  await ReactTestRenderer.act(async () => {
-    door.props.onPress();
+  // One bar, the header's height, the title and New chat on its one line.
+  const { title, row } = barOf(header);
+  expect(title.props.children).toBe('Tacendum');
+  expect(StyleSheet.flatten(title.props.style)).toMatchObject({
+    ...theme.type.brandCompact,
+    color: theme.color.inkStrong,
   });
-  expect(onOpenProfile).toHaveBeenCalledTimes(1);
+  expect(StyleSheet.flatten(row.props.style)).toMatchObject({
+    flexDirection: 'row',
+    minHeight: theme.layout.headerHeight,
+  });
+  const compose = row.findAll(
+    n => n.props.testID === 'new-chat-header' && typeof n.props.onPress === 'function',
+  );
+  expect(compose).toHaveLength(1);
+  const box = StyleSheet.flatten(compose[0]!.props.style({ pressed: false })) as {
+    width?: number;
+    height?: number;
+  };
+  expect(box.width).toBe(theme.layout.touchTarget);
+  expect(box.height).toBe(theme.layout.touchTarget);
+  const glyph = compose[0]!.findByType(Icon);
+  expect(glyph.props.color).toBe(theme.color.pine);
+  expect(glyph.props.size).toBe(theme.layout.icon.header);
 
-  // The connection line still rides under the title, inside the header. It
+  // No avatar in the header: the profile is reached from Settings. The
+  // screen still takes the handler, and nothing in the header calls it.
+  expect(tree.root.findAll(n => n.props.testID === 'home-profile-door')).toHaveLength(0);
+  expect(header.findAllByType(Avatar)).toHaveLength(0);
+  expect(onOpenProfile).not.toHaveBeenCalled();
+
+  // The connection line still rides under the bar, inside the header. It
   // is keyed by the live socket state (`ws-<state>`) — 'closed' here, since
   // nothing started the messaging session — so the prefix is the invariant.
   expect(
     header.findAll(n => /^ws-/.test(String(n.props.testID ?? ''))).length,
   ).toBeGreaterThan(0);
+  expect(row.findAll(n => /^ws-/.test(String(n.props.testID ?? '')))).toHaveLength(0);
 });
 
-test('the list content and the scroll indicator clear the + button', async () => {
+test('HomeHeader puts the control it is given at the trailing end of the title’s own line', async () => {
+  let tree!: ReactTestRenderer.ReactTestRenderer;
+  await ReactTestRenderer.act(() => {
+    tree = ReactTestRenderer.create(
+      <HomeHeader
+        title="Calls"
+        right={<View testID="trailing-control" />}
+      />,
+    );
+  });
+  // The title, then the control, in the one row.
+  const hosts = tree.root.findAll(n => typeof n.type === 'string');
+  const control = hosts.find(n => n.props.testID === 'trailing-control')!;
+  const { title, row } = barOf(tree.root);
+  expect(row.findAll(n => n === control)).toHaveLength(1);
+  expect(hosts.indexOf(title)).toBeLessThan(hosts.indexOf(control));
+  expect(StyleSheet.flatten(row.props.style)).toMatchObject({
+    flexDirection: 'row',
+    minHeight: theme.layout.headerHeight,
+  });
+  expect(tree.root.findAllByType(Avatar)).toHaveLength(0);
+
+  // Without a control the bar holds the title alone.
+  await ReactTestRenderer.act(() => {
+    tree.update(<HomeHeader title="Calls" />);
+  });
+  expect(tree.root.findAll(n => n.props.testID === 'trailing-control')).toHaveLength(0);
+});
+
+test('on Android the list content and the scroll indicator clear the round button', async () => {
+  const os = jest.replaceProperty(Platform, 'OS', 'android');
+  try {
+    const tree = await renderList();
+    expect(tree.root.findAll(n => n.props.testID === 'new-chat-fab').length).toBeGreaterThan(0);
+    const list = tree.root.findByType(FlatList);
+    // 24pt from the bottom + 56pt tall, plus one s6 of breathing room: the
+    // last row and its action drawer must sit ABOVE the FAB, not under it.
+    const clearance = 24 + 56 + theme.space.s6;
+    const content = StyleSheet.flatten(list.props.contentContainerStyle) as {
+      paddingBottom?: number;
+    };
+    expect(content.paddingBottom).toBeGreaterThanOrEqual(clearance);
+    expect(list.props.scrollIndicatorInsets?.bottom).toBeGreaterThanOrEqual(
+      clearance,
+    );
+  } finally {
+    os.restore();
+  }
+});
+
+test('on iPhone and iPad nothing floats over the list, so no clearance is reserved', async () => {
   const tree = await renderList();
+  expect(tree.root.findAll(n => n.props.testID === 'new-chat-fab')).toHaveLength(0);
   const list = tree.root.findByType(FlatList);
-  // 24pt from the bottom + 56pt tall, plus one s6 of breathing room: the
-  // last row and its action drawer must sit ABOVE the FAB, not under it.
-  const clearance = 24 + 56 + theme.space.s6;
   const content = StyleSheet.flatten(list.props.contentContainerStyle) as {
     paddingBottom?: number;
   };
-  expect(content.paddingBottom).toBeGreaterThanOrEqual(clearance);
-  expect(list.props.scrollIndicatorInsets?.bottom).toBeGreaterThanOrEqual(
-    clearance,
-  );
+  expect(content.paddingBottom).toBeLessThan(24 + 56);
+  expect(list.props.scrollIndicatorInsets?.bottom ?? 0).toBeLessThan(24 + 56);
 });

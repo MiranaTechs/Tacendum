@@ -5,22 +5,21 @@ import { useTheme } from '../theme';
 import { QuietRoom } from './QuietRoom';
 
 const COPY = {
-  line: 'Select a room',
+  line: 'Select a chat',
 };
 
 interface Props {
-  /** Fills the room's left place with the owner, exactly as the empty chat
-   * list does; the right place stays the quiet dot — nothing is open. Null
-   * renders both places empty (the projection only mounts this with a
-   * profile, but the type does not know that). */
+  /** The open account's profile, as the host hands it. The pane draws
+   * nobody, so it does not read it. */
   profile: db.ProfileRow | null;
 }
 
 /**
  * The wide shell's empty DETAIL pane: what the right
- * pane shows when the route is a home surface — chats or calls — and no
- * conversation is open beside the list. Seeded from the QuietRoom signature
- * and deliberately quiet beyond it: the empty
+ * pane shows beside the Chats or Calls list when no conversation is open.
+ * Beside the Settings root the pane is plain ground instead, because this
+ * surface's one sentence asks for a chat. The empty-state icon over one
+ * line, and deliberately quiet beyond it: the empty
  * LIST already teaches how to reach someone, so this surface holds one
  * instruction and no second lesson.
  *
@@ -29,7 +28,7 @@ interface Props {
  * (`wideVisibleSurface(list, null, …)`), so a screenshot taken over it
  * disclosed nothing and no notice is manufactured.
  */
-export function EmptyDetail({ profile }: Props) {
+export function EmptyDetail(_props: Props) {
   const t = useTheme();
   return (
     <View
@@ -38,19 +37,8 @@ export function EmptyDetail({ profile }: Props) {
     >
       {/* Decorative here (no accessibilityLabel): the line below is the
           surface's whole sentence, and VoiceOver should hear it once. */}
-      <QuietRoom
-        you={
-          profile
-            ? {
-                peerId: profile.userId,
-                displayName: profile.displayName,
-                photoB64: profile.avatarB64,
-              }
-            : undefined
-        }
-        caption={null}
-      />
-      <Text style={[t.type.compactBody, styles.line, { color: t.color.inkMuted }]}>
+      <QuietRoom />
+      <Text style={[t.type.body, styles.line, { color: t.color.inkMuted }]}>
         {COPY.line}
       </Text>
     </View>

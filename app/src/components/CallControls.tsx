@@ -61,8 +61,6 @@ export interface CallSurface {
   failure: string;
   /** Pill outlines, a call tile's edge, the unlit quality bars. */
   line: string;
-  /** A participant tile. */
-  tile: string;
   /** A control at rest: its disc, its ring and its glyph. */
   idleDisc: string;
   idleRing: string;
@@ -102,7 +100,6 @@ export function callSurface(theme: Theme, onMedia: boolean): CallSurface {
       inkMuted: c.mediaInkMuted,
       failure: c.dangerOnMedia,
       line: c.mediaLine,
-      tile: c.mediaBlack,
       idleDisc: c.mediaLine,
       // No ring at rest on media: the translucent disc is its own edge.
       idleRing: 'transparent',
@@ -125,7 +122,6 @@ export function callSurface(theme: Theme, onMedia: boolean): CallSurface {
     inkMuted: c.inkMuted,
     failure: c.danger,
     line: c.lineSoft,
-    tile: c.paperSheet,
     idleDisc: c.paperSheet,
     idleRing: c.lineStrong,
     idleGlyph: c.inkStrong,
@@ -238,7 +234,11 @@ export function QualityBars({
         : 'Connection quality unavailable';
     return (
       <Text
-        style={{ color: surface.inkMuted, fontSize: 13, marginTop: 6 }}
+        style={{
+          ...theme.type.compactBody,
+          color: surface.inkMuted,
+          marginTop: theme.space.s3,
+        }}
         accessibilityLiveRegion="polite"
       >
         {label}
@@ -253,7 +253,7 @@ export function QualityBars({
         : 'Connection poor';
   return (
     <View
-      style={{ flexDirection: 'row', gap: 3, marginTop: 6 }}
+      style={{ flexDirection: 'row', gap: 3, marginTop: theme.space.s3 }}
       // `accessible` is what makes the label reachable at all: RN's View
       // defaults it FALSE, so three bars with a label on them were never a
       // stop for VoiceOver and "Connection poor" was very likely never
@@ -390,7 +390,7 @@ export function ControlButton({
     <Icon size={22} color={ink} />
   ) : (
     <Text
-      style={{ color: ink, fontSize: 18 }}
+      style={{ ...theme.type.body, color: ink }}
       // The glyph is decoration; the button already has a proper label, and
       // reading "✕" aloud helps nobody.
       accessibilityElementsHidden
@@ -424,12 +424,12 @@ export function ControlButton({
       // forest or red disc on the app ground, which takes the shade.
       style={({ pressed }) => [
         {
-          minWidth: 44,
-          minHeight: 44,
+          minWidth: theme.layout.touchTarget,
+          minHeight: theme.layout.touchTarget,
           paddingHorizontal: 14,
           alignItems: 'center',
           justifyContent: 'center',
-          borderRadius: 22,
+          borderRadius: theme.layout.touchTarget / 2,
           opacity: pressed && !shaded ? 0.7 : 1,
           ...(ring !== null ? { borderWidth: 1, borderColor: ring } : null),
           backgroundColor: fill,
@@ -438,7 +438,9 @@ export function ControlButton({
     >
       {({ pressed }) => (
         <>
-          {pressed && shaded ? <PressShade radius={22} theme={theme} /> : null}
+          {pressed && shaded ? (
+            <PressShade radius={theme.layout.touchTarget / 2} theme={theme} />
+          ) : null}
           {icon}
         </>
       )}

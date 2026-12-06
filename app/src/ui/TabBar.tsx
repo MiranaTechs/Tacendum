@@ -1,123 +1,92 @@
 import React, { useMemo } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import Svg, { Path } from 'react-native-svg';
 import { useTheme, type Theme } from '../theme';
-import { HANDSET_PATH } from './CallGlyph';
+import { Icon, type IconName } from './Icon';
 
 /**
- * The home-level tab rail: Rooms and Calls.
+ * The home-level tab rail: Chats, Calls and Settings.
  *
- * Deliberately a plain two-item rail rather than a navigation library — the
- * app's router is a hand-rolled switch in App.tsx, and these are the only
- * two peers. Rendered by the routes themselves (chats, calls), inside the
- * SafeAreaView, so it needs no inset arithmetic of its own.
+ * Deliberately a plain rail rather than a navigation library — the app's
+ * router is a hand-rolled switch in App.tsx, and these three are its only
+ * peers. Rendered under the home routes themselves (chats, calls and the
+ * Settings root), inside the SafeAreaView, so it needs no inset arithmetic
+ * of its own.
  *
- * The glyphs are vector art from the same kit as the call buttons rather
- * than the `▤`/`✆` characters (the `✆` was also the audio-redial mark, so
- * "Calls tab" read as "audio call"); the label takes a type role and a
- * Dynamic Type cap, because a rail is a fixed frame; and the chosen tab
- * carries a 2pt pine rule, so selection is not colour-only — the chat
- * list's own rule for its connection mark. */
+ * Each tab is an icon over its label, in a row at least `layout.tabBarHeight`
+ * high on the bar's own ground (barGround) under its top edge (barLine, which
+ * blends into the bar where the theme draws no edge). Every icon stands in a
+ * pill's box (layout.tabPill, radius.tabPill): the selected tab's pill is
+ * filled with accentTint and holds the filled icon in onAccentTint, its label
+ * in tabLabelSelected and inkStrong; every other tab draws the outline icon
+ * and its label in tabInactive, its pill's box empty, so nothing moves when
+ * the selection changes. Selection is carried by shape, by the pill and by
+ * the spoken selected state as well as by colour. The label takes a Dynamic
+ * Type cap, because a rail is a fixed frame, and shrinks to fit its one line
+ * rather than break.
+ *
+ * The Chats tab carries a count of the chats with unread messages: a danger
+ * pill at the icon's upper end, half of it over the pill's top edge, and the
+ * same number spoken as part of the tab's name. The rail draws whatever count
+ * it is handed; where the count comes from is App.tsx's business. */
 
-export type HomeTab = 'chats' | 'calls';
+export type HomeTab = 'chats' | 'calls' | 'settings';
 
 interface Props {
   active: HomeTab;
   onSelect(tab: HomeTab): void;
+  /** How many chats hold unread messages; none is drawn at zero. */
+  unreadChats?: number;
 }
 
-interface GlyphProps {
-  color: string;
-}
+/** A tab's label grows with Dynamic Type up to 1.6×, the limit every
+ * label of the app's chrome takes, then stops. */
+const LABEL_MAX_SCALE = 1.6;
+/** The count's digits stop at 1.5×, so the count stays on its pill. */
+const BADGE_MAX_SCALE = 1.5;
+/** Past this the badge reads "99+"; the spoken name keeps the exact number. */
+const BADGE_MAX = 99;
 
-/** Rendered size of the tab art; authored in the kit's 24-unit box. */
-const GLYPH_SIZE = 22;
-/** CallGlyph's own weight, in viewBox units, so the two tabs match the
- * thread's call buttons stroke for stroke. */
-const STROKE = 1.9;
-/** The selection rule: 2pt of pine under the chosen tab. */
-const RULE_HEIGHT = 2;
-const RULE_WIDTH = 28;
-/** The label may grow with Dynamic Type, but past 1.5× an 13pt word would
- * push the rail taller than the content it sits under. */
-const LABEL_MAX_SCALE = 1.5;
-
-/**
- * A room: RoomMark's own geometry — four walls and an open threshold in the
- * top wall — so the tab says "rooms" with the same shape every room row
- * carries. Hidden from VoiceOver: the tab's label already names it.
- */
-function RoomsGlyph({ color }: GlyphProps): React.JSX.Element {
-  return (
-    <Svg
-      width={GLYPH_SIZE}
-      height={GLYPH_SIZE}
-      viewBox="0 0 24 24"
-      accessibilityElementsHidden
-      importantForAccessibility="no-hide-descendants"
-    >
-      <Path
-        d="M9.5 4.5h-5v15h15v-15h-5"
-        stroke={color}
-        strokeWidth={STROKE}
-        strokeLinejoin="round"
-        strokeLinecap="round"
-        fill="none"
-      />
-    </Svg>
-  );
-}
-
-/**
- * The call log: the SAME handset the redial buttons draw, with a small
- * outgoing arrow beside it — history, not "place an audio call now". The
- * arrow is what keeps the tab distinct from the redial idiom.
- */
-function CallsGlyph({ color }: GlyphProps): React.JSX.Element {
-  return (
-    <Svg
-      width={GLYPH_SIZE}
-      height={GLYPH_SIZE}
-      viewBox="0 0 24 24"
-      accessibilityElementsHidden
-      importantForAccessibility="no-hide-descendants"
-    >
-      <Path
-        d={HANDSET_PATH}
-        stroke={color}
-        strokeWidth={STROKE}
-        strokeLinejoin="round"
-        fill="none"
-      />
-      <Path
-        d="M15 9l5.5-5.5M16.5 3.5h4v4"
-        stroke={color}
-        strokeWidth={STROKE}
-        strokeLinejoin="round"
-        strokeLinecap="round"
-        fill="none"
-      />
-    </Svg>
-  );
+/** The name a tab is spoken by: the Chats tab says its unread count. */
+export function tabLabel(label: string, key: HomeTab, unreadChats: number): string {
+  if (key !== 'chats' || unreadChats <= 0) return label;
+  return unreadChats === 1
+    ? `${label}, 1 unread chat`
+    : `${label}, ${unreadChats} unread chats`;
 }
 
 const TABS: {
   key: HomeTab;
   label: string;
-  Glyph: (props: GlyphProps) => React.JSX.Element;
+  rest: IconName;
+  selected: IconName;
 }[] = [
-  { key: 'chats', label: 'Rooms', Glyph: RoomsGlyph },
-  { key: 'calls', label: 'Calls', Glyph: CallsGlyph },
+  {
+    key: 'chats',
+    label: 'Chats',
+    rest: 'chatbubbles-outline',
+    selected: 'chatbubbles',
+  },
+  { key: 'calls', label: 'Calls', rest: 'call-outline', selected: 'call' },
+  {
+    key: 'settings',
+    label: 'Settings',
+    rest: 'settings-outline',
+    selected: 'settings',
+  },
 ];
 
-export function TabBar({ active, onSelect }: Props): React.JSX.Element {
+export function TabBar({
+  active,
+  onSelect,
+  unreadChats = 0,
+}: Props): React.JSX.Element {
   const t = useTheme();
   const styles = useMemo(() => makeStyles(t), [t]);
   return (
     <View style={styles.rail} accessibilityRole="tablist">
-      {TABS.map(({ key, label, Glyph }) => {
+      {TABS.map(({ key, label, rest, selected }) => {
         const isActive = key === active;
-        const ink = isActive ? t.color.pine : t.color.inkMuted;
+        const ink = isActive ? t.color.onAccentTint : t.color.tabInactive;
         return (
           <Pressable
             key={key}
@@ -125,25 +94,49 @@ export function TabBar({ active, onSelect }: Props): React.JSX.Element {
             onPress={() => onSelect(key)}
             accessibilityRole="tab"
             accessibilityState={{ selected: isActive }}
-            accessibilityLabel={label}
+            accessibilityLabel={tabLabel(label, key, unreadChats)}
+            testID={`tab-${key}`}
           >
-            <Glyph color={ink} />
+            <View
+              testID={`tab-pill-${key}`}
+              style={[styles.pill, isActive ? styles.pillSelected : styles.pillResting]}
+            >
+              <Icon
+                name={isActive ? selected : rest}
+                size={t.layout.icon.tab}
+                color={ink}
+                testID={`tab-icon-${key}`}
+              />
+              {key === 'chats' && unreadChats > 0 ? (
+                // Drawn, not spoken: the tab's own name already says it.
+                <View
+                  testID="tab-badge-chats"
+                  style={[styles.badge, { backgroundColor: t.color.danger }]}
+                  accessibilityElementsHidden
+                  importantForAccessibility="no-hide-descendants"
+                >
+                  <Text
+                    style={[t.type.tabBadge, { color: t.color.onPine }]}
+                    maxFontSizeMultiplier={BADGE_MAX_SCALE}
+                    numberOfLines={1}
+                  >
+                    {unreadChats > BADGE_MAX ? `${BADGE_MAX}+` : String(unreadChats)}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
             <Text
-              style={[t.type.buttonCompact, { color: ink }]}
+              style={[
+                isActive ? t.type.tabLabelSelected : t.type.tabLabel,
+                { color: isActive ? t.color.inkStrong : t.color.tabInactive },
+              ]}
               maxFontSizeMultiplier={LABEL_MAX_SCALE}
               numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.7}
             >
               {label}
             </Text>
-            {/* Always laid out, so the rail's height does not change with
-                the selection; only the chosen tab's rule is painted. */}
-            <View
-              style={[
-                styles.rule,
-                { backgroundColor: isActive ? t.color.pine : 'transparent' },
-              ]}
-              testID={`tab-rule-${key}`}
-            />
           </Pressable>
         );
       })}
@@ -155,22 +148,47 @@ function makeStyles(t: Theme) {
   return StyleSheet.create({
     rail: {
       flexDirection: 'row',
-      borderTopWidth: StyleSheet.hairlineWidth,
-      borderTopColor: t.color.lineSoft,
-      backgroundColor: t.color.paperGround,
+      borderTopWidth: t.hairline,
+      borderTopColor: t.color.barLine,
+      backgroundColor: t.color.barGround,
     },
+    /** The row is at least the tab bar's height above the bottom inset,
+     * which the screen's safe area adds under it; larger text grows it,
+     * never clips. The space above the pill holds the half of the count
+     * that stands over the pill's edge, inside the bar. */
     tab: {
       flex: 1,
       alignItems: 'center',
-      paddingTop: t.space.s4,
-      paddingBottom: t.space.s2,
+      justifyContent: 'center',
+      minHeight: t.layout.tabBarHeight,
+      paddingTop: t.layout.tabBadge / 2,
+      paddingBottom: t.space.s1,
       gap: t.space.s1,
     },
-    rule: {
-      width: RULE_WIDTH,
-      height: RULE_HEIGHT,
-      borderRadius: RULE_HEIGHT / 2,
-      marginTop: t.space.s1,
+    /** The pill's box, the icon centred in it. */
+    pill: {
+      width: t.layout.tabPill.width,
+      height: t.layout.tabPill.height,
+      borderRadius: t.radius.tabPill,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    pillSelected: { backgroundColor: t.color.accentTint },
+    pillResting: { backgroundColor: 'transparent' },
+    /** At the icon's upper end: its leading edge just inside the icon's
+     * trailing edge, its middle on the pill's top edge. The badge's height,
+     * and at least as wide, so one digit is a round pill and "99+" a longer
+     * one. */
+    badge: {
+      position: 'absolute',
+      top: -t.layout.tabBadge / 2,
+      start: (t.layout.tabPill.width + t.layout.icon.tab) / 2 - t.space.s3,
+      minWidth: t.layout.tabBadge,
+      minHeight: t.layout.tabBadge,
+      paddingHorizontal: t.space.s3,
+      borderRadius: t.radius.circle,
+      alignItems: 'center',
+      justifyContent: 'center',
     },
   });
 }

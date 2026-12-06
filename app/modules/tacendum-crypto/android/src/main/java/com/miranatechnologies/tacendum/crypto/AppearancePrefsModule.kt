@@ -16,7 +16,8 @@ import com.facebook.react.bridge.UiThreadUtil
 /**
  * The appearance accessor: the `tacendum.appearance` choice persisted in
  * SharedPreferences, because RN's `Settings` is iOS-only (its Android
- * fallback warn-and-returns-null).
+ * fallback warn-and-returns-null). Beside it, in the same file, the colour
+ * theme, blue or green, under `tacendum.look`, answered the same ways.
  *
  * HOW THE CHOICE REACHES THE SCREEN, in the order a launch happens.
  *
@@ -37,24 +38,28 @@ import com.facebook.react.bridge.UiThreadUtil
  *      StatusBar covers the status bar only), so without this it kept the
  *      system's day or night for the whole session, whatever the person
  *      chose, and on API 26, where the theme cannot ask for dark buttons,
- *      it showed the platform's white buttons on the white bar.
- *   3. `getConstants()` puts the stored choice on the module object, so the
- *      JS branch (appearance.ts) reads it SYNCHRONOUSLY at module init and
- *      the first rendered frame is already in the chosen palette. This runs
- *      on the JS thread at init, which is why it stays exactly one
- *      `getString` — no parsing, no second file, no work.
+ *      it showed the platform's white buttons on the white bar. It reads
+ *      the colour theme's key there too, for the bar's ground.
+ *   3. `getConstants()` puts the stored choice and the stored colour theme
+ *      on the module object, so the JS branch (appearance.ts) reads them
+ *      SYNCHRONOUSLY at module init and the first rendered frame is already
+ *      in the chosen palette. This runs on the JS thread at init, which is
+ *      why it stays two `getString` calls on one file — no parsing, no
+ *      second file, no work.
  *   4. `getAppearance()` remains as the async fallback for any build where
  *      the constant is absent, and `setAppearance()` is the write, which
- *      also repaints the navigation bar at once.
+ *      also repaints the navigation bar at once. `getLook()` and `setLook()`
+ *      do the same for the colour theme.
  *
  * A person who chose a palette the system disagrees with still sees one
  * frame of the system's ground at step 1 — the honest limit of a launch
  * theme, and the same one iOS's storyboard has. What step 3 removes is the
  * SECOND jump, which was ours.
  *
- * DELIBERATELY NOT the secret store: the appearance choice is not a
- * secret, must be identical across the real and duress workspaces, and must
- * be readable without constructing the Keystore cipher. SharedPreferences is
+ * DELIBERATELY NOT the secret store: the appearance choice and the colour
+ * theme are not secrets, must be identical across the real and duress
+ * workspaces, and must be readable without constructing the Keystore
+ * cipher. SharedPreferences is
  * covered by the app's full backup exclusion (`sharedpref` domain, both
  * rules files), so the choice still never leaves the device.
  *
@@ -71,18 +76,26 @@ class AppearancePrefsModule(reactContext: ReactApplicationContext) :
       reactApplicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
   /**
-   * The stored choice, delivered as a module constant so JS has it at
-   * require time (step 3 above). Legacy-bridge constants are read on the JS
-   * thread while the bundle loads, so this does ONE `getString` and nothing
-   * else; a failed read is '' — the same "never stored" the async path
-   * uses, which leaves the JS default standing rather than guessing.
+   * The stored choice and colour theme, delivered as module constants so JS
+   * has them at require time (step 3 above). Legacy-bridge constants are
+   * read on the JS thread while the bundle loads, so this does two
+   * `getString` calls on one file and nothing else; a failed read is '' —
+   * the same "never stored" the async path uses, which leaves the JS
+   * default standing rather than guessing.
    */
   override fun getConstants(): MutableMap<String, Any> =
-      hashMapOf(CONSTANT_INITIAL to storedChoice())
+      hashMapOf(CONSTANT_INITIAL to storedChoice(), CONSTANT_INITIAL_LOOK to storedLook())
 
   private fun storedChoice(): String =
       try {
         prefs().getString(KEY, "") ?: ""
+      } catch (err: Exception) {
+        ""
+      }
+
+  private fun storedLook(): String =
+      try {
+        prefs().getString(LOOK_KEY, "") ?: ""
       } catch (err: Exception) {
         ""
       }
@@ -119,7 +132,40 @@ class AppearancePrefsModule(reactContext: ReactApplicationContext) :
     UiThreadUtil.runOnUiThread {
       val activity = reactApplicationContext.currentActivity
       if (activity != null) {
-        applyNavigationBar(activity, value, activity.resources.configuration)
+        applyNavigationBar(activity, value, storedLook(), activity.resources.configuration)
+      }
+    }
+  }
+
+  /** The stored colour theme, or '' when none was ever stored (the JS side
+   * keeps blue). */
+  @ReactMethod
+  fun getLook(promise: Promise) {
+    try {
+      promise.resolve(prefs().getString(LOOK_KEY, "") ?: "")
+    } catch (err: Exception) {
+      promise.reject("appearance_error", "look read failed", err)
+    }
+  }
+
+  @ReactMethod
+  fun setLook(value: String, promise: Promise) {
+    if (value != "blue" && value != "green") {
+      promise.reject("appearance_error", "invalid look value")
+      return
+    }
+    try {
+      prefs().edit().putString(LOOK_KEY, value).apply()
+      promise.resolve(null)
+    } catch (err: Exception) {
+      promise.reject("appearance_error", "look write failed", err)
+    }
+    // The navigation bar takes the new colour theme at once, for the reasons
+    // setAppearance gives above, in the stored appearance.
+    UiThreadUtil.runOnUiThread {
+      val activity = reactApplicationContext.currentActivity
+      if (activity != null) {
+        applyNavigationBar(activity, storedChoice(), value, activity.resources.configuration)
       }
     }
   }
@@ -135,35 +181,60 @@ class AppearancePrefsModule(reactContext: ReactApplicationContext) :
     const val PREFS_NAME = "tacendum"
     /** Shared verbatim with appearance.ts, whose iOS arm keeps the same key
      * in NSUserDefaults through RN `Settings`. No Swift file reads it:
-     * ScreenSecurityImpl.swift's cover paints the light paperGround from a
-     * literal (`:158`), which is a separate owed fix, not this key. */
+     * ScreenSecurityImpl.swift's cover takes the appearance of the window it
+     * covers. */
     const val KEY = "tacendum.appearance"
+    /** The colour theme constant's name on the JS module object;
+     * appearance.ts reads it verbatim. */
+    const val CONSTANT_INITIAL_LOOK = "initialLook"
+    /** The colour theme's key, in the same file; shared verbatim with
+     * appearance.ts. PreviewActivity.kt reads it too: it lives in another
+     * Gradle module, so it names this file and this key itself, and
+     * app/__tests__/native.palette.test.ts fails when they differ. */
+    const val LOOK_KEY = "tacendum.look"
 
-    /**
-     * theme.ts's `paperGround`, light and dark: the navigation bar's ground
-     * in each appearance. app/__tests__/native.palette.test.ts reads both
-     * back and compares them with theme.ts, so a palette pass cannot move
-     * the screen and leave the bar behind.
-     */
-    const val NAVIGATION_BAR_LIGHT = "#FFFFFF"
-    const val NAVIGATION_BAR_DARK = "#141414"
+    // theme.ts's `barGround` of each colour theme, light and dark: the
+    // navigation bar's ground in each. app/__tests__/native.palette.test.ts
+    // reads all four back and compares them with theme.ts, so a palette pass
+    // cannot move the screen and leave the bar behind.
+    /** Blue's light `barGround`. */
+    const val NAVIGATION_BAR_LIGHT = "#F3F6FB"
+    /** Blue's dark `barGround`. */
+    const val NAVIGATION_BAR_DARK = "#141A26"
+    /** Green's light `barGround`. */
+    const val NAVIGATION_BAR_GREEN_LIGHT = "#FFFFFF"
+    /** Green's dark `barGround`. */
+    const val NAVIGATION_BAR_GREEN_DARK = "#141917"
 
     /**
      * Whether the app draws dark for a stored [choice], resolved the way
-     * App.tsx resolves it: "dark" is dark, "system" follows the phone's
-     * night mode, and "light", "" (never stored) and anything unrecognised
-     * are light, appearance.ts's default.
+     * App.tsx resolves it: "dark" is dark, "light" is light, and "system",
+     * "" (never stored) and anything unrecognised follow the phone's night
+     * mode, appearance.ts's default.
      */
     fun drawsDark(choice: String, systemNight: Boolean): Boolean =
         when (choice) {
           "dark" -> true
-          "system" -> systemNight
-          else -> false
+          "light" -> false
+          else -> systemNight
         }
 
     /**
-     * Paints [activity]'s navigation bar for the stored choice: the light
-     * paperGround with dark icons, or the dark one with light icons. Call on
+     * The navigation bar's ground for a stored colour theme [look], light or
+     * [dark]: green's for "green", and blue's for "blue", "" (never stored)
+     * and anything unrecognised, appearance.ts's default.
+     */
+    fun navigationBarColor(look: String, dark: Boolean): String =
+        if (look == "green") {
+          if (dark) NAVIGATION_BAR_GREEN_DARK else NAVIGATION_BAR_GREEN_LIGHT
+        } else {
+          if (dark) NAVIGATION_BAR_DARK else NAVIGATION_BAR_LIGHT
+        }
+
+    /**
+     * Paints [activity]'s navigation bar for the stored choice and colour
+     * theme: that theme's light barGround with dark icons, or its dark one
+     * with light icons. Call on
      * the UI thread, after `super.onCreate` (which builds the window and, on
      * Android 15+, makes it edge-to-edge with the bar's icons in the
      * SYSTEM's tone), and again from `onConfigurationChanged` with the new
@@ -183,7 +254,15 @@ class AppearancePrefsModule(reactContext: ReactApplicationContext) :
           } catch (err: Exception) {
             ""
           }
-      applyNavigationBar(activity, choice, configuration)
+      val look =
+          try {
+            activity
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(LOOK_KEY, "") ?: ""
+          } catch (err: Exception) {
+            ""
+          }
+      applyNavigationBar(activity, choice, look, configuration)
     }
 
     /**
@@ -221,6 +300,7 @@ class AppearancePrefsModule(reactContext: ReactApplicationContext) :
     private fun applyNavigationBar(
         activity: Activity,
         choice: String,
+        look: String,
         configuration: Configuration,
     ) {
       val systemNight =
@@ -230,8 +310,7 @@ class AppearancePrefsModule(reactContext: ReactApplicationContext) :
       val window = activity.window
       val decor = window.decorView
       if (Build.VERSION.SDK_INT < 35) {
-        window.navigationBarColor =
-            Color.parseColor(if (dark) NAVIGATION_BAR_DARK else NAVIGATION_BAR_LIGHT)
+        window.navigationBarColor = Color.parseColor(navigationBarColor(look, dark))
       }
       if (Build.VERSION.SDK_INT > Build.VERSION_CODES.R &&
           (Build.VERSION.SDK_INT >= 35 || decor.isAttachedToWindow)) {

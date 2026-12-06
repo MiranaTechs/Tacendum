@@ -244,7 +244,8 @@ it('maps every thrown reason to its own sentence, and none to an Error message',
 });
 
 it('drops the refusal when the app comes back — the person may have just fixed it', async () => {
-  // The micDenied sentence's own instruction is "Turn it on in Settings".
+  // The micDenied sentence's own instruction is "Turn it on in the system
+  // settings".
   // Somebody who follows it leaves the app, grants the microphone, and comes
   // back to find 'Microphone access is off.' still sitting under the header,
   // now false — and false for exactly as long as they are acting on it. The

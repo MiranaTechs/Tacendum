@@ -502,7 +502,7 @@ test('the explanation says what puts the tag on a message, and that the label pr
     .map(n => String(n.props.children ?? ''));
   const { DEVICE_NOUN } = require('../src/deviceNoun') as typeof import('../src/deviceNoun');
   expect(AGENT_TAG.info).toBe(
-    `The AI tag shows on a message that arrived with an AI label, or that came from an account this ${DEVICE_NOUN} recorded as one of your machines. Any sender can add that label, so it doesn’t prove who wrote a message. Tacendum no longer works with AI agents; these messages stay as history.`,
+    `The AI tag shows on a message that arrived with an AI label, or that came from an account this ${DEVICE_NOUN} recorded as one of your machines. Any sender can add that label, so it doesn’t prove who wrote a message. Tacendum no longer works with AI agents. These messages stay in the chat.`,
   );
   expect(shown).toContain(AGENT_TAG.info);
 });

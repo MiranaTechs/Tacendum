@@ -32,6 +32,7 @@
 import * as crypto from 'tacendum-crypto';
 import {
   consumePendingNav,
+  discardPendingNav,
   PENDING_NAV_FILE,
   PENDING_NAV_TTL_MS,
 } from '../src/pushnav';
@@ -137,6 +138,37 @@ describe('consumePendingNav: the intent redeems once, as a row key, or not at al
       new Error('container unavailable'),
     );
     await expect(consumePendingNav(now)).resolves.toBeNull();
+  });
+});
+
+describe('discardPendingNav: the decoy removes a waiting tap without reading it', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    shared.clear();
+  });
+
+  it('a waiting tap is deleted, and neither its time nor its conversation is read', async () => {
+    shared.set(PENDING_NAV_FILE, `${Date.now()} ${ULID}`);
+    await expect(discardPendingNav()).resolves.toBeUndefined();
+    expect(crypto.readSharedState).not.toHaveBeenCalled();
+    expect(crypto.deleteSharedState).toHaveBeenCalledWith(PENDING_NAV_FILE);
+    expect(shared.has(PENDING_NAV_FILE)).toBe(false);
+    // Nothing is left for a later session to redeem.
+    await expect(consumePendingNav()).resolves.toBeNull();
+  });
+
+  it('with no tap waiting it reads nothing and resolves', async () => {
+    await expect(discardPendingNav()).resolves.toBeUndefined();
+    expect(crypto.readSharedState).not.toHaveBeenCalled();
+  });
+
+  it('a delete that fails never throws: nothing about a tap may stop the decoy opening', async () => {
+    shared.set(PENDING_NAV_FILE, `${Date.now()} ${ULID}`);
+    (crypto.deleteSharedState as jest.Mock).mockRejectedValueOnce(
+      new Error('container unavailable'),
+    );
+    await expect(discardPendingNav()).resolves.toBeUndefined();
+    expect(crypto.readSharedState).not.toHaveBeenCalled();
   });
 });
 
@@ -298,7 +330,10 @@ describe('the redemption sits where the verdict already ruled (App.tsx)', () => 
       /const enterDecoyWorkspace = useCallback\(async \([^)]*\) => \{[\s\S]*?\n {2}\}, \[[^\]]*\]\);/,
     );
     expect(decoy).not.toBeNull();
-    expect(decoy![0]).toContain('void consumePendingNav();');
+    // Deleted without a read: the tap's time and conversation never enter
+    // the decoy session.
+    expect(decoy![0]).toContain('void discardPendingNav();');
+    expect(decoy![0]).not.toContain('consumePendingNav');
     // The decoy never routes to a thread, tap or no tap.
     expect(decoy![0]).not.toMatch(/name: 'thread'/);
   });

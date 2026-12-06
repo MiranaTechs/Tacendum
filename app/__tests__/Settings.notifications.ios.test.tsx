@@ -73,6 +73,6 @@ test('the NOTIFICATIONS section this platform DOES own is still all there', asyn
   // all would pass every assertion in the first case.
   await render();
   expect(has('settings-preview-full')).toBe(true);
-  expect(has('settings-push-on')).toBe(true);
-  expect(has('settings-sound-on')).toBe(true);
+  expect(has('settings-push-switch')).toBe(true);
+  expect(has('settings-sound-switch')).toBe(true);
 });

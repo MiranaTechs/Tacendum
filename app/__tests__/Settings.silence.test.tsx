@@ -203,34 +203,38 @@ async function press(
   });
 }
 
-function selected(
+/** Whether the row's switch reads On. */
+function isOn(
   tree: ReactTestRenderer.ReactTestRenderer,
   testID: string,
 ): boolean {
   return tree.root.findByProps({ testID }).props.accessibilityState
-    .selected as boolean;
+    .checked as boolean;
 }
 
 describe('Settings → CALLS → silence unknown callers', () => {
   it('offers the row, starting from the loaded preference — on', async () => {
     const tree = await render();
-    expect(selected(tree, 'settings-silence-on')).toBe(true);
-    expect(selected(tree, 'settings-silence-off')).toBe(false);
+    expect(isOn(tree, 'settings-silence-switch')).toBe(true);
+    // Its one line says the calls still arrive, before anything is switched.
+    expect(
+      tree.root.findByProps({ testID: 'settings-silence-note' }).props.children,
+    ).toBe('Their calls arrive silently and show in Calls as missed.');
   });
 
   it('turning it off changes what the call module will actually do', async () => {
-    // Not that a chip is highlighted: that the module `mayRing` reads on the
+    // Not that a switch is drawn Off: that the module `mayRing` reads on the
     // path of an incoming call now says the phone may ring for anyone.
     const tree = await render();
-    await press(tree, 'settings-silence-off');
+    await press(tree, 'settings-silence-switch');
 
     expect(calling.silenceUnknownCallersEnabled()).toBe(false);
-    expect(selected(tree, 'settings-silence-off')).toBe(true);
+    expect(isOn(tree, 'settings-silence-switch')).toBe(false);
   });
 
   it('persists the choice past a relaunch', async () => {
     const tree = await render();
-    await press(tree, 'settings-silence-off');
+    await press(tree, 'settings-silence-switch');
 
     // The process ends; the module's in-memory value goes with it.
     calling.resetCallingForTests();
@@ -243,8 +247,9 @@ describe('Settings → CALLS → silence unknown callers', () => {
 
   it('turns back on, and that persists too', async () => {
     const tree = await render();
-    await press(tree, 'settings-silence-off');
-    await press(tree, 'settings-silence-on');
+    await press(tree, 'settings-silence-switch');
+    await press(tree, 'settings-silence-switch');
+    expect(isOn(tree, 'settings-silence-switch')).toBe(true);
 
     calling.resetCallingForTests();
     await calling.loadSilenceUnknownCallers();
@@ -348,7 +353,8 @@ describe('what the setting does to an arriving call', () => {
 
   it('the same caller rings once the setting is turned off in Settings', async () => {
     const tree = await render();
-    await press(tree, 'settings-silence-off');
+    await press(tree, 'settings-silence-switch');
+    expect(isOn(tree, 'settings-silence-switch')).toBe(false);
 
     deliverOffer(STRANGER);
     await calling.callController().whenIdle();

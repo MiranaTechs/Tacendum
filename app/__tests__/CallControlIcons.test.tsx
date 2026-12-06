@@ -1,5 +1,7 @@
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
+import { Path } from 'react-native-svg';
+import { ionicons, type IconName } from '../src/ui/ionicons';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import type { CallState } from '@tacendum/shared';
 import type { GroupCallView } from '../src/call/group';
@@ -13,30 +15,11 @@ import {
   EndCallGlyph,
   FlipCameraGlyph,
   MicGlyph,
+  MinimizeGlyph,
   MicMutedGlyph,
   SpeakerGlyph,
 } from '../src/ui/CallControlGlyphs';
 import { PhoneGlyph, VideoGlyph } from '../src/ui/CallGlyph';
-
-/**
- * The in-call controls render DRAWN icons, one per control, not typographic
- * stand-ins.
- *
- * The control bar shipped with characters (`M̸`, `♪`, `▣`, `⇄`, `＋`, `✕`)
- * standing in for icons; they are now `react-native-svg` line art via
- * `ControlButton`'s glyph map. Two regressions are worth pinning:
- *
- *  - a control silently falling back to the `Text` path and shipping a
- *    character again (the fallback exists on purpose, for glyph names the map
- *    has not met — but every REAL control must resolve to its own drawing);
- *  - the mute swap collapsing: `muted` must render a DIFFERENT drawing, not
- *    the same microphone re-tinted, because the icon swap is the one signal
- *    of mute that does not depend on colour (the spirit, applied to
- *    sighted users with atypical colour vision).
- *
- * Labels, hints, testIDs and accessibilityState are pinned by the existing
- * screen suites; nothing here re-asserts them.
- */
 
 const T = 1_800_000_000_000;
 
@@ -175,8 +158,6 @@ describe('1:1 call controls render drawn icons', () => {
 
   it('ships no typographic stand-in anywhere on the screen', () => {
     const { tree } = renderCallScreen();
-    // The old characters, byte-exact — including the combining slash that
-    // rendered differently in every font it met.
     expect(JSON.stringify(tree.toJSON())).not.toMatch(/[▣⇄♪＋✕]|M̸/);
   });
 });
@@ -194,29 +175,25 @@ describe('mute and unmute are different drawings, not a re-tint', () => {
     expect(byLabel('Unmute')!.findAllByType(MicGlyph)).toHaveLength(0);
   });
 
-  it('draws distinct shapes for every control, muted mic included', () => {
-    // The regression this exists for: an icon swap whose two components
-    // render the SAME art would pass the component-identity checks above and
-    // still ship a mute button that never visibly changes. Same size, same
-    // colour — only the drawing may differ.
-    const art = [
-      MicGlyph,
-      MicMutedGlyph,
-      VideoGlyph,
-      FlipCameraGlyph,
-      SpeakerGlyph,
-      AddPersonGlyph,
-      EndCallGlyph,
-      PhoneGlyph,
-    ].map(Icon => {
-      let t!: ReactTestRenderer.ReactTestRenderer;
-      ReactTestRenderer.act(() => {
-        t = ReactTestRenderer.create(<Icon size={22} color="#FFFFFF" />);
-      });
-      mounted.push(t);
-      return JSON.stringify(t.toJSON());
-    });
-    expect(new Set(art).size).toBe(art.length);
+  it('draws the mapped shapes, including the slashed microphone and rotated handset', () => {
+    const shapes: ReadonlyArray<readonly [typeof MicGlyph, IconName, string?]> = [
+      [MicGlyph, 'mic-outline'],
+      [MicMutedGlyph, 'mic-off-outline'],
+      [VideoGlyph, 'videocam-outline'],
+      [FlipCameraGlyph, 'camera-reverse-outline'],
+      [SpeakerGlyph, 'volume-high-outline'],
+      [AddPersonGlyph, 'person-add-outline'],
+      [MinimizeGlyph, 'contract-outline'],
+      [EndCallGlyph, 'call', 'rotate(135 500 500)'],
+      [PhoneGlyph, 'call-outline'],
+    ];
+    for (const [Glyph, name, transform] of shapes) {
+      const { tree } = mount(<Glyph size={22} color="#FFFFFF" />);
+      const path = tree.root.findByType(Path);
+      expect(path.props.d).toBe(ionicons[name]);
+      expect(path.props.transform).toBe(transform);
+    }
+    expect(ionicons['mic-outline']).not.toBe(ionicons['mic-off-outline']);
   });
 });
 

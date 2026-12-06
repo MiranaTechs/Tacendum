@@ -1,6 +1,7 @@
 package com.miranatechnologies.tacendum.attach
 
 import android.app.Activity
+import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -79,7 +80,7 @@ class PreviewActivity : Activity() {
       finish()
       return
     }
-    palette = Palette.forNightMode(isNightMode())
+    palette = Palette.forLook(storedLook(), isNightMode())
     setContentView(buildRoot(file))
     AttachModule.previewShown(previewToken, this)
   }
@@ -501,41 +502,87 @@ class PreviewActivity : Activity() {
       val inkMuted: Int,
       val pine: Int,
       val onPine: Int,
-      /** The hairline between white surfaces: seams and the page frame. */
+      /** The hairline for seams and the page frame. */
       val line: Int,
   ) {
     companion object {
-      /** app/src/theme.ts, both palettes, token for token; line = lineStrong over the ground. */
+      /** Blue, the default, in both modes. The line is lineStrong over the page ground. */
       fun forNightMode(night: Boolean): Palette =
           if (night) {
             Palette(
-                ground = Color.parseColor("#141414"),
-                sheet = Color.parseColor("#232323"),
-                inkStrong = Color.parseColor("#EDEDED"),
-                inkBody = Color.parseColor("#C3C3C3"),
-                inkMuted = Color.parseColor("#9A9A9A"),
-                pine = Color.parseColor("#57AA7F"),
-                onPine = Color.parseColor("#141414"),
-                line = Color.parseColor("#515151"),
+                ground = Color.parseColor("#0F131B"),
+                sheet = Color.parseColor("#1A2130"),
+                inkStrong = Color.parseColor("#E8ECF4"),
+                inkBody = Color.parseColor("#E8ECF4"),
+                inkMuted = Color.parseColor("#9AA4B8"),
+                pine = Color.parseColor("#8AA9FF"),
+                onPine = Color.parseColor("#0B1430"),
+                line = Color.parseColor("#4C5058"),
             )
           } else {
             Palette(
                 ground = Color.parseColor("#FFFFFF"),
-                sheet = Color.parseColor("#FFFFFF"),
-                inkStrong = Color.parseColor("#181818"),
-                inkBody = Color.parseColor("#404040"),
-                inkMuted = Color.parseColor("#606060"),
-                pine = Color.parseColor("#0E6B45"),
+                sheet = Color.parseColor("#EEF2F8"),
+                inkStrong = Color.parseColor("#121826"),
+                inkBody = Color.parseColor("#121826"),
+                inkMuted = Color.parseColor("#566175"),
+                pine = Color.parseColor("#2450C8"),
                 onPine = Color.parseColor("#FFFFFF"),
-                line = Color.parseColor("#BABABA"),
+                line = Color.parseColor("#B8BABE"),
             )
           }
+
+      /** Green in both modes. The line is lineStrong over the page ground. */
+      fun greenForNightMode(night: Boolean): Palette =
+          if (night) {
+            Palette(
+                ground = Color.parseColor("#0F1312"),
+                sheet = Color.parseColor("#1B201E"),
+                inkStrong = Color.parseColor("#EDF2EF"),
+                inkBody = Color.parseColor("#EDF2EF"),
+                inkMuted = Color.parseColor("#9BA7A2"),
+                pine = Color.parseColor("#46C98A"),
+                onPine = Color.parseColor("#06140D"),
+                line = Color.parseColor("#4D5150"),
+            )
+          } else {
+            Palette(
+                ground = Color.parseColor("#FFFFFF"),
+                sheet = Color.parseColor("#F1F4F2"),
+                inkStrong = Color.parseColor("#101614"),
+                inkBody = Color.parseColor("#101614"),
+                inkMuted = Color.parseColor("#5B6763"),
+                pine = Color.parseColor("#007845"),
+                onPine = Color.parseColor("#FFFFFF"),
+                line = Color.parseColor("#B7B9B9"),
+            )
+          }
+
+      /**
+       * The palette for a stored colour theme [look] and the night mode:
+       * green's for "green", and blue's for "blue", "" (never stored) and
+       * anything unrecognised, appearance.ts's default.
+       */
+      fun forLook(look: String, night: Boolean): Palette =
+          if (look == "green") greenForNightMode(night) else forNightMode(night)
     }
   }
 
   private fun isNightMode(): Boolean =
       (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
           Configuration.UI_MODE_NIGHT_YES
+
+  /**
+   * The stored colour theme, from the preferences file and key the
+   * appearance accessor writes (AppearancePrefsModule.kt). '' when nothing
+   * is stored or the read fails, which draws blue.
+   */
+  private fun storedLook(): String =
+      try {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(LOOK_KEY, "") ?: ""
+      } catch (err: Exception) {
+        ""
+      }
 
   private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
@@ -545,6 +592,15 @@ class PreviewActivity : Activity() {
     const val EXTRA_MIME = "com.miranatechnologies.tacendum.attach.MIME"
 
     const val DEFAULT_MIME = "application/octet-stream"
+
+    /**
+     * The appearance accessor's preferences file and colour theme key
+     * (AppearancePrefsModule.kt). It lives in another Gradle module, so this
+     * file names the two itself; app/__tests__/native.palette.test.ts fails
+     * when they differ.
+     */
+    private const val PREFS_NAME = "tacendum"
+    private const val LOOK_KEY = "tacendum.look"
 
     /** Bounded so a decompression bomb cannot OOM the process mid-preview. */
     private const val MAX_IMAGE_EDGE_PX = 4_096

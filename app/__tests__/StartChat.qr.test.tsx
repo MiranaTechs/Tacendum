@@ -16,7 +16,7 @@ import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
 import * as media from '../src/media';
 import { extractId } from '../src/peerId';
-import { StartChatScreen } from '../src/screens/StartChatScreen';
+import { COPY, StartChatScreen } from '../src/screens/StartChatScreen';
 
 jest.mock('react-native-image-picker', () => ({
   launchImageLibrary: jest.fn(),
@@ -151,12 +151,12 @@ function press(tree: ReactTestRenderer.ReactTestRenderer, id: string) {
   });
 }
 
-function screen() {
+function screen(onOpenChat = jest.fn()) {
   return (
     <StartChatScreen
       profile={PROFILE}
       onBack={jest.fn()}
-      onOpenChat={jest.fn()}
+      onOpenChat={onOpenChat}
       onOpenAccountEmail={jest.fn()}
     />
   );
@@ -318,11 +318,13 @@ describe('reading their code out of a photo', () => {
     });
   });
 
-  test('and the person committing is what creates the chat', async () => {
-    const tree = await render(screen());
+  test('Message opens the reviewed chat only after the person presses it', async () => {
+    const onOpenChat = jest.fn();
+    const tree = await render(screen(onOpenChat));
 
     await readPhoto(tree, [PEER_ID]);
     expect(chatWrites()).toEqual([]);
+    expect(onOpenChat).not.toHaveBeenCalled();
 
     // The positive control for the assertion above: the same probe DOES see a
     // write once a person presses the button, so an empty list after a photo
@@ -330,22 +332,21 @@ describe('reading their code out of a photo', () => {
     await press(tree, 'start-chat');
     await ReactTestRenderer.act(async () => {});
     expect(chatWrites().length).toBe(1);
-    // And the flow lands where it always did — naming the person you just
-    // committed to, not straight into the thread.
-    expect(byId(tree, 'peer-nickname-save').length).toBe(1);
+    expect(onOpenChat).toHaveBeenCalledWith(PEER_ID);
+    expect(byId(tree, 'peer-nickname-input')).toHaveLength(0);
 
     await ReactTestRenderer.act(() => {
       tree.unmount();
     });
   });
 
-  test('the ID survives a payload with a sentence wrapped around it', async () => {
+  test('a photo with an ID inside a sentence leaves the field empty', async () => {
     const tree = await render(screen());
     await readPhoto(tree, [`My Tacendum ID is ${PEER_ID}`]);
 
-    // Grouped in fours since build 33.
-    expect(byId(tree, 'new-peer-input')[0].props.value).toBe(PEER_GROUPED);
-    expect(byId(tree, 'start-chat-error').length).toBe(0);
+    expect(byId(tree, 'new-peer-input')[0].props.value).toBe('');
+    expect(messageOf(tree, 'start-chat-error')).toBe(COPY.qrNotAnId);
+    expect(chatWrites()).toEqual([]);
 
     await ReactTestRenderer.act(() => {
       tree.unmount();
@@ -426,14 +427,14 @@ describe('every way a photo can refuse, in our own words', () => {
     });
   });
 
-  test('a denied library is the one failure that offers Settings', async () => {
+  test('a denied library is the one failure that offers the system settings', async () => {
     const tree = await render(screen());
     picker.launchImageLibrary.mockResolvedValue({ errorCode: 'permission' });
 
     await press(tree, 'scan-qr-photo');
 
     expect(messageOf(tree, 'start-chat-error')).toContain(
-      'Tacendum doesn’t have access to your photos. You can turn it on in Settings.',
+      'Tacendum doesn’t have access to your photos. You can turn it on in the system settings.',
     );
     expect(byId(tree, 'start-chat-open-photo-settings').length).toBe(1);
 
@@ -469,7 +470,7 @@ describe('every way a photo can refuse, in our own words', () => {
  * treats reads as a leak surface). No Paste button, for the same reason.
  */
 describe('pasting their ID', () => {
-  const SHARED = `My Tacendum ID:\n${PEER_ID}\nAdd me in Tacendum → Open a room.`;
+  const SHARED = `My Tacendum ID\n${PEER_ID}\nIn Tacendum, tap New chat and paste this ID to message me.`;
 
   function type(tree: ReactTestRenderer.ReactTestRenderer, text: string) {
     return ReactTestRenderer.act(async () => {
@@ -489,7 +490,7 @@ describe('pasting their ID', () => {
     expect(field(tree)).toBe(PEER_GROUPED);
     expect(byId(tree, 'start-chat-error').length).toBe(0);
     expect(messageOf(tree, 'start-chat-notice')).toBe(
-      'Found one ID in what you pasted. Check it with them, then open the room.',
+      'Found one ID in what you pasted. Check it with them before you tap Message.',
     );
     expect(byId(tree, 'start-chat')[0].props.accessibilityState.disabled).toBe(
       false,
@@ -535,14 +536,23 @@ describe('pasting their ID', () => {
     });
   });
 
-  test('an id that only appears inside a link is refused — the id is never a URL', async () => {
-    const tree = await render(screen());
-    await type(tree, `https://example.com/${PEER_ID}`);
+  test.each([
+    `https://example.com/${PEER_ID}`,
+    `scheme://${PEER_ID}`,
+    `host/path/${PEER_ID}`,
+    `${PEER_ID}.example`,
+  ])('a pasted address does not fill or open a chat (%s)', async address => {
+    const onOpenChat = jest.fn();
+    const fetch = jest.spyOn(globalThis, 'fetch');
+    const tree = await render(screen(onOpenChat));
+    await type(tree, address);
 
     expect(field(tree)).toBe('');
     expect(messageOf(tree, 'start-chat-error')).toContain('link');
     expect(messageOf(tree, 'start-chat-error')).toContain('Tacendum ID');
     expect(chatWrites()).toEqual([]);
+    expect(onOpenChat).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
 
     await ReactTestRenderer.act(() => {
       tree.unmount();
