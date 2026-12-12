@@ -9,7 +9,7 @@ import { type Theme } from '../theme';
  * shared by every component in this file. A WeakMap rather than a
  * per-component useMemo because MessageRowInner mounts by the dozen — one
  * StyleSheet per theme, never one per row. The token sets are module
- * constants in theme.ts, so the map holds at most two entries.
+ * constants in theme.ts, so the map holds at most four entries.
  *
  * Values that are SIZES — a 44pt floor, a 32pt arrow box, a 3pt rule — are
  * sizes, not spacing, and stay as they were (the floor is `t.layout`'s).
@@ -31,6 +31,12 @@ export function stylesFor(t: Theme): ThreadStyles {
 
 function makeStyles(t: Theme) {
   const { space, layout } = t;
+  const controlShadow = {
+    shadowColor: t.color.mediaBlack,
+    shadowOffset: { width: 0, height: space.s1 },
+    shadowOpacity: t.scheme === 'dark' ? 0.23 : 0.1,
+    shadowRadius: space.s2,
+  };
   return StyleSheet.create({
     root: { flex: 1 },
     peerControl: {
@@ -92,17 +98,38 @@ function makeStyles(t: Theme) {
       paddingHorizontal: space.s4,
       marginHorizontal: -space.s4,
     },
-    list: { backgroundColor: t.color.chatBackground },
+    timeline: { flex: 1, backgroundColor: t.color.chatBackground },
+    backdrop: {
+      ...StyleSheet.absoluteFill,
+      backgroundColor: t.color.chatBackground,
+    },
     listContent: { paddingHorizontal: layout.gutter, paddingBottom: space.s7 },
+    typingBubble: {
+      flexDirection: 'row',
+      gap: space.s2,
+      alignSelf: 'flex-start',
+      marginTop: space.s5,
+      padding: space.s6,
+      backgroundColor: t.color.bubbleIn,
+      borderRadius: t.radius.bubble,
+      borderBottomStartRadius: t.radius.tail,
+    },
+    typingDot: {
+      width: 7,
+      height: 7,
+      borderRadius: t.radius.circle,
+      backgroundColor: t.color.bubbleInMeta,
+    },
     dayChip: {
       alignSelf: 'center',
       maxWidth: '100%',
       textAlign: 'center',
-      marginTop: space.s6,
-      marginBottom: space.s4,
-      paddingHorizontal: space.s4,
-      paddingVertical: space.s2,
-      borderRadius: t.radius.dayChip,
+      marginTop: space.s8,
+      marginBottom: space.s6,
+      paddingHorizontal: space.s5,
+      paddingVertical: space.s3,
+      borderRadius: t.radius.circle,
+      overflow: 'hidden',
       backgroundColor: t.color.bubbleIn,
     },
     encryptionNotice: {
@@ -131,9 +158,19 @@ function makeStyles(t: Theme) {
       paddingVertical: space.s4,
       justifyContent: 'center',
     },
-    eventText: { ...t.type.compactBody, textAlign: 'center', color: t.color.inkMuted },
+    // Never place a warning, attribution or event directly on the image.
+    eventText: {
+      ...t.type.compactBody,
+      textAlign: 'center',
+      color: t.color.inkMuted,
+      backgroundColor: t.color.bubbleIn,
+      borderRadius: t.radius.note,
+      overflow: 'hidden',
+      paddingHorizontal: space.s4,
+      paddingVertical: space.s3,
+    },
     /** The AI tag's explanation, under the encryption notice. */
-    aiTagInfo: { marginBottom: space.s5 },
+    aiTagInfo: { marginBottom: space.s5, backgroundColor: t.color.paperLayer },
     emptyThread: {
       alignItems: 'center',
       marginTop: space.s7,
@@ -166,16 +203,15 @@ function makeStyles(t: Theme) {
      * affordance never rests on colour alone. */
     linkSpan: { textDecorationLine: 'underline' },
     quote: {
-      borderLeftWidth: 2,
-      paddingHorizontal: space.s4,
-      paddingVertical: space.s2,
+      borderStartWidth: 3,
+      paddingStart: space.s4,
+      justifyContent: 'center',
       marginBottom: space.s4,
     },
     chip: {
       flexDirection: 'row',
       alignItems: 'center',
       borderWidth: StyleSheet.hairlineWidth,
-      borderBottomWidth: 0,
       paddingLeft: space.s5,
       paddingRight: space.s3,
       paddingVertical: space.s4,
@@ -202,7 +238,12 @@ function makeStyles(t: Theme) {
     },
     tombstoneText: { flexShrink: 1, fontStyle: 'italic' },
     /** The group gap — the same step a bubble opens a run with. */
-    failedOut: { marginTop: space.s5 },
+    failedOut: {
+      marginTop: space.s5,
+      paddingHorizontal: space.s4,
+      backgroundColor: t.color.paperLayer,
+      borderRadius: t.radius.drawer,
+    },
     failedBubble: { alignSelf: 'flex-end' },
     failedActions: {
       flexDirection: 'row',
@@ -214,6 +255,11 @@ function makeStyles(t: Theme) {
       alignSelf: 'flex-end',
       marginTop: space.s2,
       marginRight: space.s2,
+      backgroundColor: t.color.paperLayer,
+      paddingHorizontal: space.s3,
+      paddingVertical: space.s1,
+      borderRadius: t.radius.tail,
+      overflow: 'hidden',
     },
     photoFallback: { alignItems: 'center', justifyContent: 'center' },
     photoFallbackText: { marginTop: space.s4 },
@@ -284,6 +330,8 @@ function makeStyles(t: Theme) {
       marginTop: space.s4,
       marginBottom: space.s1,
       marginHorizontal: space.s6,
+      paddingHorizontal: space.s4,
+      backgroundColor: t.color.paperLayer,
     },
     /** An outsider's message: full width with a slate
      * accent bar — deliberately NOT the bubble shape, so it cannot be read as
@@ -306,9 +354,14 @@ function makeStyles(t: Theme) {
       gap: space.s3,
       alignSelf: 'flex-start',
       marginBottom: space.s1,
+      borderRadius: t.radius.small,
+      paddingHorizontal: space.s2,
+      paddingVertical: space.s1,
+      backgroundColor: t.color.bubbleIn,
     },
     authorLabel: { marginLeft: space.s2, flexShrink: 1 },
     mismatchRow: {
+      backgroundColor: t.color.paperLayer,
       paddingVertical: space.s4,
       borderTopWidth: StyleSheet.hairlineWidth,
       borderBottomWidth: StyleSheet.hairlineWidth,
@@ -376,6 +429,7 @@ function makeStyles(t: Theme) {
       paddingHorizontal: layout.gutter,
       paddingVertical: space.s4,
     },
+    floatingTray: { backgroundColor: 'transparent', gap: space.s3 },
     /** The bottom inset under a tray, in the tray's ground (TrayInsetGround). */
     trayInsetGround: {
       position: 'absolute',
@@ -383,10 +437,15 @@ function makeStyles(t: Theme) {
       right: 0,
       backgroundColor: t.color.chatBackground,
     },
-    counter: { textAlign: 'right', marginBottom: space.s2, marginRight: space.s2 },
+    counter: {
+      alignSelf: 'flex-end',
+      paddingHorizontal: space.s4,
+      backgroundColor: t.color.paperLayer,
+      borderRadius: t.radius.small,
+      overflow: 'hidden',
+    },
     drawer: {
       borderWidth: 1,
-      borderBottomWidth: 0,
       overflow: 'hidden',
       paddingTop: space.s6,
       paddingBottom: space.s5,
@@ -416,7 +475,9 @@ function makeStyles(t: Theme) {
       flexDirection: 'row',
       alignItems: 'center',
       gap: space.s5,
-      paddingBottom: space.s3,
+      backgroundColor: t.color.paperLayer,
+      padding: space.s3,
+      borderRadius: t.radius.drawer,
     },
     voiceLevelTrack: { flex: 1, height: 4, borderRadius: 2, overflow: 'hidden' },
     /** A voice message's progress line over its duration and label, beside
@@ -483,7 +544,7 @@ function makeStyles(t: Theme) {
     composer: {
       flexDirection: 'row',
       alignItems: 'flex-end',
-      columnGap: space.s1,
+      columnGap: space.s4,
     },
     composerIcon: {
       width: layout.touchTarget,
@@ -492,22 +553,35 @@ function makeStyles(t: Theme) {
       justifyContent: 'center',
     },
     composerAttach: {
-      width: layout.composerDisc,
-      height: layout.composerDisc,
+      ...controlShadow,
+      width: layout.sendDisc,
+      height: layout.sendDisc,
       borderRadius: t.radius.circle,
-      backgroundColor: t.color.accentTint,
+      backgroundColor: t.color.paperLayer,
+    },
+    composerField: {
+      ...controlShadow,
+      flex: 1,
+      minWidth: 0,
+      backgroundColor: t.color.paperLayer,
+      borderRadius: t.radius.composer,
+    },
+    composerEmoji: {
+      position: 'absolute',
+      end: space.s1,
+      bottom: (layout.composerHeight - layout.touchTarget) / 2,
     },
     composerInput: {
-      flex: 1,
       minWidth: 0,
       minHeight: layout.composerHeight,
       maxHeight: layout.composerMaxHeight,
       borderRadius: t.radius.composer,
-      marginBottom: Math.max(0, (layout.sendDisc - layout.composerHeight) / 2),
       paddingVertical: space.s3,
-      paddingHorizontal: space.s5,
+      paddingStart: space.s6,
+      paddingEnd: layout.touchTarget + space.s2,
     },
     sendDisc: {
+      ...controlShadow,
       width: layout.sendDisc,
       height: layout.sendDisc,
       borderRadius: t.radius.circle,

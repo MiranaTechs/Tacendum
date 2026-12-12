@@ -211,27 +211,29 @@ test.each(palettes)('in %s %s, date chips keep centered system text and their re
       textAlign: 'center',
       ...t.type.compactStrong,
       color: t.color.bubbleInMeta,
-      borderRadius: t.radius.dayChip,
+      borderRadius: t.radius.circle,
       backgroundColor: t.color.bubbleIn,
     });
     expect(StyleSheet.flatten(chip.props.style)).not.toHaveProperty('fontFamily');
   }
 });
 
-test.each(palettes)('in %s %s, the timeline has its own ground and a centered lock note on the incoming fill', async (mode, look) => {
+test.each(palettes)('in %s %s, the timeline and tray share a background and the header describes encryption', async (mode, look) => {
   const t = themeTokens(mode, look);
   await render([{ msgId: 'one', direction: 'in', status: 'received', body: 'Hello' }], 'ready', mode, look);
-  const list = tree!.root.findByType(FlatList);
-  expect(StyleSheet.flatten(list.props.style)).toMatchObject({ backgroundColor: t.color.chatBackground });
-  const text = textById(tree!.root, 'thread-encryption-notice');
+  const timeline = byId(tree!.root, 'thread-timeline');
+  expect(StyleSheet.flatten(timeline.props.style)).toMatchObject({ backgroundColor: t.color.chatBackground });
+  const list = timeline.findByType(FlatList);
+  expect(StyleSheet.flatten(list.props.style)?.backgroundColor).toBeUndefined();
+  const header = tree!.root.findByProps({ testID: 'thread-peer-header' });
+  const text = textById(header, 'thread-encryption-subtitle');
+  expect(text.props.children).toBe('End-to-end encrypted');
   expect(StyleSheet.flatten(text.props.style)).toMatchObject({
-    ...t.type.compactBody, color: t.color.bubbleInMeta, textAlign: 'center',
+    ...t.type.compactBody, color: t.color.inkMuted,
   });
-  const chip = tree!.root.findByProps({ testID: 'thread-encryption-chip' });
-  expect(StyleSheet.flatten(chip.props.style)).toMatchObject({
-    backgroundColor: t.color.bubbleIn, borderRadius: t.radius.note, alignSelf: 'center', alignItems: 'flex-start', maxWidth: '80%',
-  });
-  expect(chip.findByType(Icon).props).toMatchObject({ name: 'lock-closed-outline', size: t.layout.icon.chevron, color: t.color.bubbleInMeta });
+  expect(header.props.accessibilityValue.text).toBe('Messages in this chat are end-to-end encrypted.');
+  expect(header.findAllByType(Icon).filter(icon => icon.props.name === 'lock-closed-outline')).toHaveLength(1);
+  expect(tree!.root.findAllByProps({ testID: 'thread-encryption-chip' })).toHaveLength(0);
 });
 
 test.each(palettes)('in %s %s, a run tightens the facing corners and keeps more space between senders', async (mode, look) => {
@@ -249,10 +251,10 @@ test.each(palettes)('in %s %s, a run tightens the facing corners and keeps more 
     borderTopRightRadius: t.radius.bubble, maxWidth: t.layout.bubbleMaxWidth,
   });
   expect(StyleSheet.flatten(next.props.style)).toMatchObject({
-    borderTopRightRadius: t.radius.tail, borderBottomRightRadius: t.radius.bubble,
+    borderTopRightRadius: t.radius.tail, borderBottomRightRadius: t.radius.tail,
   });
   expect(StyleSheet.flatten(other.props.style)).toMatchObject({
-    borderTopLeftRadius: t.radius.bubble, borderBottomLeftRadius: t.radius.bubble,
+    borderTopLeftRadius: t.radius.bubble, borderBottomLeftRadius: t.radius.tail,
   });
   for (const [bubble, gap] of [[next, t.space.s1], [other, t.space.s5]] as const) {
     let parent = bubble.parent;

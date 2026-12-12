@@ -289,10 +289,10 @@ test('the decoy conversation uses its own rows for the same notice, bubbles, tim
 
   const visible = (tree: ReactTestRenderer.ReactTestRenderer) => tree.root.findAll(
     n => typeof n.type === 'string' && [
-      'thread-encryption-notice', 'start-call-audio', `msg-${OUT_ID}`,
+      'thread-encryption-notice', 'thread-encryption-subtitle', 'start-call-audio', `msg-${OUT_ID}`,
       `message-time-${OUT_ID}`, `status-${OUT_ID}-sent`,
     ].includes(n.props.testID),
-  ).map(n => n.props.testID).sort();
+  ).map(n => n.props.testID === 'thread-encryption-subtitle' ? 'thread-encryption-notice' : n.props.testID).sort();
   const expected = visible(real);
   expect(expected).toHaveLength(5);
   await ReactTestRenderer.act(() => real.unmount());
@@ -311,7 +311,9 @@ test('the decoy conversation uses its own rows for the same notice, bubbles, tim
   const decoy = await renderThread(BEN, jest.fn());
   const text = renderedText(decoy);
   expect(visible(decoy)).toEqual(expected);
-  expect(text).toContain('Messages and calls in this chat are end-to-end encrypted.');
+  expect(text).toContain('End-to-end encrypted');
+  const header = decoy.root.findByProps({ testID: 'thread-peer-header' });
+  expect(header.props.accessibilityValue.text).toBe('Messages and calls in this chat are end-to-end encrypted.');
   expect(text).toContain('Ben from this workspace');
   expect(text).toContain(outRow(BEN).body);
   expect(text).not.toMatch(/other workspace|Safety number checked/);

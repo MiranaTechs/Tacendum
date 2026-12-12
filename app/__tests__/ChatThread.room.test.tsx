@@ -277,6 +277,9 @@ test('the author label is the authenticated authorId’s name — never a payloa
   const labelText = (msgId: string): string => {
     const nodes = tree.root.findAllByProps({ testID: `author-${msgId}` });
     expect(nodes.length).toBeGreaterThan(0);
+    // The first sender's name must stay readable when the row is remeasured.
+    expect(nodes[0]!.props.adjustsFontSizeToFit).toBeFalsy();
+    expect(nodes[0]!.props.ellipsizeMode).toBe('tail');
     return String(nodes[0]!.props.children);
   };
 

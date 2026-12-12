@@ -181,11 +181,11 @@ async function unmount(tree: ReactTestRenderer.ReactTestRenderer) {
 }
 
 describe('when the field is shown', () => {
-  test('with a single chat the field is there, named Search', async () => {
+  test('with a single chat the field is there, named Search chats', async () => {
     state.chats = [chatRow(SAM, 'Sam')];
     const tree = await renderList();
     const input = field(tree);
-    expect(input.props.placeholder).toBe('Search');
+    expect(input.props.placeholder).toBe('Search chats');
     expect(input.props.accessibilityLabel).toBe('Search chats');
     await unmount(tree);
   });
@@ -194,6 +194,70 @@ describe('when the field is shown', () => {
     state.chats = [];
     const tree = await renderList();
     expect(byId(tree, 'chat-filter')).toHaveLength(0);
+    expect(byId(tree, 'inbox-scope-all')).toHaveLength(0);
+    await unmount(tree);
+  });
+});
+
+describe('inbox filters', () => {
+  async function choose(tree: ReactTestRenderer.ReactTestRenderer, id: string) {
+    const button = control(tree, `inbox-scope-${id}`);
+    expect(button.props.accessibilityRole).toBe('button');
+    await ReactTestRenderer.act(async () => button.props.onPress());
+    expect(control(tree, `inbox-scope-${id}`).props.accessibilityState.selected).toBe(true);
+  }
+
+  test('counts chats, keeps the list order and intersects each filter with the local search', async () => {
+    const counts = jest.spyOn(db, 'unreadCounts').mockResolvedValue({
+      [SAM]: 12,
+      [ROOM]: 4,
+      [KIM]: 0,
+      absent: 1,
+    });
+    const tree = await renderList();
+    const unread = () => control(tree, 'inbox-scope-unread').props.accessibilityLabel;
+    expect(unread()).toBe('Unread, 2 chats');
+    await choose(tree, 'unread');
+    expect(rows(tree)).toEqual([SAM, ROOM]);
+    await type(tree, 'sam');
+    expect(unread()).toBe('Unread, 1 chat');
+    expect(rows(tree)).toEqual([SAM]);
+    await choose(tree, 'groups');
+    expect(rows(tree)).toEqual([]);
+    expect(texts(tree)).toContain('No chats match');
+    await type(tree, 'crew');
+    expect(rows(tree)).toEqual([ROOM]);
+    await type(tree, '');
+    expect(rows(tree)).toEqual([ROOM]);
+    await choose(tree, 'all');
+    expect(rows(tree)).toEqual([SAM, KIM, ROOM]);
+    expect(counts).toHaveBeenCalledTimes(1);
+    await unmount(tree);
+  });
+
+  test('an open unread list follows local read marks and offers a way back when empty', async () => {
+    const counts = jest.spyOn(db, 'unreadCounts').mockResolvedValue({ [SAM]: 1 });
+    const tree = await renderList();
+    await choose(tree, 'unread');
+    expect(rows(tree)).toEqual([SAM]);
+    counts.mockResolvedValue({});
+    await ReactTestRenderer.act(async () => ChatListScreen.refreshUnread());
+    expect(rows(tree)).toEqual([]);
+    expect(texts(tree)).toContain('No unread chats');
+    expect(texts(tree)).not.toContain('No chats yet');
+    await ReactTestRenderer.act(async () => control(tree, 'inbox-scope-reset').props.onPress());
+    expect(control(tree, 'inbox-scope-all').props.accessibilityState.selected).toBe(true);
+    expect(rows(tree)).toEqual([SAM, KIM, ROOM]);
+    await unmount(tree);
+  });
+
+  test('a list with no groups shows the filtered empty state and keeps the compose control', async () => {
+    state.chats = [chatRow(SAM, 'Sam')];
+    const tree = await renderList();
+    await choose(tree, 'groups');
+    expect(texts(tree)).toContain('No group chats yet');
+    expect(rows(tree)).toHaveLength(0);
+    expect(control(tree, 'new-chat-header')).toBeTruthy();
     await unmount(tree);
   });
 });

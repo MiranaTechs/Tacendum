@@ -53,7 +53,9 @@ import { FIELD_MODE_COPY } from '../fieldModeCopy';
 import { useFieldModeActive } from '../useFieldModeActive';
 import { useTheme } from '../theme';
 import { timeLabel } from '../time';
+import { AlpineBackdrop } from '../ui/AlpineBackdrop';
 import { Avatar } from '../ui/Avatar';
+import { BrandMark } from '../ui/BrandMark';
 import { Icon } from '../ui/Icon';
 import { InfoDisclosure } from '../ui/InfoDisclosure';
 import {
@@ -122,10 +124,12 @@ const COPY = {
   // The share text itself is `shareIdMessage` (peerId.ts): one helper, so
   // every surface sends the id on a line of its own.
 
-  searchPlaceholder: 'Search',
   searchLabel: 'Search chats',
   searchClear: 'Clear search',
   noMatch: 'No chats match',
+  noUnread: 'No unread chats',
+  noGroups: 'No group chats yet',
+  showAll: 'Show all chats',
   previewNone: 'No messages yet',
   previewUnreadable: 'Message couldn’t be opened',
   /** The badge draws the count; the label says it, exactly, past 99 too. */
@@ -205,6 +209,12 @@ const COPY = {
 
 /** The Search field is shown as soon as there is one chat to look through. */
 const FILTER_FROM = 1;
+const SCOPES = [
+  { id: 'all', label: 'All chats' },
+  { id: 'unread', label: 'Unread' },
+  { id: 'groups', label: 'Groups' },
+] as const;
+type ChatScope = (typeof SCOPES)[number]['id'];
 
 /** The notify-requery coalescing window, the same 80ms the thread and the
  * app's ProfileWatcher hold: long enough to coalesce a draining backlog,
@@ -349,9 +359,8 @@ function previewLine(chat: db.ChatRow): string {
 }
 
 /**
- * One conversation, plus the actions attached beneath it. A continuous row,
- * not a card: the only edges are the pressed wash and the seam the list draws
- * between rows.
+ * One conversation, plus the actions attached beneath it. Read rows share a
+ * divider. An unread row gets a tinted background and a numeric badge.
  *
  * Memoised: every prop is a primitive, a row object the list holds, or a
  * stable callback, so a re-render of the list for one row's drawer, a socket
@@ -366,6 +375,7 @@ const ConversationRow = React.memo(function ConversationRowBody({
   mentioned,
   blocked,
   selected,
+  divider,
   menu,
   deleting,
   draft,
@@ -400,6 +410,7 @@ const ConversationRow = React.memo(function ConversationRowBody({
    * False everywhere in compact, so nothing below may change when it is —
    * the wash and the a11y bit both key on true only. */
   selected: boolean;
+  divider: boolean;
   /** Which step of this row's actions is showing, if any. */
   menu: RowMenu;
   deleting: boolean;
@@ -603,14 +614,16 @@ const ConversationRow = React.memo(function ConversationRowBody({
           styles.row,
           {
             minHeight: t.layout.chatRowHeight,
-            paddingHorizontal: t.layout.gutter,
-            paddingVertical: t.space.s4,
-            // The selected wash is the pressed wash held: the open
-            // conversation reads as "this one", in the same ink a press
-            // already taught. In compact `selected` is always false and this
-            // line is exactly the pre-wide expression.
+            marginHorizontal: t.space.s4,
+            paddingHorizontal: t.space.s5,
+            paddingVertical: t.space.s6,
+            borderRadius: t.radius.bubble,
             backgroundColor:
-              pressed || selected ? t.color.pineWash : 'transparent',
+              pressed || selected
+                ? t.color.pineWash
+                : unread
+                  ? t.color.paperSheet
+                  : 'transparent',
           },
         ]}
       >
@@ -636,8 +649,7 @@ const ConversationRow = React.memo(function ConversationRowBody({
         {/* The gap beside the circle holds the pinned mark, so the name
             column never shifts between a pinned and an unpinned row. The
             words start at the lists' text inset (layout.separatorInset),
-            where the Calls list's words start too. No line is drawn under
-            the row: rows are parted by their height and their circles. */}
+            measured from the avatar's leading edge. */}
         <View
           style={[
             styles.rowGap,
@@ -799,6 +811,19 @@ const ConversationRow = React.memo(function ConversationRowBody({
             ) : null}
           </View>
         </View>
+        {divider ? (
+          <View
+            testID={`chat-divider-${chat.peerId}`}
+            style={{
+              position: 'absolute',
+              left: t.space.s5 + t.layout.separatorInset - t.layout.gutter,
+              right: t.space.s5,
+              bottom: 0,
+              height: t.hairline,
+              backgroundColor: t.color.lineSoft,
+            }}
+          />
+        ) : null}
       </Pressable>
 
       {/* The actions are a grouped list under the row: the filing actions
@@ -1191,8 +1216,8 @@ const ConversationRow = React.memo(function ConversationRowBody({
  * the list always has, and it sends nothing anywhere: no request is made,
  * so nothing outside this device learns what was typed.
  *
- * The shared search field: the Surface fill with no outline, at the gutters
- * under the title. The box is the search field's height; the input and the
+ * The shared search field stands on an opaque layer over the mountain.
+ * The box is the search field's height; the input and the
  * clear control keep 44-point targets by reaching past its top and bottom,
  * so the box does not grow when text appears.
  */
@@ -1207,13 +1232,23 @@ function FilterField({
   const glyph = searchGlyph(t);
   const reach = -(t.layout.touchTarget - t.layout.searchHeight) / 2;
   return (
-    <View style={[styles.filterWrap, { paddingHorizontal: t.layout.gutter }]}>
-      <View style={searchField(t)}>
+    <View style={[styles.filterWrap, { paddingHorizontal: t.space.s7 }]}>
+      <View
+        style={[
+          searchField(t),
+          {
+            backgroundColor: t.color.paperLayer,
+            borderWidth: 1,
+            borderColor: t.color.lineInput,
+            borderRadius: t.radius.bubble,
+          },
+        ]}
+      >
         <Icon {...glyph} />
         <TextInput
           value={value}
           onChangeText={onChange}
-          placeholder={COPY.searchPlaceholder}
+          placeholder={COPY.searchLabel}
           placeholderTextColor={placeholderColor(t)}
           keyboardAppearance={t.scheme}
           selectionColor={t.color.pine}
@@ -1252,6 +1287,105 @@ function FilterField({
           </Pressable>
         ) : null}
       </View>
+    </View>
+  );
+}
+
+/** Counts conversations, like the Chats tab, rather than summing messages. */
+function ScopePicker({
+  selected,
+  unreadCount,
+  onSelect,
+}: {
+  selected: ChatScope;
+  unreadCount: number;
+  onSelect: (scope: ChatScope) => void;
+}) {
+  const t = useTheme();
+  return (
+    <View
+      style={[
+        styles.scopeRow,
+        { paddingHorizontal: t.space.s7, gap: t.space.s4 },
+      ]}
+    >
+      {SCOPES.map(({ id, label }) => {
+        const active = id === selected;
+        const count = id === 'unread' ? unreadCount : 0;
+        return (
+          <Pressable
+            key={id}
+            testID={`inbox-scope-${id}`}
+            accessibilityRole="button"
+            accessibilityState={{ selected: active }}
+            accessibilityLabel={
+              count > 0
+                ? `${label}, ${count} ${count === 1 ? 'chat' : 'chats'}`
+                : label
+            }
+            onPress={() => onSelect(id)}
+            style={[styles.scopeTarget, { minHeight: t.layout.touchTarget }]}
+          >
+            {({ pressed }) => (
+              <View
+                style={[
+                  styles.scopePill,
+                  {
+                    borderRadius: t.radius.circle,
+                    backgroundColor: active
+                      ? pressed
+                        ? t.color.bubbleOutPressed
+                        : t.color.bubbleOut
+                      : pressed
+                        ? t.color.accentTint
+                        : t.color.paperSheet,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    t.type.buttonCompact,
+                    styles.scopeLabel,
+                    { color: active ? t.color.onBubbleOut : t.color.inkMuted },
+                  ]}
+                >
+                  {label}
+                </Text>
+                {count > 0 ? (
+                  <View
+                    style={[
+                      styles.scopeBadge,
+                      {
+                        borderRadius: t.radius.circle,
+                        backgroundColor: t.color.accentTint,
+                      },
+                    ]}
+                  >
+                    <Text style={[t.type.tabBadge, { color: t.color.onAccentTint }]}>
+                      {count > UNREAD_BADGE_MAX ? `${UNREAD_BADGE_MAX}+` : count}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            )}
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+function EncryptionNote() {
+  const t = useTheme();
+  return (
+    <View style={styles.encryptionNote}>
+      <Icon name="lock-closed-outline" size={14} color={t.color.inkMuted} />
+      <Text style={[t.type.compactBody, styles.noteText, { color: t.color.inkMuted }]}>
+        Messages and calls are{' '}
+        <Text style={[t.type.compactStrong, { color: t.color.pine }]}>
+          end-to-end encrypted
+        </Text>
+      </Text>
     </View>
   );
 }
@@ -1861,6 +1995,7 @@ export function ChatListScreen({
   const [mentioned, setMentioned] = useState<Set<string>>(new Set());
   const [wsState, setWsState] = useState(messaging.wsState);
   const [query, setQuery] = useState('');
+  const [scope, setScope] = useState<ChatScope>('all');
   /**
    * Who this device blocks, read from the database rather than from messaging's
    * enforcement Set: the Set is empty in a duress session, where the decoy
@@ -2419,7 +2554,22 @@ export function ChatListScreen({
   const filtering = chats.length >= FILTER_FROM;
   const trimmedQuery = query.trim();
 
-  const visible = useMemo(() => {
+  const selectScope = useCallback((next: ChatScope) => {
+    if (deleteInFlight.current) return;
+    setMenu(null);
+    setScope(next);
+  }, []);
+
+  // After deleting the last chat there is no filter bar. A new chat should
+  // be visible as soon as it arrives, even if a filter was selected before.
+  useEffect(() => {
+    if (listState === 'ready' && !filtering) {
+      setScope('all');
+      setQuery('');
+    }
+  }, [filtering, listState]);
+
+  const matches = useMemo(() => {
     if (!filtering || trimmedQuery === '') return chats;
     // Rows already on this device only. Uppercased so a typed id tail matches
     // the stored id; no request is ever made. A room matches on its anchor's
@@ -2433,6 +2583,18 @@ export function ChatListScreen({
         chat.peerId.includes(needle),
     );
   }, [chats, filtering, rooms, trimmedQuery]);
+
+  // Filter the already ordered snapshot, keeping pinned chats first. The
+  // Unread count reflects a typed search without changing the tab's total.
+  const unreadMatches = useMemo(
+    () => matches.filter(chat => (unread[chat.peerId] ?? 0) > 0),
+    [matches, unread],
+  );
+  const visible = useMemo(() => {
+    if (scope === 'unread') return unreadMatches;
+    if (scope === 'groups') return matches.filter(chat => rooms.has(chat.peerId));
+    return matches;
+  }, [matches, rooms, scope, unreadMatches]);
 
   // The header element MUST keep its identity across renders that do not
   // change it, or FlatList remounts the filter and the keyboard drops mid-word.
@@ -2456,7 +2618,16 @@ export function ChatListScreen({
           ) : null}
           {/* No list heading and no New group entry: the tab already names
               the list, and New chat offers New group. */}
-          {filtering ? <FilterField value={query} onChange={setQuery} /> : null}
+          {filtering ? (
+            <>
+              <FilterField value={query} onChange={setQuery} />
+              <ScopePicker
+                selected={scope}
+                unreadCount={unreadMatches.length}
+                onSelect={selectScope}
+              />
+            </>
+          ) : null}
           {/* The lock code invitation is a row under the Search field, after
               the naming nudge's answer, as before. */}
           {!nudge && lockNudge ? (
@@ -2472,10 +2643,13 @@ export function ChatListScreen({
       nudge,
       openAppLock,
       query,
+      scope,
+      selectScope,
       settleNudge,
       skipLockNudge,
       skipSoftUpdate,
       softUpdate,
+      unreadMatches.length,
     ],
   );
 
@@ -2589,7 +2763,7 @@ export function ChatListScreen({
   // props are unchanged, and that needs the callbacks — these five are
   // already useCallbacks — and this function to keep their identity.
   const renderRow = useCallback(
-    ({ item }: { item: db.ChatRow }) => (
+    ({ item, index }: { item: db.ChatRow; index: number }) => (
       <ConversationRow
         chat={item}
         room={rooms.get(item.peerId)}
@@ -2598,6 +2772,11 @@ export function ChatListScreen({
         mentioned={mentioned.has(item.peerId)}
         blocked={blockedIds.has(item.peerId)}
         selected={item.peerId === selectedPeerId}
+        divider={
+          index < visible.length - 1 &&
+          !unread[item.peerId] &&
+          !unread[visible[index + 1]!.peerId]
+        }
         menu={menu?.peerId === item.peerId ? menu.step : 'none'}
         deleting={deleting && menu?.peerId === item.peerId}
         draft={drafts[item.peerId]}
@@ -2633,18 +2812,26 @@ export function ChatListScreen({
       selectedPeerId,
       unblockPeer,
       unread,
+      visible,
     ],
   );
 
   return (
     <View style={[styles.root, { backgroundColor: t.color.paperGround }]}>
-      {/* The home header the Calls tab shares: one bar, one height. Its
-          title is the product's name in the brand's compact role, as the
-          messengers people know title their home screen. The connection
-          line rides under the bar. */}
+      <AlpineBackdrop variant="inbox" />
       <HomeHeader
         title={COPY.title}
-        titleRole="brandCompact"
+        titleRole="display"
+        leading={
+          <View
+            style={[
+              styles.appTile,
+              { backgroundColor: t.color.bubbleOut, borderRadius: t.radius.small },
+            ]}
+          >
+            <BrandMark size={7} color={t.color.onBubbleOut} />
+          </View>
+        }
         statusLine={
           /* Connection status needs attention only when it is not open. Keep the
              wrapper and its ws-<state> testID mounted for observation, but
@@ -2725,18 +2912,15 @@ export function ChatListScreen({
                 {
                   width: t.layout.touchTarget,
                   height: t.layout.touchTarget,
-                  // The glyph sits on the gutter while the target reaches
-                  // past it.
-                  marginRight: -(t.layout.touchTarget - t.layout.icon.header) / 2,
                   borderRadius: t.radius.circle,
-                  backgroundColor: pressed ? t.color.pineWash : 'transparent',
+                  backgroundColor: pressed ? t.color.bubbleOutPressed : t.color.bubbleOut,
                 },
               ]}
             >
               <Icon
                 name="create-outline"
                 size={t.layout.icon.header}
-                color={t.color.pine}
+                color={t.color.onBubbleOut}
               />
             </Pressable>
           )
@@ -2817,6 +3001,7 @@ export function ChatListScreen({
         contentContainerStyle={listInset}
         scrollIndicatorInsets={listInset.indicator}
         ListHeaderComponent={header}
+        ListFooterComponent={visible.length > 0 ? EncryptionNote : null}
         ref={listRef}
         // The place the list was left, written cheaply and restored once
         //. 100 ms is the same window the refresh coalescing holds:
@@ -2849,6 +3034,23 @@ export function ChatListScreen({
                 label={COPY.startTitle}
                 onPress={onStartChat}
                 testID="chat-search-new-chat"
+              />
+            </View>
+          ) : filtering && scope !== 'all' ? (
+            <View style={styles.noMatch} testID="inbox-scope-empty">
+              <Text
+                style={[
+                  t.type.body,
+                  styles.noMatchLine,
+                  { color: t.color.inkMuted },
+                ]}
+              >
+                {scope === 'unread' ? COPY.noUnread : COPY.noGroups}
+              </Text>
+              <TextAction
+                label={COPY.showAll}
+                onPress={() => selectScope('all')}
+                testID="inbox-scope-reset"
               />
             </View>
           ) : (
@@ -2917,6 +3119,13 @@ ChatListScreen.subscribeRead = subscribeRead;
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
+  appTile: {
+    width: 34,
+    height: 34,
+    marginRight: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
 
   connection: { flexDirection: 'row', alignItems: 'center', marginTop: 2 },
   connectionMark: { width: 6, height: 6, marginRight: 6 },
@@ -2926,6 +3135,25 @@ const styles = StyleSheet.create({
 
   filterWrap: { paddingTop: 12, paddingBottom: 12 },
   filterClear: { alignItems: 'center', justifyContent: 'center' },
+  scopeRow: { flexDirection: 'row', flexWrap: 'wrap', paddingBottom: 10 },
+  scopeTarget: { justifyContent: 'center', maxWidth: '100%' },
+  scopePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  scopeLabel: { flexShrink: 1 },
+  scopeBadge: { minWidth: 19, paddingHorizontal: 4, alignItems: 'center' },
+  encryptionNote: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    padding: 20,
+  },
+  noteText: { flexShrink: 1, textAlign: 'center' },
 
   row: { flexDirection: 'row', alignItems: 'center' },
   rowGap: { alignItems: 'center' },

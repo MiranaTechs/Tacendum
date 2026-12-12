@@ -287,7 +287,11 @@ describe.each(['light', 'dark'] as const)('the %s composer', mode => {
       backgroundColor: t.color.paperLayer, borderColor: t.color.lineInput, borderWidth: t.hairline,
     };
     const tray = StyleSheet.flatten(tree.root.findByProps({ testID: 'composer-tray' }).props.style);
-    expect(tray.backgroundColor).toBe(t.color.chatBackground);
+    expect(tray.backgroundColor).toBe('transparent');
+    const pill = tree.root.findByProps({ testID: 'composer-field' });
+    expect(pill.findByType(TextInput)).toBe(input);
+    expect(pill.findByProps({ testID: 'composer-emoji' })).toBeDefined();
+    expect(StyleSheet.flatten(input.props.style).paddingEnd).toBeGreaterThanOrEqual(t.layout.touchTarget);
     expect(tray.borderTopWidth ?? t.space.s0).toBe(t.space.s0);
     expect(StyleSheet.flatten(input.props.style)).toMatchObject(field);
     await ReactTestRenderer.act(() => input.props.onFocus());
@@ -310,10 +314,10 @@ describe.each(['light', 'dark'] as const)('the %s composer', mode => {
       return StyleSheet.flatten(typeof raw === 'function' ? raw({ pressed: false }) : raw);
     };
     expect(style('composer-attach')).toMatchObject({
-      width: t.layout.composerDisc, height: t.layout.composerDisc,
-      borderRadius: t.radius.circle, backgroundColor: t.color.accentTint,
+      width: t.layout.sendDisc, height: t.layout.sendDisc,
+      borderRadius: t.radius.circle, backgroundColor: t.color.paperLayer,
     });
-    expect(glyph('composer-attach', 'add').props).toMatchObject({ size: t.layout.icon.action, color: t.color.onAccentTint });
+    expect(glyph('composer-attach', 'add').props).toMatchObject({ size: t.layout.icon.action, color: t.color.pine });
     expect(style('composer-emoji')).toMatchObject({ width: t.layout.touchTarget, height: t.layout.touchTarget });
     expect(glyph('composer-emoji', 'happy-outline').props).toMatchObject({ size: t.layout.icon.action, color: t.color.pine });
     const disc = { width: t.layout.sendDisc, height: t.layout.sendDisc, borderRadius: t.radius.circle };

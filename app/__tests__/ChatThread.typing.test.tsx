@@ -1,6 +1,6 @@
 /**
- * The subtitle's typing narration: start replaces the
- * subtitle, stop restores it, expiry backstops a lost stop, rooms aggregate
+ * Direct chats show typing after messages. Empty chats and rooms use the
+ * subtitle. Stop clears the indication, expiry backstops a lost stop, rooms aggregate
  * by MY names for people, and the composer's keystrokes drive the right
  * sender for the thread's shape. All in-memory — nothing here may touch the
  * database, and the tests would catch a row if one appeared (the sqlite
@@ -8,6 +8,7 @@
  */
 import type { RosterSlot } from '@tacendum/shared/group-fold';
 import React from 'react';
+import { AccessibilityInfo, Animated } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import * as db from '../src/db';
 import type { TypingEnvelope } from '../src/envelope';
@@ -90,13 +91,18 @@ type Comparison = {
   devices?: 'pending' | 'linked' | 'unreadable';
 };
 
-function install1to1Db(comparison: Comparison = {}) {
+function install1to1Db(comparison: Comparison = {}, withMessage = false) {
   const instance = sqlite.instances.get('tacendum.sqlite')!;
   const base = instance.execute.getMockImplementation()!;
   instance.execute.mockImplementation(
     async (sql: string, params?: unknown[]) => {
       const s = String(sql);
-      if (s.includes('FROM messages')) return { rows: [] };
+      if (s.includes('FROM messages')) {
+        const rows = withMessage && s.includes('ORDER BY ts, msgId')
+          ? [{ msgId: 'one', peerId: PEER, direction: 'in', status: 'received', body: 'Hello', ts: Date.now() }]
+          : [];
+        return { rows };
+      }
       if (s.includes('SELECT groupId, ownerId, name FROM groups')) {
         return { rows: [] };
       }
@@ -165,6 +171,8 @@ let typingListener:
   | ((peerId: string, envelope: TypingEnvelope, ts: number) => void)
   | undefined;
 
+const originalReduceMotion = AccessibilityInfo.isReduceMotionEnabled;
+
 beforeEach(async () => {
   await db.close();
   sqlite.reset();
@@ -183,6 +191,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   jest.restoreAllMocks();
+  AccessibilityInfo.isReduceMotionEnabled = originalReduceMotion;
   await db.close();
 });
 
@@ -284,6 +293,33 @@ describe('1:1 typing display', () => {
     expect(hasCheckedLine(tree)).toBe(true);
     expect(renderedText(tree)).not.toContain('typing…');
     expect(emptyTitles(tree)).toBe(1);
+    await ReactTestRenderer.act(() => tree.unmount());
+  });
+
+  test('typing follows a direct chat’s messages and leaves the encryption label visible', async () => {
+    install1to1Db({}, true);
+    const tree = await renderThread({ peerId: PEER });
+    await emitTyping(PEER, { tcm: 'x.typing', state: 'start' });
+    const bubble = tree.root.findByProps({ testID: 'thread-typing' });
+    expect(bubble.props.accessibilityLabel).toBe('Dawit is typing');
+    expect(renderedText(tree)).toContain('End-to-end encrypted');
+    expect(renderedText(tree)).not.toContain('typing…');
+    await emitTyping(PEER, { tcm: 'x.typing', state: 'stop' });
+    expect(tree.root.findAllByProps({ testID: 'thread-typing' })).toHaveLength(0);
+    await ReactTestRenderer.act(() => tree.unmount());
+  });
+
+  test('Reduce Motion keeps the typing dots still alongside a current safety check', async () => {
+    install1to1Db({ checkedAt: 1 }, true);
+    jest.spyOn(messaging, 'getSafetyNumber').mockResolvedValue('0123456789'.repeat(6));
+    AccessibilityInfo.isReduceMotionEnabled = jest.fn(async () => true);
+    const tree = await renderThread({ peerId: PEER });
+    const loop = jest.spyOn(Animated, 'loop');
+    await emitTyping(PEER, { tcm: 'x.typing', state: 'start' });
+    expect(hasCheckedLine(tree)).toBe(true);
+    expect(tree.root.findAllByProps({ testID: 'thread-encryption-subtitle' })).toHaveLength(0);
+    expect(tree.root.findByProps({ testID: 'thread-typing' })).toBeDefined();
+    expect(loop).not.toHaveBeenCalled();
     await ReactTestRenderer.act(() => tree.unmount());
   });
 

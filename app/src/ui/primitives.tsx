@@ -236,7 +236,7 @@ export function ScreenHeader({
  * title at the start and the trailing actions at the end of the same line,
  * with no rule under it, so switching tabs changes the word and nothing
  * else. The title takes `titleRole` (largeTitle unless given; the Chats tab
- * passes brandCompact for the product's name) in inkStrong. It stays on one
+ * uses display beside the app tile) in inkStrong. It stays on one
  * line: it shrinks to fit rather than breaking a word, and grows with the
  * system text size only to 1.3x.
  *
@@ -251,12 +251,14 @@ export function ScreenHeader({
 export function HomeHeader({
   title,
   titleRole = 'largeTitle',
+  leading,
   statusLine,
   right,
   testID,
 }: {
   title: string;
-  titleRole?: 'largeTitle' | 'brandCompact';
+  titleRole?: 'largeTitle' | 'brandCompact' | 'display';
+  leading?: React.ReactNode;
   statusLine?: React.ReactNode;
   right?: React.ReactNode;
   testID?: string;
@@ -269,6 +271,7 @@ export function HomeHeader({
     >
       <HeaderInsetGround />
       <View style={[styles.homeHeaderBar, { minHeight: t.layout.headerHeight }]}>
+        {leading}
         <Text
           style={[t.type[titleRole], styles.homeHeaderTitle, { color: t.color.inkStrong }]}
           accessibilityRole="header"

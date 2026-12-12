@@ -6,28 +6,12 @@ import { Icon, type IconName } from './Icon';
 /**
  * The home-level tab rail: Chats, Calls and Settings.
  *
- * Deliberately a plain rail rather than a navigation library — the app's
- * router is a hand-rolled switch in App.tsx, and these three are its only
- * peers. Rendered under the home routes themselves (chats, calls and the
- * Settings root), inside the SafeAreaView, so it needs no inset arithmetic
- * of its own.
- *
- * Each tab is an icon over its label, in a row at least `layout.tabBarHeight`
- * high on the bar's own ground (barGround) under its top edge (barLine, which
- * blends into the bar where the theme draws no edge). Every icon stands in a
- * pill's box (layout.tabPill, radius.tabPill): the selected tab's pill is
- * filled with accentTint and holds the filled icon in onAccentTint, its label
- * in tabLabelSelected and inkStrong; every other tab draws the outline icon
- * and its label in tabInactive, its pill's box empty, so nothing moves when
- * the selection changes. Selection is carried by shape, by the pill and by
- * the spoken selected state as well as by colour. The label takes a Dynamic
- * Type cap, because a rail is a fixed frame, and shrinks to fit its one line
- * rather than break.
- *
- * The Chats tab carries a count of the chats with unread messages: a danger
- * pill at the icon's upper end, half of it over the pill's top edge, and the
- * same number spoken as part of the tab's name. The rail draws whatever count
- * it is handed; where the count comes from is App.tsx's business. */
+ * The rail is a sibling of the scrollable content inside the safe area.
+ * Keep space for the whole control, including larger labels, so the last
+ * row always scrolls clear of it. The selected background wraps both the
+ * glyph and its label. An unread count belongs to the Chats icon, while
+ * the accessible name carries the full number even above 99.
+ */
 
 export type HomeTab = 'chats' | 'calls' | 'settings';
 
@@ -47,7 +31,11 @@ const BADGE_MAX_SCALE = 1.5;
 const BADGE_MAX = 99;
 
 /** The name a tab is spoken by: the Chats tab says its unread count. */
-export function tabLabel(label: string, key: HomeTab, unreadChats: number): string {
+export function tabLabel(
+  label: string,
+  key: HomeTab,
+  unreadChats: number,
+): string {
   if (key !== 'chats' || unreadChats <= 0) return label;
   return unreadChats === 1
     ? `${label}, 1 unread chat`
@@ -83,89 +71,107 @@ export function TabBar({
   const t = useTheme();
   const styles = useMemo(() => makeStyles(t), [t]);
   return (
-    <View style={styles.rail} accessibilityRole="tablist">
-      {TABS.map(({ key, label, rest, selected }) => {
-        const isActive = key === active;
-        const ink = isActive ? t.color.onAccentTint : t.color.tabInactive;
-        return (
-          <Pressable
-            key={key}
-            style={styles.tab}
-            onPress={() => onSelect(key)}
-            accessibilityRole="tab"
-            accessibilityState={{ selected: isActive }}
-            accessibilityLabel={tabLabel(label, key, unreadChats)}
-            testID={`tab-${key}`}
-          >
-            <View
-              testID={`tab-pill-${key}`}
-              style={[styles.pill, isActive ? styles.pillSelected : styles.pillResting]}
+    <View testID="tab-background" style={styles.ground}>
+      <View style={styles.rail} accessibilityRole="tablist">
+        {TABS.map(({ key, label, rest, selected }) => {
+          const isActive = key === active;
+          const ink = isActive ? t.color.onAccentTint : t.color.tabInactive;
+          return (
+            <Pressable
+              key={key}
+              style={[styles.tab, isActive && styles.selected]}
+              onPress={() => onSelect(key)}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: isActive }}
+              accessibilityLabel={tabLabel(label, key, unreadChats)}
+              testID={`tab-${key}`}
             >
-              <Icon
-                name={isActive ? selected : rest}
-                size={t.layout.icon.tab}
-                color={ink}
-                testID={`tab-icon-${key}`}
-              />
-              {key === 'chats' && unreadChats > 0 ? (
-                // Drawn, not spoken: the tab's own name already says it.
-                <View
-                  testID="tab-badge-chats"
-                  style={[styles.badge, { backgroundColor: t.color.danger }]}
-                  accessibilityElementsHidden
-                  importantForAccessibility="no-hide-descendants"
-                >
-                  <Text
-                    style={[t.type.tabBadge, { color: t.color.onPine }]}
-                    maxFontSizeMultiplier={BADGE_MAX_SCALE}
-                    numberOfLines={1}
+              <View testID={`tab-pill-${key}`} style={styles.pill}>
+                <Icon
+                  name={isActive ? selected : rest}
+                  size={t.layout.icon.tab}
+                  color={ink}
+                  testID={`tab-icon-${key}`}
+                />
+                {key === 'chats' && unreadChats > 0 ? (
+                  // Drawn, not spoken: the tab's own name already says it.
+                  <View
+                    testID="tab-badge-chats"
+                    style={[
+                      styles.badge,
+                      {
+                        borderColor: isActive
+                          ? t.color.accentTint
+                          : t.color.paperLayer,
+                      },
+                    ]}
+                    accessibilityElementsHidden
+                    importantForAccessibility="no-hide-descendants"
                   >
-                    {unreadChats > BADGE_MAX ? `${BADGE_MAX}+` : String(unreadChats)}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-            <Text
-              style={[
-                isActive ? t.type.tabLabelSelected : t.type.tabLabel,
-                { color: isActive ? t.color.inkStrong : t.color.tabInactive },
-              ]}
-              maxFontSizeMultiplier={LABEL_MAX_SCALE}
-              numberOfLines={1}
-              adjustsFontSizeToFit
-              minimumFontScale={0.7}
-            >
-              {label}
-            </Text>
-          </Pressable>
-        );
-      })}
+                    <Text
+                      style={[t.type.tabBadge, { color: t.color.onPine }]}
+                      maxFontSizeMultiplier={BADGE_MAX_SCALE}
+                      numberOfLines={1}
+                    >
+                      {unreadChats > BADGE_MAX
+                        ? `${BADGE_MAX}+`
+                        : String(unreadChats)}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              <Text
+                style={[
+                  isActive ? t.type.tabLabelSelected : t.type.tabLabel,
+                  { color: ink },
+                ]}
+                maxFontSizeMultiplier={LABEL_MAX_SCALE}
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.7}
+              >
+                {label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
     </View>
   );
 }
 
 function makeStyles(t: Theme) {
   return StyleSheet.create({
-    rail: {
-      flexDirection: 'row',
-      borderTopWidth: t.hairline,
-      borderTopColor: t.color.barLine,
+    ground: {
+      paddingHorizontal: t.space.s6,
+      paddingVertical: t.space.s3,
       backgroundColor: t.color.barGround,
     },
-    /** The row is at least the tab bar's height above the bottom inset,
-     * which the screen's safe area adds under it; larger text grows it,
-     * never clips. The space above the pill holds the half of the count
-     * that stands over the pill's edge, inside the bar. */
+    rail: {
+      flexDirection: 'row',
+      padding: t.space.s3,
+      borderRadius: t.radius.circle,
+      borderWidth: t.hairline,
+      borderColor: t.color.lineSoft,
+      backgroundColor: t.color.paperLayer,
+      shadowColor: t.color.mediaBlack,
+      shadowOpacity: t.scheme === 'dark' ? 0.18 : 0.08,
+      shadowOffset: { width: 0, height: 3 },
+      shadowRadius: 10,
+      elevation: 3,
+    },
     tab: {
       flex: 1,
       alignItems: 'center',
       justifyContent: 'center',
       minHeight: t.layout.tabBarHeight,
+      borderRadius: t.radius.circle,
       paddingTop: t.layout.tabBadge / 2,
-      paddingBottom: t.space.s1,
-      gap: t.space.s1,
+      paddingBottom: t.space.s2,
+      paddingHorizontal: t.space.s2,
     },
-    /** The pill's box, the icon centred in it. */
+    selected: { backgroundColor: t.color.accentTint },
+    /** Fixed icon slot for positioning the count at all text sizes. */
     pill: {
       width: t.layout.tabPill.width,
       height: t.layout.tabPill.height,
@@ -173,19 +179,19 @@ function makeStyles(t: Theme) {
       alignItems: 'center',
       justifyContent: 'center',
     },
-    pillSelected: { backgroundColor: t.color.accentTint },
-    pillResting: { backgroundColor: 'transparent' },
     /** At the icon's upper end: its leading edge just inside the icon's
-     * trailing edge, its middle on the pill's top edge. The badge's height,
+     * trailing edge. The badge's height,
      * and at least as wide, so one digit is a round pill and "99+" a longer
      * one. */
     badge: {
       position: 'absolute',
-      top: -t.layout.tabBadge / 2,
+      top: -t.space.s3,
+      backgroundColor: t.color.pine,
+      borderWidth: 1,
       start: (t.layout.tabPill.width + t.layout.icon.tab) / 2 - t.space.s3,
       minWidth: t.layout.tabBadge,
       minHeight: t.layout.tabBadge,
-      paddingHorizontal: t.space.s3,
+      paddingHorizontal: t.space.s2,
       borderRadius: t.radius.circle,
       alignItems: 'center',
       justifyContent: 'center',

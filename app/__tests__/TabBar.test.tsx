@@ -9,16 +9,19 @@
  *  - the chosen tab is not colour-only: its icon is the filled shape where
  *    the others are outlines, it stands on a pill, and the tab says it is
  *    selected;
- *  - the bar stands on its own ground under its own edge, a row the tab
- *    bar's height, in both appearances and both colour themes: the blue
- *    theme's edge is its ground, the green theme's a line, so the tests that
- *    run under both tell barLine from barGround and from lineSoft.
+ *  - the raised layer holds the selected pill and every inactive tab
+ *    against the bar ground in both themes and both appearances.
  */
 
 import React from 'react';
 import { StyleSheet, Text } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
-import { ThemeProvider, themeTokens, type Look, type Theme } from '../src/theme';
+import {
+  ThemeProvider,
+  themeTokens,
+  type Look,
+  type Theme,
+} from '../src/theme';
 import { Icon } from '../src/ui/Icon';
 import { TabBar, type HomeTab } from '../src/ui/TabBar';
 
@@ -30,12 +33,16 @@ import { TabBar, type HomeTab } from '../src/ui/TabBar';
  */
 let mockColours: Partial<Theme['color']> | null = null;
 jest.mock('../src/theme', () => {
-  const actual = jest.requireActual('../src/theme') as typeof import('../src/theme');
+  const actual = jest.requireActual(
+    '../src/theme',
+  ) as typeof import('../src/theme');
   return {
     ...actual,
     useTheme: () => {
       const live = actual.useTheme();
-      return mockColours ? { ...live, color: { ...live.color, ...mockColours } } : live;
+      return mockColours
+        ? { ...live, color: { ...live.color, ...mockColours } }
+        : live;
     },
   };
 });
@@ -75,7 +82,9 @@ function labelOf(tree: ReactTestRenderer.ReactTestRenderer, label: string) {
 /** The tab element itself — the composite carrying the tab role. */
 function tab(tree: ReactTestRenderer.ReactTestRenderer, label: string) {
   return tree.root.find(
-    n => n.props.accessibilityRole === 'tab' && n.props.accessibilityLabel === label,
+    n =>
+      n.props.accessibilityRole === 'tab' &&
+      n.props.accessibilityLabel === label,
   );
 }
 
@@ -89,7 +98,10 @@ function pillOf(tree: ReactTestRenderer.ReactTestRenderer, key: HomeTab) {
   const node = tree.root.find(
     n => n.props.testID === `tab-pill-${key}` && typeof n.type === 'string',
   );
-  return { node, style: StyleSheet.flatten(node.props.style) as Record<string, unknown> };
+  return {
+    node,
+    style: StyleSheet.flatten(node.props.style) as Record<string, unknown>,
+  };
 }
 
 function railStyle(tree: ReactTestRenderer.ReactTestRenderer) {
@@ -107,7 +119,9 @@ const badge = (tree: ReactTestRenderer.ReactTestRenderer) =>
 test('three tabs in order, Chats, Calls, Settings, each with its label under its icon', async () => {
   const tree = await render('chats');
   const tabs = tree.root.findAll(
-    n => n.props.accessibilityRole === 'tab' && typeof n.props.onPress === 'function',
+    n =>
+      n.props.accessibilityRole === 'tab' &&
+      typeof n.props.onPress === 'function',
   );
   expect(tabs.map(n => n.props.accessibilityLabel)).toEqual([
     'Chats',
@@ -128,12 +142,18 @@ test('three tabs in order, Chats, Calls, Settings, each with its label under its
 test('a resting label takes tabLabel and the selected one tabLabelSelected; each stops growing at 1.6× and shrinks to fit one line', async () => {
   const tree = await render('chats');
   const labels = tree.root.findAllByType(Text);
-  expect(labels.map(l => l.props.children)).toEqual(['Chats', 'Calls', 'Settings']);
+  expect(labels.map(l => l.props.children)).toEqual([
+    'Chats',
+    'Calls',
+    'Settings',
+  ]);
   expect(StyleSheet.flatten(labels[0]!.props.style)).toMatchObject(
     theme.type.tabLabelSelected,
   );
   for (const label of labels.slice(1)) {
-    expect(StyleSheet.flatten(label.props.style)).toMatchObject(theme.type.tabLabel);
+    expect(StyleSheet.flatten(label.props.style)).toMatchObject(
+      theme.type.tabLabel,
+    );
   }
   for (const label of labels) {
     expect(label.props.maxFontSizeMultiplier).toBe(1.6);
@@ -146,12 +166,13 @@ test('a resting label takes tabLabel and the selected one tabLabelSelected; each
 describe.each(THEMES)('the %s theme in %s', (look, mode) => {
   const t = themeTokens(mode, look);
 
-  test('the bar stands on barGround under a barLine hairline, each tab at least the tab bar’s height', async () => {
+  test('the floating bar uses a rounded layer with a fine border and full-height targets', async () => {
     const tree = await render('chats', jest.fn(), mode, look);
     expect(railStyle(tree)).toMatchObject({
-      backgroundColor: t.color.barGround,
-      borderTopWidth: t.hairline,
-      borderTopColor: t.color.barLine,
+      backgroundColor: t.color.paperLayer,
+      borderWidth: t.hairline,
+      borderColor: t.color.lineSoft,
+      borderRadius: t.radius.circle,
     });
     for (const label of ['Chats', 'Calls', 'Settings']) {
       const style = StyleSheet.flatten(tab(tree, label).props.style);
@@ -162,21 +183,26 @@ describe.each(THEMES)('the %s theme in %s', (look, mode) => {
     }
   });
 
-  test('the selected tab: its filled icon in onAccentTint on an accentTint pill, its label in inkStrong', async () => {
+  test('the selected tab: its filled icon in onAccentTint on an accentTint pill, its label in onAccentTint', async () => {
     const tree = await render('chats', jest.fn(), mode, look);
     expect(pillOf(tree, 'chats').style).toMatchObject({
       width: t.layout.tabPill.width,
       height: t.layout.tabPill.height,
       borderRadius: t.radius.tabPill,
+    });
+    expect(StyleSheet.flatten(tab(tree, 'Chats').props.style)).toMatchObject({
       backgroundColor: t.color.accentTint,
+      borderRadius: t.radius.circle,
     });
     // The icon stands inside the pill.
     expect(pillOf(tree, 'chats').node.findAllByType(Icon)).toHaveLength(1);
     expect(iconOf(tree, 'Chats').props.name).toBe('chatbubbles');
     expect(iconOf(tree, 'Chats').props.color).toBe(t.color.onAccentTint);
-    expect(StyleSheet.flatten(labelOf(tree, 'Chats').props.style)).toMatchObject({
+    expect(
+      StyleSheet.flatten(labelOf(tree, 'Chats').props.style),
+    ).toMatchObject({
       ...t.type.tabLabelSelected,
-      color: t.color.inkStrong,
+      color: t.color.onAccentTint,
     });
   });
 
@@ -184,41 +210,51 @@ describe.each(THEMES)('the %s theme in %s', (look, mode) => {
     const tree = await render('chats', jest.fn(), mode, look);
     /** A pill's box: its style without its fill. */
     const boxOf = (style: Record<string, unknown>) =>
-      Object.fromEntries(Object.entries(style).filter(([k]) => k !== 'backgroundColor'));
+      Object.fromEntries(
+        Object.entries(style).filter(([k]) => k !== 'backgroundColor'),
+      );
     const selected = pillOf(tree, 'chats').style;
     for (const [key, label] of [
       ['calls', 'Calls'],
       ['settings', 'Settings'],
     ] as const) {
       const resting = pillOf(tree, key).style;
-      expect(resting.backgroundColor).toBe('transparent');
+      expect(
+        StyleSheet.flatten(tab(tree, label).props.style).backgroundColor,
+      ).toBeUndefined();
       // The same box as the selected tab's pill: nothing moves when the
       // selection changes.
       expect(boxOf(resting)).toEqual(boxOf(selected));
       expect(iconOf(tree, label).props.color).toBe(t.color.tabInactive);
-      expect(StyleSheet.flatten(labelOf(tree, label).props.style)).toMatchObject({
+      expect(
+        StyleSheet.flatten(labelOf(tree, label).props.style),
+      ).toMatchObject({
         ...t.type.tabLabel,
         color: t.color.tabInactive,
       });
     }
   });
 
-  test('the Chats count: a danger pill with onPine digits in tabBadge, the badge’s height and at least as wide, round, over the pill’s top edge', async () => {
+  test('the Chats count: an accent pill with onPine digits in tabBadge, the badge’s height and at least as wide, round, over the pill’s top edge', async () => {
     const tree = await render('calls', jest.fn(), mode, look, 4);
     const [count] = badge(tree);
     expect(count).toBeDefined();
-    const style = StyleSheet.flatten(count!.props.style) as Record<string, unknown>;
+    const style = StyleSheet.flatten(count!.props.style) as Record<
+      string,
+      unknown
+    >;
     expect(style).toMatchObject({
-      backgroundColor: t.color.danger,
+      backgroundColor: t.color.pine,
       minHeight: t.layout.tabBadge,
       minWidth: t.layout.tabBadge,
       borderRadius: t.radius.circle,
       position: 'absolute',
-      // Half of it stands above the pill's top edge.
-      top: -t.layout.tabBadge / 2,
+      top: -t.space.s3,
     });
     // It hangs on the pill that holds the icon, past the icon's centre.
-    expect(pillOf(tree, 'chats').node.findAll(n => n === count)).toHaveLength(1);
+    expect(pillOf(tree, 'chats').node.findAll(n => n === count)).toHaveLength(
+      1,
+    );
     expect(style.start as number).toBeGreaterThan(t.layout.tabPill.width / 2);
     expect((style.start as number) + t.layout.tabBadge).toBeLessThanOrEqual(
       t.layout.tabPill.width,
@@ -231,14 +267,19 @@ describe.each(THEMES)('the %s theme in %s', (look, mode) => {
   });
 });
 
-test('the ground is barGround and the tabs at rest are tabInactive, not the page ground or the muted ink', async () => {
+test('the raised layer sits on barGround with tabInactive labels', async () => {
   mockColours = { barGround: '#0A0B0C', tabInactive: '#1A1B1C' };
   try {
     const tree = await render('calls');
-    expect(railStyle(tree).backgroundColor).toBe('#0A0B0C');
+    const background = tree.root.findByProps({ testID: 'tab-background' });
+    expect(StyleSheet.flatten(background.props.style).backgroundColor).toBe(
+      '#0A0B0C',
+    );
     for (const label of ['Chats', 'Settings']) {
       expect(iconOf(tree, label).props.color).toBe('#1A1B1C');
-      expect(StyleSheet.flatten(labelOf(tree, label).props.style).color).toBe('#1A1B1C');
+      expect(StyleSheet.flatten(labelOf(tree, label).props.style).color).toBe(
+        '#1A1B1C',
+      );
     }
     expect(iconOf(tree, 'Calls').props.color).toBe(theme.color.onAccentTint);
   } finally {
@@ -273,15 +314,23 @@ test.each([
     const selected = await render(key);
     expect(iconOf(selected, label).props.name).toBe(filled);
     expect(iconOf(selected, label).props.color).toBe(theme.color.onAccentTint);
-    expect(pillOf(selected, key).style.backgroundColor).toBe(theme.color.accentTint);
-    expect(tab(selected, label).props.accessibilityState).toEqual({ selected: true });
+    expect(
+      StyleSheet.flatten(tab(selected, label).props.style).backgroundColor,
+    ).toBe(theme.color.accentTint);
+    expect(tab(selected, label).props.accessibilityState).toEqual({
+      selected: true,
+    });
 
     const other: HomeTab = key === 'chats' ? 'calls' : 'chats';
     const resting = await render(other);
     expect(iconOf(resting, label).props.name).toBe(outline);
     expect(iconOf(resting, label).props.color).toBe(theme.color.tabInactive);
-    expect(pillOf(resting, key).style.backgroundColor).toBe('transparent');
-    expect(tab(resting, label).props.accessibilityState).toEqual({ selected: false });
+    expect(
+      StyleSheet.flatten(tab(resting, label).props.style).backgroundColor,
+    ).toBeUndefined();
+    expect(tab(resting, label).props.accessibilityState).toEqual({
+      selected: false,
+    });
   },
 );
 
@@ -296,7 +345,9 @@ test('selection is not colour-only: exactly one tab is selected, and only its ic
   );
   expect(selected).toEqual(['Settings']);
   // The underline the rail used to draw is gone.
-  expect(tree.root.findAll(n => /^tab-rule-/.test(String(n.props.testID)))).toEqual([]);
+  expect(
+    tree.root.findAll(n => /^tab-rule-/.test(String(n.props.testID))),
+  ).toEqual([]);
 });
 
 test('every tab keeps a 44-point target', async () => {
@@ -325,7 +376,11 @@ describe('the Chats tab’s unread count', () => {
     let tree!: ReactTestRenderer.ReactTestRenderer;
     await ReactTestRenderer.act(() => {
       tree = ReactTestRenderer.create(
-        <TabBar active="settings" onSelect={jest.fn()} unreadChats={unreadChats} />,
+        <TabBar
+          active="settings"
+          onSelect={jest.fn()}
+          unreadChats={unreadChats}
+        />,
       );
     });
     return tree;
@@ -341,13 +396,17 @@ describe('the Chats tab’s unread count', () => {
     const tree = await renderCount(3);
     expect(badge(tree)).toHaveLength(1);
     expect(
-      badge(tree)[0]!.findAllByType(Text).map(n => n.props.children),
+      badge(tree)[0]!
+        .findAllByType(Text)
+        .map(n => n.props.children),
     ).toEqual(['3']);
     const chats = tab(tree, 'Chats, 3 unread chats');
     expect(chats.props.testID).toBe('tab-chats');
     // The badge itself is silent: the tab's name already carries the number.
     expect(badge(tree)[0]!.props.accessibilityElementsHidden).toBe(true);
-    expect(badge(tree)[0]!.props.importantForAccessibility).toBe('no-hide-descendants');
+    expect(badge(tree)[0]!.props.importantForAccessibility).toBe(
+      'no-hide-descendants',
+    );
     // Only the Chats tab counts.
     expect(tab(tree, 'Calls')).toBeDefined();
     expect(tab(tree, 'Settings')).toBeDefined();
@@ -357,16 +416,18 @@ describe('the Chats tab’s unread count', () => {
     expect(tab(await renderCount(1), 'Chats, 1 unread chat')).toBeDefined();
     const many = await renderCount(140);
     expect(
-      badge(many)[0]!.findAllByType(Text).map(n => n.props.children),
+      badge(many)[0]!
+        .findAllByType(Text)
+        .map(n => n.props.children),
     ).toEqual(['99+']);
     expect(tab(many, 'Chats, 140 unread chats')).toBeDefined();
   });
 
-  test('the count is drawn in danger with onPine digits, not in the accent', async () => {
+  test('the count is drawn in the accent with onPine digits', async () => {
     const tree = await renderCount(2);
     const style = StyleSheet.flatten(badge(tree)[0]!.props.style);
-    expect(style.backgroundColor).toBe(theme.color.danger);
-    expect(style.backgroundColor).not.toBe(theme.color.pine);
+    expect(style.backgroundColor).toBe(theme.color.pine);
+    expect(style.backgroundColor).not.toBe(theme.color.danger);
     const digits = StyleSheet.flatten(
       badge(tree)[0]!.findAllByType(Text)[0]!.props.style,
     );

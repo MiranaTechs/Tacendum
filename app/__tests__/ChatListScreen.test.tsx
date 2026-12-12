@@ -791,7 +791,8 @@ describe('chat list — the drawing', () => {
       const frame = flat(row.props.style);
       expect(frame.minHeight).toBe(t.layout.chatRowHeight);
       expect(frame.height).toBeUndefined();
-      expect(frame.paddingHorizontal).toBe(t.layout.gutter);
+      expect(frame.marginHorizontal).toBe(t.space.s4);
+      expect(frame.paddingHorizontal).toBe(t.space.s5);
 
       const circle = row.findAll(n => n.type === AvatarMock);
       expect(circle).toHaveLength(1);
@@ -814,7 +815,7 @@ describe('chat list — the drawing', () => {
       expect(flat(preview.props.style).color).toBe(t.color.inkMuted);
       expect(preview.props.numberOfLines).toBe(1);
 
-      // The words start at the lists' text inset.
+      // The words keep the shared gap between the circle and the title.
       const gap = row
         .findAll(n => typeof n.type === 'string')
         .map(n => flat(n.props.style))
@@ -834,6 +835,10 @@ describe('chat list — the drawing', () => {
       unreadRows.rows = [{ peerId: SAM, n: 3 }];
       const tree = await renderIn(mode);
       const row = control(tree, `chat-${SAM}`);
+      expect(flat(row.props.style)).toMatchObject({
+        backgroundColor: t.color.paperSheet,
+        borderRadius: t.radius.bubble,
+      });
 
       const time = row
         .findAllByType(Text)
@@ -858,7 +863,7 @@ describe('chat list — the drawing', () => {
   );
 
   test.each(['light', 'dark'] as const)(
-    'in %s, rows are parted by their height and their circles: nothing draws a line between them',
+    'in %s, thin dividers start at the text column between read chats only',
     async mode => {
       const t = themeTokens(mode);
       chatRows.rows = [
@@ -877,7 +882,15 @@ describe('chat list — the drawing', () => {
             s.borderBottomWidth === t.hairline ||
             s.borderTopWidth === t.hairline,
         );
-      expect(lines).toEqual([]);
+      expect(lines).toHaveLength(2);
+      expect(has(tree, `chat-divider-${NOBODY_TOO}`)).toBe(false);
+      for (const line of lines) {
+        expect(line).toMatchObject({
+          height: t.hairline,
+          left: t.space.s5 + t.layout.separatorInset - t.layout.gutter,
+          backgroundColor: t.color.lineSoft,
+        });
+      }
       // Each row still stands at the row height, its words at the text inset.
       for (const id of [SAM, KIM, NOBODY_TOO]) {
         expect(flat(control(tree, `chat-${id}`).props.style).minHeight).toBe(
@@ -901,27 +914,32 @@ describe('chat list — the drawing', () => {
     await unmount(tree);
   });
 
-  test('Search is the shared search field: its box, glyph and input, with 44-point targets that leave the box its height', async () => {
+  test('Search uses the shared glyph, input and touch targets on a bordered opaque layer', async () => {
     const t = themeTokens('light');
     const tree = await renderIn('light');
     const input = tree.root.find(
       n => n.props.testID === 'chat-filter' && typeof n.props.onChangeText === 'function',
     );
-    expect(input.props.placeholder).toBe('Search');
+    expect(input.props.placeholder).toBe('Search chats');
     expect(input.props.placeholderTextColor).toBe(recipes.placeholderColor(t));
     const typed = flat(input.props.style);
     expect(typed).toMatchObject(recipes.searchInput(t));
     expect(typed.minHeight).toBe(t.layout.touchTarget);
     expect(typed.marginVertical).toBe(-(t.layout.touchTarget - t.layout.searchHeight) / 2);
 
-    // The box around the glyph and the input is the recipe, and only it.
+    // The box separates the input from the mountain behind it.
     const box = tree.root
       .findAll(n => typeof n.type === 'string')
       .filter(n => n.findAll(m => m === input).length > 0)
       .map(n => flat(n.props.style))
       .find(s => s.minHeight === t.layout.searchHeight)!;
-    expect(box).toEqual(flat(recipes.searchField(t)));
-    expect(box.borderWidth).toBeUndefined();
+    expect(box).toEqual({
+      ...flat(recipes.searchField(t)),
+      backgroundColor: t.color.paperLayer,
+      borderWidth: 1,
+      borderColor: t.color.lineInput,
+      borderRadius: t.radius.bubble,
+    });
     const glyph = tree.root.findAllByType(Icon).find(i => i.props.name === 'search-outline')!;
     expect(glyph.props).toMatchObject(recipes.searchGlyph(t));
     await unmount(tree);
@@ -1057,7 +1075,7 @@ describe('chat list — the drawing', () => {
     },
   );
 
-  test('the header’s New chat glyph is the header glyph size, its target reaching past the gutter', async () => {
+  test('the header’s filled New chat button fits inside the gutter at the full touch size', async () => {
     const t = themeTokens('light');
     const tree = await renderIn('light');
     const compose = tree.root.findAll(
@@ -1066,9 +1084,13 @@ describe('chat list — the drawing', () => {
     // The header button stands on iOS; on Android the round button does.
     for (const button of compose) {
       expect(button.findByType(Icon).props.size).toBe(t.layout.icon.header);
-      expect(flat(button.props.style).marginRight).toBe(
-        -(t.layout.touchTarget - t.layout.icon.header) / 2,
-      );
+      expect(flat(button.props.style)).toMatchObject({
+        width: t.layout.touchTarget,
+        height: t.layout.touchTarget,
+        backgroundColor: t.color.bubbleOut,
+        borderRadius: t.radius.circle,
+      });
+      expect(flat(button.props.style).marginRight).toBeUndefined();
     }
     await unmount(tree);
   });

@@ -4,9 +4,9 @@
  *  - the home header is the SHARED `HomeHeader` primitive — the
  *    same one the Calls tab renders — one bar holding the title at the start
  *    and the trailing actions at the end of the same line. The Chats tab's
- *    title is the product's name in the brandCompact role. It draws no
+ *    title is the product's name beside the app mark. It draws no
  *    profile avatar: the profile is reached from Settings. Its trailing slot
- *    holds one control, New chat, its glyph in the accent at the header
+ *    holds one control, New chat, its glyph on the accent at the header
  *    glyph size in a 44-point target.
  *  - on Android the list's content clears the round New chat button. The
  *    FAB floats at 24pt from the bottom and is 56pt tall, so without bottom
@@ -28,6 +28,7 @@ import { themeTokens } from '../src/theme';
 
 const theme = themeTokens();
 import { Avatar } from '../src/ui/Avatar';
+import { BrandMark } from '../src/ui/BrandMark';
 import { HomeHeader } from '../src/ui/primitives';
 
 interface FakeDb {
@@ -121,25 +122,26 @@ function barOf(node: ReactTestRenderer.ReactTestInstance) {
   return { title, row };
 }
 
-test('the header is the shared HomeHeader: the product’s name in brandCompact, New chat on the same bar, and no profile door', async () => {
+test('the shared HomeHeader holds the app mark, name and New chat on the same bar, without a profile door', async () => {
   const onOpenProfile = jest.fn();
   const tree = await renderList(onOpenProfile);
 
   const header = tree.root.findByType(HomeHeader);
   expect(header.props.title).toBe('Tacendum');
-  expect(header.props.titleRole).toBe('brandCompact');
+  expect(header.props.titleRole).toBe('display');
 
   // One bar, the header's height, the title and New chat on its one line.
   const { title, row } = barOf(header);
   expect(title.props.children).toBe('Tacendum');
   expect(StyleSheet.flatten(title.props.style)).toMatchObject({
-    ...theme.type.brandCompact,
+    ...theme.type.display,
     color: theme.color.inkStrong,
   });
   expect(StyleSheet.flatten(row.props.style)).toMatchObject({
     flexDirection: 'row',
     minHeight: theme.layout.headerHeight,
   });
+  expect(row.findByType(BrandMark).props.color).toBe(theme.color.onBubbleOut);
   const compose = row.findAll(
     n => n.props.testID === 'new-chat-header' && typeof n.props.onPress === 'function',
   );
@@ -150,8 +152,11 @@ test('the header is the shared HomeHeader: the product’s name in brandCompact,
   };
   expect(box.width).toBe(theme.layout.touchTarget);
   expect(box.height).toBe(theme.layout.touchTarget);
+  expect(StyleSheet.flatten(compose[0]!.props.style({ pressed: false }))).toMatchObject({
+    backgroundColor: theme.color.bubbleOut,
+  });
   const glyph = compose[0]!.findByType(Icon);
-  expect(glyph.props.color).toBe(theme.color.pine);
+  expect(glyph.props.color).toBe(theme.color.onBubbleOut);
   expect(glyph.props.size).toBe(theme.layout.icon.header);
 
   // No avatar in the header: the profile is reached from Settings. The

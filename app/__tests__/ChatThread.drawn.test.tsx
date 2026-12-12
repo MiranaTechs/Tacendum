@@ -3,11 +3,10 @@
  * the theme's tables in both modes and both colour themes.
  *
  * The rules pinned here:
- *  - the strip beside the home indicator under the composer's tray, and
- *    under the photo review in its place, is painted in the tray's own
- *    ground, drawn downward from the tray and as wide as it; it takes no
- *    touch, a screen reader does not reach it, and nothing is drawn there
- *    while a keyboard is docked over the conversation.
+ *  - the conversation backdrop continues beneath the floating composer
+ *    and home indicator. Photo review paints its own opaque tray instead.
+ *    Neither background intercepts touches or reaches screen readers.
+ *    Both end at the keyboard when it is docked.
  *  - the quoted line inside a reply, sent or received, is one line at the
  *    compact size cut at its end, never shrunk to fit the whole message on
  *    that line; the name over it keeps its own fit, and the reply chip over
@@ -184,9 +183,19 @@ describe.each(palettes)('in %s %s, the foot of the conversation', (mode, look) =
     expect(strip.props.importantForAccessibility).toBe('no-hide-descendants');
   }
 
-  test('the strip beside the home indicator takes the composer tray’s ground', async () => {
+  test('the backdrop continues behind the composer and home indicator', async () => {
     await render([HELLO], { mode, look });
-    expectTrayGround('composer-tray');
+    const timeline = byId(tree!.root, 'thread-timeline');
+    const backdrop = byId(timeline, 'thread-backdrop');
+    expect(StyleSheet.flatten(backdrop.props.style)).toMatchObject({
+      position: 'absolute', top: 0, left: 0, right: 0,
+      bottom: -HOME_INDICATOR, backgroundColor: t.color.chatBackground,
+    });
+    expect(backdrop.props.pointerEvents).toBe('none');
+    expect(backdrop.props.accessibilityElementsHidden).toBe(true);
+    expect(backdrop.props.importantForAccessibility).toBe('no-hide-descendants');
+    expect(StyleSheet.flatten(byId(timeline, 'composer-tray').props.style).backgroundColor).toBe('transparent');
+    expect(hosts(timeline, 'tray-inset-ground')).toHaveLength(0);
   });
 
   test('the photo review in the composer’s place paints the same strip', async () => {
@@ -202,25 +211,27 @@ describe.each(palettes)('in %s %s, the foot of the conversation', (mode, look) =
   });
 });
 
-describe('the strip under the tray', () => {
+describe('the backdrop extension below the composer', () => {
+  const bottom = () => StyleSheet.flatten(byId(tree!.root, 'thread-backdrop').props.style).bottom;
+
   test('is not drawn on a screen with no bottom inset', async () => {
     await render([HELLO], { bottom: 0 });
     expect(hosts(tree!.root, 'composer-tray')).toHaveLength(1);
-    expect(hosts(tree!.root, 'tray-inset-ground')).toHaveLength(0);
+    expect(bottom()).toBe(0);
   });
 
   test('is not drawn while a keyboard is docked over the conversation, and returns when it hides', async () => {
     jest.spyOn(RN.Keyboard, 'addListener');
     await render([HELLO]);
-    expect(hosts(tree!.root, 'tray-inset-ground')).toHaveLength(1);
+    expect(bottom()).toBe(-HOME_INDICATOR);
     const { width, height } = RN.Dimensions.get('window');
     const cover = height / 2;
     emitKeyboard('keyboardWillChangeFrame', {
       endCoordinates: { screenX: 0, screenY: height - cover, width, height: cover },
     });
-    expect(hosts(tree!.root, 'tray-inset-ground')).toHaveLength(0);
+    expect(bottom()).toBe(0);
     emitKeyboard('keyboardWillHide', undefined);
-    expect(hosts(tree!.root, 'tray-inset-ground')).toHaveLength(1);
+    expect(bottom()).toBe(-HOME_INDICATOR);
   });
 });
 
@@ -254,6 +265,10 @@ describe.each(palettes)('in %s %s, a reply', (mode, look) => {
   ] as const)('that was %s keeps its quoted line readable: one compact line cut at its end', async (_kind, msgId, out) => {
     await render(REPLIES, { mode, look });
     const quote = byId(tree!.root, `quote-${msgId}`);
+    const quoteStyle = StyleSheet.flatten(quote.props.style);
+    expect(quoteStyle.borderStartWidth).toBeGreaterThan(0);
+    expect(quoteStyle.borderStartColor).toBe(out ? t.color.onBubbleOutTick : t.color.pine);
+    expect(quoteStyle.backgroundColor).toBeUndefined();
     const author = quote.findAllByType(Text).find(n => n.props.testID === `quote-author-${msgId}`)!;
     const lines = quote.findAllByType(Text).filter(n => n !== author);
     expect(lines).toHaveLength(1);

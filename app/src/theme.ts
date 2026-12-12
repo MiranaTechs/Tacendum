@@ -728,6 +728,7 @@ const motion = {
 } as const;
 
 const tokens = {
+  look: 'blue' as Look,
   color: color as ColorTokens,
   type,
   space,
@@ -741,8 +742,8 @@ const tokens = {
 };
 
 const darkTokens = { ...tokens, color: darkColor, scheme: 'dark' as const };
-const greenTokens = { ...tokens, color: greenColor, scheme: 'light' as const };
-const greenDarkTokens = { ...tokens, color: greenDarkColor, scheme: 'dark' as const };
+const greenTokens = { ...tokens, look: 'green' as const, color: greenColor, scheme: 'light' as const };
+const greenDarkTokens = { ...tokens, look: 'green' as const, color: greenDarkColor, scheme: 'dark' as const };
 
 export type Look = 'blue' | 'green';
 

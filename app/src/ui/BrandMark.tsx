@@ -30,11 +30,13 @@ const BEAT_MS = 420;
 interface Props {
   /** One bubble's height; everything else is derived from it. */
   size?: number;
+  /** Ink for a filled tile. Bare marks use the theme accent. */
+  color?: string;
   /** Play the arrival once on mount. */
   animate?: boolean;
 }
 
-export function BrandMark({ size = 30, animate = false }: Props) {
+export function BrandMark({ size = 30, animate = false, color }: Props) {
   const t = useTheme();
   const reduceMotion = useReduceMotion();
   // Start visible unless we are actually going to animate, so the mark can
@@ -100,8 +102,8 @@ export function BrandMark({ size = 30, animate = false }: Props) {
       >
         {drawing(
           <>
-            <Path d={MARK.opening} fill={t.color.pine} fillRule="evenodd" />
-            <Path d={MARK.openingTail} fill={t.color.pine} />
+            <Path d={MARK.opening} fill={color ?? t.color.pine} fillRule="evenodd" />
+            <Path d={MARK.openingTail} fill={color ?? t.color.pine} />
           </>,
         )}
       </Animated.View>
@@ -109,7 +111,7 @@ export function BrandMark({ size = 30, animate = false }: Props) {
         testID="brand-mark-answer"
         style={[StyleSheet.absoluteFill, rise(you)]}
       >
-        {drawing(<Path d={MARK.answer} fill={t.color.pine} />)}
+        {drawing(<Path d={MARK.answer} fill={color ?? t.color.pine} />)}
       </Animated.View>
     </View>
   );

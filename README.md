@@ -35,7 +35,7 @@ workspace, whose app declares Node.js 22.11 or newer; this release was built
 and checked with Node.js 22.21.1 and pnpm 11.10.0.
 
 ```sh
-git clone --branch v1.3-b37 https://github.com/MiranaTechs/Tacendum
+git clone --branch v1.4-b38 https://github.com/MiranaTechs/Tacendum
 cd Tacendum
 pnpm install
 pnpm --filter @tacendum/cli build      # -> packages/cli/dist/main.js

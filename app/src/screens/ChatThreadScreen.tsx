@@ -29,6 +29,7 @@ import {
   type ViewToken,
   type ViewProps,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BLOCK_COPY as BLOCK, disappearLabel } from '../blocking';
 import { CallLogRow } from '../components/CallLogRow';
 import {
@@ -114,10 +115,12 @@ import { Icon } from '../ui/Icon';
 import { useReduceMotion } from '../useReduceMotion';
 import { usePaneWidth } from '../windowClass';
 import { Avatar } from '../ui/Avatar';
+import { AlpineBackdrop } from '../ui/AlpineBackdrop';
 import { PhoneGlyph, VideoGlyph } from '../ui/CallGlyph';
 import { InfoDisclosure } from '../ui/InfoDisclosure';
 import { MessageMeta, MessageWords, type MessageMetaProps } from '../thread/MessageMeta';
 import { TrayInsetGround } from '../thread/TrayInsetGround';
+import { TypingBubble } from '../thread/TypingBubble';
 import {
   InlineError,
   InlineNotice,
@@ -830,6 +833,7 @@ export function ChatThreadScreen({
    * mechanism in keyboardInset.ts.
    */
   const keyboardInset = useKeyboardInset();
+  const { bottom: bottomInset } = useSafeAreaInsets();
   const [chat, setChat] = useState<db.ChatRow | null>(null);
   const [me, setMe] = useState<db.ProfileRow | null>(null);
   const [rows, setRows] = useState<db.MessageRow[]>([]);
@@ -2137,11 +2141,15 @@ export function ChatThreadScreen({
     mismatchAt: chat?.safetyMismatchAt ?? null,
   });
   const safetyCheckedLabel = 'Safety number checked';
-  const showSafetyChecked = groupKnown && !isRoom && typingLabel === null &&
+  // Keep group names and the empty-state narration in the header. In an
+  // active direct chat the incoming dots follow the most recent message.
+  const typingInHistory = groupKnown && !isRoom && hasSession && !sendsNothing;
+  const headerTyping = typingInHistory ? null : typingLabel;
+  const showSafetyChecked = groupKnown && !isRoom && headerTyping === null &&
     safetyState === 'matched' && chat?.identityChangedAt == null &&
     singlePairCheck?.peerId === peerId && singlePairCheck.checkedAt === chat?.safetyCheckedAt &&
     singlePairCheck.isCurrent();
-  const peerSubtitle = typingLabel ?? (isRoom ? (roomPeople ? `Group · ${roomPeople}` : 'Group') : null);
+  const peerSubtitle = headerTyping ?? (isRoom ? (roomPeople ? `Group · ${roomPeople}` : 'Group') : null);
 
   // Accepting is not verifying, but a recorded match makes the reminder moot.
   useEffect(() => {
@@ -3573,18 +3581,31 @@ export function ChatThreadScreen({
     : offersCalls
       ? 'Messages and calls in this chat are end-to-end encrypted.'
       : 'Messages in this chat are end-to-end encrypted.';
+  // The lock is a description of encryption. A safety check has its own
+  // shield and always takes priority, as do warnings and group information.
+  const headerEncryption = groupKnown && !isRoom && hasSession && !findOpen &&
+    !sendsNothing && !showSafetyChecked && !blocked && !peerBlocked &&
+    safetyState !== 'mismatched' && !acceptedNotice && !showsAiTag;
+  const listFooter = useMemo(
+    () => typingInHistory && typingLabel && !blocked && !peerBlocked
+      ? <TypingBubble label={named ? `${name} is typing` : 'Typing'} reduceMotion={reduceMotion} />
+      : null,
+    [typingInHistory, typingLabel, blocked, peerBlocked, named, name, reduceMotion],
+  );
   const listHeader = useMemo(
     () => (
       <View>
-        <View testID="thread-encryption-chip" style={styles.encryptionNotice}>
-          <Icon name="lock-closed-outline" size={t.layout.icon.chevron} color={t.color.bubbleInMeta} />
-          <Text
-            testID="thread-encryption-notice"
-            style={[t.type.compactBody, styles.encryptionText, { color: t.color.bubbleInMeta }]}
-          >
-            {encryptionNotice}
-          </Text>
-        </View>
+        {headerEncryption ? null : (
+          <View testID="thread-encryption-chip" style={styles.encryptionNotice}>
+            <Icon name="lock-closed-outline" size={t.layout.icon.chevron} color={t.color.bubbleInMeta} />
+            <Text
+              testID="thread-encryption-notice"
+              style={[t.type.compactBody, styles.encryptionText, { color: t.color.bubbleInMeta }]}
+            >
+              {encryptionNotice}
+            </Text>
+          </View>
+        )}
         {showsAiTag ? (
           <View style={styles.aiTagInfo}>
             <InfoDisclosure
@@ -3625,6 +3646,7 @@ export function ChatThreadScreen({
     [
       threadEmpty,
       encryptionNotice,
+      headerEncryption,
       showsAiTag,
       named,
       name,
@@ -3885,12 +3907,14 @@ export function ChatThreadScreen({
             // A room's label carries what the header SHOWS — the name, the
             // word, the head count — because an explicit label silences the
             // Text children for VoiceOver; the action moves to the hint. The
-            // 1:1 label is unchanged.
+            // 1:1 button keeps its action label. Its value carries the full
+            // notice behind the short encryption subtitle.
             accessibilityLabel={
               isRoom
                 ? `${roomName}, group${roomPeopleSpoken ? `, ${roomPeopleSpoken}` : ''}`
                 : `${named ? `Open ${name}’s profile` : 'Open their profile'}${showSafetyChecked ? `, ${safetyCheckedLabel}` : ''}`
             }
+            accessibilityValue={headerEncryption ? { text: encryptionNotice } : undefined}
             {...(isRoom ? { accessibilityHint: 'Opens group details' } : {})}
             testID={isRoom ? 'thread-room-header' : 'thread-peer-header'}
             style={({ pressed }) => [
@@ -3948,18 +3972,22 @@ export function ChatThreadScreen({
                 >
                   {peerSubtitle}
                 </Text>
-              ) : showSafetyChecked ? (
+              ) : showSafetyChecked || headerEncryption ? (
                 <View style={styles.safetySubtitle}>
-                  <Icon name="shield-checkmark-outline" size={t.layout.icon.chevron} color={t.color.inkMuted} />
+                  <Icon
+                    name={showSafetyChecked ? 'shield-checkmark-outline' : 'lock-closed-outline'}
+                    size={showSafetyChecked ? t.layout.icon.chevron : t.type.rowMeta.fontSize}
+                    color={t.color.inkMuted}
+                  />
                   <Text
-                    testID="thread-safety-checked"
+                    testID={showSafetyChecked ? 'thread-safety-checked' : 'thread-encryption-subtitle'}
                     numberOfLines={1}
                     maxFontSizeMultiplier={1.6}
                     adjustsFontSizeToFit
                     minimumFontScale={0.7}
                     style={[t.type.compactBody, styles.safetySubtitleText, { color: t.color.inkMuted }]}
                   >
-                    {safetyCheckedLabel}
+                    {showSafetyChecked ? safetyCheckedLabel : 'End-to-end encrypted'}
                   </Text>
                 </View>
               ) : null}
@@ -4148,10 +4176,24 @@ export function ChatThreadScreen({
         />
       ) : null}
 
+      <View style={styles.timeline} testID="thread-timeline">
+      {/* The same fixed backdrop continues below the composer through the
+          home indicator. It never scrolls, intercepts taps or spans panes. */}
+      <View
+        testID="thread-backdrop"
+        pointerEvents="none"
+        accessibilityElementsHidden
+        importantForAccessibility="no-hide-descendants"
+        style={[
+          styles.backdrop,
+          { bottom: keyboardInset > 0 || bottomInset <= 0 ? 0 : -bottomInset },
+        ]}
+      >
+        <AlpineBackdrop variant="conversation" />
+      </View>
       <FlatList
         ref={listRef}
         testID="thread-list"
-        style={styles.list}
         data={items}
         keyExtractor={threadKey}
         onScroll={onScroll}
@@ -4172,6 +4214,7 @@ export function ChatThreadScreen({
         updateCellsBatchingPeriod={50}
         windowSize={9}
         ListHeaderComponent={listHeader}
+        ListFooterComponent={listFooter}
         renderItem={renderItem}
         contentContainerStyle={styles.listContent}
         onContentSizeChange={onContentSizeChange}
@@ -4706,6 +4749,7 @@ export function ChatThreadScreen({
           onCancelChip={cancelPending}
         />
       )}
+      </View>
     </View>
   );
 }
@@ -5453,9 +5497,8 @@ function Composer({
   return (
     <View
       testID="composer-tray"
-      style={styles.composerWrap}
+      style={[styles.composerWrap, styles.floatingTray]}
     >
-      <TrayInsetGround theme={t} />
       {/* What this message is about to do to another one, attached to the
           composer so the answer and the thing answered stay together. */}
       {chip ? (
@@ -5469,8 +5512,7 @@ function Composer({
             {
               backgroundColor: t.color.paperLayer,
               borderColor: t.color.lineSoft,
-              borderTopLeftRadius: t.radius.drawer,
-              borderTopRightRadius: t.radius.drawer,
+              borderRadius: t.radius.drawer,
             },
           ]}
         >
@@ -5585,8 +5627,7 @@ function Composer({
               minHeight: t.layout.emojiDrawerHeight,
               backgroundColor: t.color.paperLayer,
               borderColor: t.color.lineStrong,
-              borderTopLeftRadius: t.radius.drawer,
-              borderTopRightRadius: t.radius.drawer,
+              borderRadius: t.radius.drawer,
             },
           ]}
         >
@@ -5734,8 +5775,7 @@ function Composer({
             {
               backgroundColor: t.color.paperLayer,
               borderColor: t.color.lineStrong,
-              borderTopLeftRadius: t.radius.drawer,
-              borderTopRightRadius: t.radius.drawer,
+              borderRadius: t.radius.drawer,
             },
           ]}
         >
@@ -5824,51 +5864,54 @@ function Composer({
           testID="composer-attach"
           style={[styles.composerIcon, styles.composerAttach]}
         >
-          <Icon name="add" size={t.layout.icon.action} color={t.color.onAccentTint} />
+          <Icon name="add" size={t.layout.icon.action} color={t.color.pine} />
         </Pressable>
 
-        <TextInput
-          style={[field(t, 'grouped'), styles.composerInput]}
-          placeholder={name ? `Message ${name}` : 'Message'}
-          accessibilityLabel={name ? `Message ${name}` : 'Message'}
-          placeholderTextColor={placeholderColor(t)}
-          // The system keyboard follows the palette: with nothing said here
-          // iOS raised a light keyboard over the dark thread. `scheme` is
-          // the token set's own name for itself — the one place a platform
-          // appearance must be named. The caret is named beside the
-          // selection: left alone, Android draws it from the system's day or
-          // night accent, not the app's palette.
-          keyboardAppearance={t.scheme}
-          selectionColor={t.color.pine}
-          cursorColor={t.color.pine}
-          value={draft}
-          onChangeText={onChangeDraft}
-          onSelectionChange={e => {
-            selection.current = e.nativeEvent.selection;
-            onSelectionChange(e.nativeEvent.selection);
-          }}
-          onFocus={onFocusInput}
-          // Pressing into an already-focused field fires no onFocus, so a
-          // drawer would sit open occupying the keyboard's place.
-          onPressIn={onFocusInput}
-          multiline
-          testID="composer-input"
-        />
+        <View style={styles.composerField} testID="composer-field">
+          <TextInput
+            style={[field(t, 'grouped'), styles.composerInput]}
+            placeholder={name ? `Message ${name}` : 'Message'}
+            accessibilityLabel={name ? `Message ${name}` : 'Message'}
+            placeholderTextColor={placeholderColor(t)}
+            // The system keyboard follows the palette: with nothing said here
+            // iOS raised a light keyboard over the dark thread. `scheme` is
+            // the token set's own name for itself — the one place a platform
+            // appearance must be named. The caret is named beside the
+            // selection: left alone, Android draws it from the system's day or
+            // night accent, not the app's palette.
+            keyboardAppearance={t.scheme}
+            selectionColor={t.color.pine}
+            cursorColor={t.color.pine}
+            value={draft}
+            onChangeText={onChangeDraft}
+            onSelectionChange={e => {
+              selection.current = e.nativeEvent.selection;
+              onSelectionChange(e.nativeEvent.selection);
+            }}
+            onFocus={onFocusInput}
+            // Pressing into an already-focused field fires no onFocus, so a
+            // drawer would sit open occupying the keyboard's place.
+            onPressIn={onFocusInput}
+            multiline
+            testID="composer-input"
+          />
 
-        <Pressable
-          onPress={() => onOpenDrawer('emoji')}
-          accessibilityRole="button"
-          accessibilityLabel="Add an emoji"
-          accessibilityState={{ expanded: drawer === 'emoji' }}
-          testID="composer-emoji"
-          style={({ pressed }) => [
-            styles.composerIcon,
-            { borderRadius: t.radius.circle },
-            pressed && { backgroundColor: t.color.pineWash },
-          ]}
-        >
-          <Icon name="happy-outline" size={t.layout.icon.action} color={t.color.pine} />
-        </Pressable>
+          <Pressable
+            onPress={() => onOpenDrawer('emoji')}
+            accessibilityRole="button"
+            accessibilityLabel="Add an emoji"
+            accessibilityState={{ expanded: drawer === 'emoji' }}
+            testID="composer-emoji"
+            style={({ pressed }) => [
+              styles.composerIcon,
+              styles.composerEmoji,
+              { borderRadius: t.radius.circle },
+              pressed && { backgroundColor: t.color.pineWash },
+            ]}
+          >
+            <Icon name="happy-outline" size={t.layout.icon.action} color={t.color.pine} />
+          </Pressable>
+        </View>
 
         {/* The mic takes this slot only when the send control would be
             disabled anyway AND nothing is being answered or rewritten —
@@ -5903,7 +5946,7 @@ function Composer({
               styles.sendDisc,
               canSend
                 ? { backgroundColor: fill, borderColor: fill }
-                : { borderColor: t.color.lineSoft },
+                : { borderColor: t.color.lineSoft, backgroundColor: t.color.paperLayer },
             ];
           }}
         >
@@ -6733,7 +6776,9 @@ function MessageRowInner({
 
   // The corners where adjacent bubbles meet are tighter than the outer corners of a run.
   const above = item.firstInGroup ? t.radius.bubble : t.radius.tail;
-  const below = item.lastInGroup ? t.radius.bubble : t.radius.tail;
+  // A short corner marks the speaker's side. Keep full photo corners
+  // at the end of a run so the image, clip and placeholder stay aligned.
+  const below = isPhoto && item.lastInGroup ? t.radius.bubble : t.radius.tail;
   const corners = out
     ? {
         borderTopLeftRadius: t.radius.bubble,
@@ -6918,8 +6963,7 @@ function MessageRowInner({
               accessibilityElementsHidden
               importantForAccessibility="no-hide-descendants"
               numberOfLines={1}
-              adjustsFontSizeToFit
-              minimumFontScale={0.7}
+              ellipsizeMode="tail"
               style={[t.type.secondary, styles.authorLabel, { color: t.color.inkBody }]}
             >
               {nameFor(row.authorId)}
@@ -6956,8 +7000,8 @@ function MessageRowInner({
             maxWidth: bubbleMax,
             minWidth: t.layout.bubbleMinWidth,
             alignSelf: out ? 'flex-end' : 'flex-start',
-            paddingHorizontal: isPhoto ? 0 : t.space.s5,
-            paddingVertical: isPhoto ? 0 : t.space.s4,
+            paddingHorizontal: isPhoto ? 0 : t.space.s6,
+            paddingVertical: isPhoto ? 0 : t.space.s5,
             borderWidth: 0,
             backgroundColor: out
               ? pressed || flashOwnWords
@@ -7067,12 +7111,8 @@ function MessageRowInner({
                 style={[
                   styles.quote,
                   {
-                    borderRadius: t.radius.small,
                     minHeight: revealQuote ? t.layout.touchTarget : undefined,
-                    backgroundColor: out
-                      ? t.color.bubbleOutPressed
-                      : t.color.paperLayer,
-                    borderLeftColor: out ? t.color.onBubbleOut : t.color.pine,
+                    borderStartColor: out ? t.color.onBubbleOutTick : t.color.pine,
                   },
                 ]}
               >
@@ -7193,7 +7233,7 @@ function MessageRowInner({
                   <MessageWords
                     key={row.body}
                     meta={meta}
-                    maxWidth={Math.max(0, bubbleMax - 2 * t.space.s5)}
+                    maxWidth={Math.max(0, bubbleMax - 2 * t.space.s6)}
                     words={detail === null ? words : (
                       <Text
                       testID={`detail-body-${row.msgId}`}
